@@ -197,6 +197,9 @@ def _extract_tilelang_ledger(
     return ledger
 
 
+_IR_COMPILE_CACHE: dict[tuple[str, tuple[tuple[str, Any], ...], bool], tuple[Any, str, PtxasLedger]] = {}
+
+
 def lower_and_compile(
     prim_func: Any,
     plan: JointPlan,
@@ -263,15 +266,20 @@ def lower_and_compile(
     ir_str = str(target_func.script(show_meta=True)) + f"\n// ws={not cfg.get('tl.disable_warp_specialized', False)}\n"
     ir_sha = hashlib.sha256(ir_str.encode("utf-8")).hexdigest()
 
-    compiled = tilelang.compile(target_func, target="cuda", pass_configs=cfg)
-    cuda_src = ""
-    if hasattr(compiled, "get_kernel_source"):
-        try:
-            cuda_src = str(compiled.get_kernel_source())
-        except Exception:
-            cuda_src = ""
-
-    ledger = _extract_tilelang_ledger(compiled, cuda_src, spec, extract_ptx=extract_ptx)
+    cache_key = (ir_sha, tuple(sorted((str(k), repr(v)) for k, v in cfg.items())), bool(extract_ptx))
+    cached = _IR_COMPILE_CACHE.get(cache_key)
+    if cached is not None:
+        compiled, cuda_src, ledger = cached
+    else:
+        compiled = tilelang.compile(target_func, target="cuda", pass_configs=cfg)
+        cuda_src = ""
+        if hasattr(compiled, "get_kernel_source"):
+            try:
+                cuda_src = str(compiled.get_kernel_source())
+            except Exception:
+                cuda_src = ""
+        ledger = _extract_tilelang_ledger(compiled, cuda_src, spec, extract_ptx=extract_ptx)
+        _IR_COMPILE_CACHE[cache_key] = (compiled, cuda_src, ledger)
     return TileLangCompiledArtifact(
         plan=plan,
         ir_str=ir_str,

@@ -538,3 +538,60 @@ def test_b1_strict_layout_map_coverage_tma_wgmma_and_node_pis_e2e_gpu():
     torch.cuda.synchronize()
     expected_b = a_in.reshape(64, 32, 2).flip(-1).reshape(64, 64) * 2.0
     assert torch.equal(b_out, expected_b)
+
+
+def test_auto_lower_fp8_vtrans_bilinear_dual_rhs_already_transposed_e2e_gpu():
+    """Verify `wgmma_bilinear_dual` when RHS is already transposed `(BN, BK)` (`transpose_B=True`):
+    promotes `VT_s` to `local.fragment` without double-transposing shape/loop, saving SMEM with exact FP8 accuracy.
+    """
+    M, N, K = 256, 256, 512
+    BM, BN, BK = 128, 128, 128
+
+    @T.prim_func
+    def fp8_vtrans(
+        A_t: T.Tensor((M, K), "float8_e4m3fn"),
+        V_t: T.Tensor((K, N), "float8_e4m3fn"),
+        C_t: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=256) as (bx, by):
+            A_s = T.alloc_shared((BM, BK), "float8_e4m3fn")
+            V_s = T.alloc_shared((BK, BN), "float8_e4m3fn")
+            VT_s = T.alloc_shared((BN, BK), "float8_e4m3fn")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.clear(C_f)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(A_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], A_s)
+                T.copy(V_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], V_s)
+                for i, j in T.Parallel(BN, BK):
+                    VT_s[i, j] = V_s[j, i]
+                T.gemm(A_s, VT_s, C_f, transpose_B=True)
+            T.copy(C_f, C_s)
+            T.copy(C_s, C_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+
+    g = tl_extract_graph(fp8_vtrans, arch=H100_SPEC)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+    dual_plans = [p for p in plans if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)]
+    assert dual_plans, "Expected wgmma_bilinear_dual plan for FP8 Load+Transpose+WGMMA"
+
+    art = lower_and_compile(
+        fp8_vtrans,
+        JointPlan({}, dual_plans[0], PipelinePlan(num_stages=2, num_warps=8, warp_specialize=True), tag="fp8_vtrans_dual"),
+        graph=g, arch=H100_SPEC,
+    )
+    art_nat = lower_and_compile(
+        fp8_vtrans,
+        JointPlan({}, LayoutPlan("native", native_equivalent=True), PipelinePlan(num_stages=2, num_warps=8, warp_specialize=True), tag="nat"),
+        graph=g, arch=H100_SPEC,
+    )
+    # Eliminates VT_s SMEM bridge -> strictly lower dynamic SMEM than native!
+    assert art.ledger.smem_bytes < art_nat.ledger.smem_bytes
+
+    torch.manual_seed(7)
+    A = (torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    V = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    C = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    ref = (A.float() @ V.float()).to(torch.float16)
+    art.kernel(A, V, C)
+    torch.cuda.synchronize()
+    assert (C - ref).abs().max().item() < 5e-2

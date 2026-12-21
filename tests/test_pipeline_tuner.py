@@ -521,3 +521,36 @@ def test_e2e_gpu_fp8_producer_prep_offload_and_split_wg0():
     assert len(shas) == 4
     # Exact hardware SMEM verification: `producer_unified` (V_s V=1) uses strictly less SMEM than `producer_split` (V_s V=2)!
     assert smem_by_mode["producer_unified"] < smem_by_mode["producer_split"]
+
+
+def test_shallow_first_monotonic_ptxas_pruning_zero_compile_skip():
+    """Verify shallow-first stage ordering causes `s=2` spill to skip compiling deeper `s=3,4` in same family."""
+    pf = _make_marlin_pf(K=512)
+    g = extract_graph(pf, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+    lp_sh = [
+        p for p in plans
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    ][0]
+
+    compiled_ws_stages: list[int] = []
+
+    def _compile(jp: JointPlan):
+        if jp.pipeline.warp_specialize:
+            compiled_ws_stages.append(jp.pipeline.num_stages)
+            sp = 512  # Even s=2 spills -> s=3,4 must NEVER even be compiled!
+        else:
+            sp = 0
+        sha = f"{jp.pipeline.warp_specialize}_{jp.pipeline.num_stages}_{jp.pipeline.versions}"
+        led = PtxasLedger(regs_per_thread=128, spill_bytes=sp, smem_bytes=24576, async_cp_count=2, raw_ptx_sha256="ok")
+        return jp, led, sha
+
+    res = ptxas_guided_tune(
+        {(("BM", 64), ("BN", 64), ("BK", 64)): (g, [lp_sh])},
+        _compile, lambda art, jp: (0.14, 0.0, 0.0, True), H100_SPEC,
+        budget=12, max_stages=4, per_bucket=4, include_native=False, include_ws_profiles=False,
+    )
+    assert res.best is not None
+    assert compiled_ws_stages == [2], f"Expected only s=2 compiled before monotonic kill, got {compiled_ws_stages}"
+    assert res.pruned_by_ptxas >= 3

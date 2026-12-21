@@ -616,3 +616,87 @@ def test_audit_regressions_dual_lhs_scope_transposed_store_and_core_isolation():
                     f"Core leak in {py_file.name}: imports {nm}"
                 )
 
+
+def test_ws_ready_balanced_cap_and_rectangular_gemm_transpose_dual():
+    """Verify:
+    1) Capability-balanced Pareto capping never lets 0-SMEM G2R plans starve full-G2S/TMA WS-ready plans;
+    2) `gemm_transpose_dual` triggers cleanly on rectangular M != N (128x64) Two-GEMM tiles.
+    """
+    @laypipe.optimize(tile_space={"BM": [128], "BN": [128], "BK": [64]}, static_weights=("G_t",), arch=H100_SPEC)
+    def gated_128(M=256, N=256, K=256, BM=128, BN=128, BK=64):
+        @T.prim_func
+        def main(
+            X_t: T.Tensor((M, K), "float16"),
+            G_t: T.Tensor((K, M), "float16"),
+            W_t: T.Tensor((K, N), "float16"),
+            Y_t: T.Tensor((M, N), "float16"),
+        ):
+            with T.Kernel(N // BN, M // BM, threads=256) as (bx, by):
+                X_s = T.alloc_shared((BM, BK), "float16")
+                G_s = T.alloc_shared((BK, BM), "float16")
+                W_s = T.alloc_shared((BK, BN), "float16")
+                A_f = T.alloc_fragment((BM, BK), "float16")
+                A_s = T.alloc_shared((BM, BK), "float16")
+                C_f = T.alloc_fragment((BM, BN), "float32")
+                C_s = T.alloc_shared((BM, BN), "float16")
+                T.clear(C_f)
+                for k in T.Pipelined(K // BK, num_stages=3):
+                    T.copy(X_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], X_s)
+                    T.copy(G_t[k * BK:(k + 1) * BK, by * BM:(by + 1) * BM], G_s)
+                    T.copy(W_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], W_s)
+                    for i, j in T.Parallel(BM, BK):
+                        A_f[i, j] = X_s[i, j] * G_s[j, i]
+                    T.copy(A_f, A_s)
+                    T.gemm(A_s, W_s, C_f)
+                T.copy(C_f, C_s)
+                T.copy(C_s, Y_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+        return main
+
+    g_gated = gated_128.extract_graph()
+    _, plans_g = solve_graph_layouts(g_gated, H100_SPEC)
+    ws_ready_rs = [
+        p for p in plans_g
+        if any(e.buffer_name == "A_s" and p.contracts[e.id].scope == "reg" for e in g_gated.edges.values())
+        and all(
+            p.contracts[e.id].scope == "shared"
+            for e in g_gated.edges.values()
+            if g_gated.nodes[e.src_op].kind == "load" and p.contracts[e.id].loop_depth > 0
+        )
+    ]
+    assert len(ws_ready_rs) >= 2, "WS-ready full-G2S RS plans were starved by 0-SMEM G2R truncation!"
+
+    @laypipe.optimize(arch=H100_SPEC)
+    def two_gemm_rect(BATCH=4, STEPS=4, M=128, N=64, K=64):
+        @T.prim_func
+        def main(
+            A_t: T.Tensor((BATCH, STEPS, M, K), "float16"),
+            B_t: T.Tensor((BATCH, STEPS, K, N), "float16"),
+            D_t: T.Tensor((BATCH, STEPS, M, N), "float16"),
+            Y_t: T.Tensor((BATCH, N, N), "float16"),
+        ):
+            with T.Kernel(BATCH, threads=128) as bx:
+                A_s = T.alloc_shared((M, K), "float16")
+                B_s = T.alloc_shared((K, N), "float16")
+                D_s = T.alloc_shared((M, N), "float16")
+                C1_f = T.alloc_fragment((M, N), "float32")
+                S_s = T.alloc_shared((M, N), "float16")
+                O_f = T.alloc_fragment((N, N), "float32")
+                T.clear(O_f)
+                for t in T.Pipelined(STEPS, num_stages=2):
+                    T.copy(A_t[bx, t, 0:M, 0:K], A_s)
+                    T.copy(B_t[bx, t, 0:K, 0:N], B_s)
+                    T.copy(D_t[bx, t, 0:M, 0:N], D_s)
+                    T.clear(C1_f)
+                    T.gemm(A_s, B_s, C1_f)
+                    for i, j in T.Parallel(M, N):
+                        S_s[i, j] = T.Cast("float16", T.max(C1_f[i, j], T.float32(0.0)))
+                    T.gemm(S_s, D_s, O_f, transpose_A=True)
+                T.copy(O_f, Y_t[bx, 0:N, 0:N])
+        return main
+
+    g_rect = two_gemm_rect.extract_graph()
+    _, plans_rect = solve_graph_layouts(g_rect, H100_SPEC)
+    assert any(
+        any(rw.get("kind") == "gemm_transpose_dual" for rw in p.rewrites)
+        for p in plans_rect
+    ), "Rectangular M=128, N=64 Two-GEMM failed to derive gemm_transpose_dual!"

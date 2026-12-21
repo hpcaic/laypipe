@@ -747,6 +747,11 @@ def _lower_wgmma_bilinear_dual(
                 )
                 break
 
+    # Check if RHS buffer is ALREADY physically stored in transposed (BN, BK) layout (e.g., `transpose_B=True`,
+    # `VT_s[i, j] = V_s[j, i]`). In that case, `VT_s` is ALREADY `B^T` of shape `(BN, BK)`: only its scope switches
+    # to `local.fragment` (0 VT_s SMEM) without double-transposing its shape or producer loop!
+    rhs_already_transposed = (rhs_e.view_perm == (1, 0))
+
     # 2. Build transposed on-chip buffers (`CT_f`, `W_f`, and `Wq_s/f` when prepacked, plus `Wq_f` for 128-bit vector load!)
     c_old = allocs_by_name[c_buf_name]
     c_new = _decl_buffer_like(c_old, shape=(c_old.shape[1], c_old.shape[0]), scope="local.fragment")
@@ -756,7 +761,8 @@ def _lower_wgmma_bilinear_dual(
         if bname in allocs_by_name and len(allocs_by_name[bname].shape) == 2:
             ob = allocs_by_name[bname]
             sc = "local.fragment" if bname == shell_src_name else str(ob.scope())
-            buf_rebind[bname] = _decl_buffer_like(ob, shape=(ob.shape[1], ob.shape[0]), scope=sc)
+            new_sh = (ob.shape[0], ob.shape[1]) if rhs_already_transposed else (ob.shape[1], ob.shape[0])
+            buf_rebind[bname] = _decl_buffer_like(ob, shape=new_sh, scope=sc)
 
     if use_128b_intratile and wq_buf_name is not None:
         wq_new = buf_rebind[wq_buf_name]
@@ -871,6 +877,20 @@ def _lower_wgmma_bilinear_dual(
                 stores = []
                 post_order_visit(node.body.body, lambda x: stores.append(x) if isinstance(x, tirx.BufferStore) else None)
                 if stores and all(str(st.buffer.name) in transposed_onchip_bufs for st in stores):
+                    if rhs_already_transposed:
+                        def _rebind_same_shape(expr: Any) -> Any:
+                            if isinstance(expr, tirx.BufferLoad) and str(expr.buffer.name) in transposed_onchip_bufs:
+                                return tirx.BufferLoad(buf_rebind[str(expr.buffer.name)], expr.indices, expr.predicate)
+                            if isinstance(expr, tirx.BufferStore) and str(expr.buffer.name) in transposed_onchip_bufs:
+                                return tirx.BufferStore(buf_rebind[str(expr.buffer.name)], expr.value, expr.indices, expr.predicate)
+                            return None
+
+                        rebound_body = ir_transform(node.body.body, None, _rebind_same_shape, ["tirx.BufferLoad", "tirx.BufferStore"])
+                        return tirx.For(
+                            outer_v, node.min, node.extent, tirx.ForKind.PARALLEL,
+                            tirx.For(inner_v, node.body.min, node.body.extent, tirx.ForKind.PARALLEL, rebound_body),
+                        )
+
                     new_i = tirx.Var(f"{outer_v.name}_t", "int32")
                     new_j = tirx.Var(f"{inner_v.name}_t", "int32")
 
@@ -956,8 +976,9 @@ def _lower_wgmma_bilinear_dual(
         new_allocs.append(wq_frag_buf)
     if transposed_bufs is not None:
         transposed_bufs.add(c_buf_name)
-        transposed_bufs.update(transposed_onchip_bufs)
-        transposed_bufs.add(b_buf_name)
+        if not rhs_already_transposed:
+            transposed_bufs.update(transposed_onchip_bufs)
+            transposed_bufs.add(b_buf_name)
     func2 = _rebuild_prim_func(func, new_buffer_map=new_buffer_map)
     return _update_root_sblock(func2, new_alloc_buffers=new_allocs, new_root_body=new_root_body)
 
@@ -1750,13 +1771,20 @@ def _inject_b1_layout_map(
         n_warp_cta = _cta_warp_bits(graph, arch)
 
         def _post_rewrite_layout(bn: str, eid: int, edge: Any) -> Any | None:
-            # Post-rewrite WGMMA accumulators (`C_f`, `CT_f`, `C1T_f`) always hold native WGMMA acc layout
-            # in their post-rewrite `(M_post, N_post)` shape!
+            # Post-rewrite WGMMA accumulators (`C_f`, `CT_f`, `C1T_f`) and dual-transposed WGMMA-RS LHS
+            # buffers (`S_s -> S_f`) always hold native WGMMA layout in their post-rewrite `(M_post, N_post)` shape!
             if bn in wgmma_c_bufs:
                 buf_sh = tuple(_as_int(d, 1) for d in allocs[bn].shape)
                 if bn in t_bufs and len(buf_sh) == 2:
                     return _mma_rowcol_layout(buf_sh, int(edge.elem_bits), n_warp_cta, is_fp8_wgmma_a=False)
                 return fwd.get(eid)
+            if bn in wgmma_a_bufs and bn in t_bufs:
+                buf_sh = tuple(_as_int(d, 1) for d in allocs[bn].shape)
+                if len(buf_sh) == 2:
+                    return _mma_rowcol_layout(
+                        buf_sh, int(edge.elem_bits), n_warp_cta,
+                        is_fp8_wgmma_a=(int(edge.elem_bits) == 8 and arch.mma_isa == "wgmma"),
+                    )
             # For `paired_contraction_k` LHS (`S_s`), the K-perm was materialized in `T.Parallel`,
             # so post-rewrite `S_s` holds the native consumer WGMMA layout `bwd[eid]` directly!
             if bn in pk_bufs and eid in bwd:

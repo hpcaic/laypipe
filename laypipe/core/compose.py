@@ -44,6 +44,37 @@ from laypipe.core.verify import verify_plan
 # 1. Exact Loop-Separated Pareto Pruning (reuses core.ir resource_key / capability_group)
 # ---------------------------------------------------------------------------
 
+def _is_ws_ready_plan(plan: Any) -> bool:
+    """Return True iff `plan` has NO in-loop G2R load (preserves full-G2S/TMA WS-ready capability)."""
+    return not any(
+        c.loop_depth > 0
+        and c.scope == "reg"
+        and ("g2r" in c.call_action or "ldg" in c.call_action or "prepack_hbm_reg" in c.call_action)
+        for c in plan.contracts.values()
+    )
+
+
+def _balanced_cap(plans: list[Any], max_keep: int) -> list[Any]:
+    """Cap sorted Pareto plans without allowing 0-SMEM G2R plans to starve WS-ready (full-G2S/TMA) plans."""
+    if len(plans) <= max_keep:
+        return plans
+    ws_ready = [p for p in plans if _is_ws_ready_plan(p)]
+    g2r_only = [p for p in plans if not _is_ws_ready_plan(p)]
+    if not ws_ready or not g2r_only:
+        return plans[:max_keep]
+    picked: list[Any] = []
+    i = j = 0
+    while len(picked) < max_keep and (i < len(ws_ready) or j < len(g2r_only)):
+        if i < len(ws_ready):
+            picked.append(ws_ready[i])
+            i += 1
+        if len(picked) < max_keep and j < len(g2r_only):
+            picked.append(g2r_only[j])
+            j += 1
+    picked.sort(key=resource_key)
+    return picked
+
+
 def pareto_prune_by_capability(
     plans: list[Any],
     *,
@@ -64,7 +95,7 @@ def pareto_prune_by_capability(
             if not any(dominates(vec_j, vec_i) for vec_j, _ in items if vec_j != vec_i):
                 kept.append(pi)
     kept.sort(key=resource_key)
-    return kept[:max_keep]
+    return _balanced_cap(kept, max_keep)
 
 
 # ---------------------------------------------------------------------------
@@ -499,16 +530,17 @@ def compose_and_verify(
             return []
         comp_frontiers.append(pruned)
 
-    # Combine independent components (taking top candidates per component to prevent explosion)
+    # Combine independent components (capability-balanced cap so 0-SMEM G2R never starves WS-ready G2S!)
     per_comp_cap = max(2, int(round(max_total_plans ** (1.0 / max(1, len(comp_frontiers))))) + 1)
-    capped = [cf[:per_comp_cap] for cf in comp_frontiers]
+    capped = [_balanced_cap(cf, per_comp_cap) for cf in comp_frontiers]
 
     combined_bases: list[CandidatePlan] = []
+    max_raw_bases = max_total_plans * 4
     for combo in itertools.product(*capped):
         m = apply_rule_a_b(graph, combo)
         if m is not None:
             combined_bases.append(m)
-        if len(combined_bases) >= max_total_plans:
+        if len(combined_bases) >= max_raw_bases:
             break
 
     combined_bases = pareto_prune_by_capability(combined_bases, max_keep=max_total_plans)

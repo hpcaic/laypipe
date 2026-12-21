@@ -17,15 +17,18 @@ from laypipe.core.f2_core import (
     apply_left_pi,
     apply_view_backward,
     apply_view_forward,
+    classify_right_T,
     invert_f2,
     matvec_f2,
     rank_f2,
     slice_cols_f2,
     solve_left_pi,
+    solve_right_T,
 )
 from laypipe.core.infer import (
     _axis_bit_slices,
     _cta_warp_bits,
+    _mma_rowcol_layout,
     factor_shape_pow2,
     get_hardware_port_layout,
     project_rows_layout,
@@ -400,8 +403,31 @@ def apply_axis_equivariance(
         elif direction == "up":
             # Special exact GEMM transpose identity: (A @ B)^T = B^T @ A^T!
             # Allows pushing a (1, 0) transpose UP across GEMM1 (e.g. act(A@B)^T @ D) to Load(A), Load(B)
-            # with 0 inter-GEMM SMEM transpose bridge!
-            if len(op.shape) == 2 and c_port == 0 and P_port == axis_perm_view_matrix(op.shape, (1, 0)):
+            # with 0 inter-GEMM SMEM transpose bridge (handles BOTH square M==N and rectangular M!=N tiles!).
+            V_c_t = axis_perm_view_matrix(op.shape, (1, 0)) if len(op.shape) == 2 else None
+            is_transpose_dual = False
+            if V_c_t is not None:
+                if c_port == 0 and P_port == V_c_t:
+                    is_transpose_dual = True
+                else:
+                    n_warp_chk = _cta_warp_bits(graph, arch)
+                    ct_acc = _mma_rowcol_layout(
+                        (op.shape[1], op.shape[0]), op.elem_bits, n_warp_chk, is_fp8_wgmma_a=False
+                    )
+                    ct_in_orig = apply_view_backward(ct_acc, V_c_t)
+                    ld_op_chk = apply_view_backward(L_d, edge.view_matrix) if edge is not None else L_d
+                    if ct_in_orig.dims != ld_op_chk.dims and (
+                        ct_in_orig.dims[0] + ct_in_orig.dims[1] == ld_op_chk.dims[0] + ld_op_chk.dims[1]
+                    ):
+                        ct_in_orig = Layout(
+                            M=ct_in_orig.M, b=ct_in_orig.b, dims=ld_op_chk.dims, repeat=ct_in_orig.repeat
+                        )
+                    rt_chk = solve_right_T(ct_in_orig, ld_op_chk)
+                    if rt_chk is not None and classify_right_T(rt_chk[0], rt_chk[1], ct_in_orig.dims) in (
+                        "identity", "zero_reg_rename"
+                    ):
+                        is_transpose_dual = True
+            if is_transpose_dual and V_c_t is not None:
                 lhs_es = [e for e in graph.in_edges(op.id) if e.dst_port == "lhs"]
                 rhs_es = [e for e in graph.in_edges(op.id) if e.dst_port == "rhs"]
                 if lhs_es and rhs_es:
@@ -432,8 +458,8 @@ def apply_axis_equivariance(
                         "rhs_edge": rhs_e.id,
                     }
                     or_branches.append([
-                        PropStep(rhs_e.id, b_ls, b_req, frozenset({"up"}), op.id, (P_port, 0), "gemm_t_dual_b", rewrite=rw_t, target_scope="shared"),
-                        PropStep(lhs_e.id, a_ls, a_req, frozenset({"up"}), op.id, (P_port, 0), "gemm_t_dual_a", rewrite=rw_t, target_scope="shared"),
+                        PropStep(rhs_e.id, b_ls, b_req, frozenset({"up"}), op.id, (V_c_t, 0), "gemm_t_dual_b", rewrite=rw_t, target_scope="shared"),
+                        PropStep(lhs_e.id, a_ls, a_req, frozenset({"up"}), op.id, (V_c_t, 0), "gemm_t_dual_a", rewrite=rw_t, target_scope="shared"),
                     ])
                     return mech0, or_branches
 

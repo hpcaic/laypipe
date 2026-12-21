@@ -72,7 +72,10 @@ def layout_family_tag(layout: LayoutPlan) -> str:
         for c in layout.contracts.values()
     )
     has_inloop_shared_bridge = any(
-        c.loop_depth > 0 and c.extra_smem_bytes > 0 for c in layout.contracts.values()
+        c.loop_depth > 0
+        and c.scope == "shared"
+        and (c.bar_ops > 0 or "r2s" in c.call_action or "smem_" in c.call_action)
+        for c in layout.contracts.values()
     )
     parts = rws if rws else ["base"]
     if has_prep:
@@ -111,20 +114,26 @@ def loop_weighted_score(
     trips = [lp.trip_count_est for lp in graph.loops.values() if lp.trip_count_est is not None]
     t_est = float(min(trips)) if trips else 32.0
 
-    # In-loop runtime penalty weighted by trip count; deeper pipeline slightly rewards latency hiding
-    stage_bonus = -0.05 * min(4, max(1, plan.pipeline.num_stages))
+    # Hopper hardware physics: CTA barrier + SMEM round-trip (~256 cyc) >> single warp shfl word (~2 cyc).
+    # Prefer shallower stages first within the same occupancy tier so monotonic ptxas-First spill/fake-async
+    # pruning kills deeper stages zero-compile; prefer consumer WS over WG0 prep offload unless offload drops
+    # SMEM below the 2-CTA occupancy cliff (which already wins via `over_2cta_cliff`).
+    stage_tiebreak = 0.05 * min(4, max(1, plan.pipeline.num_stages))
+    prep_tiebreak = {"consumer": 0.0, "producer_unified": 0.5, "producer_split": 0.6}.get(
+        plan.pipeline.prep_mode, 0.0
+    )
     in_cost = t_est * (
-        in_shfl * 4.0
-        + in_bar * 64.0
+        in_shfl * 2.0
+        + in_bar * 256.0
         + (in_bc - 1) * 128.0
         + in_sec * 0.5
         + in_smem / 4096.0
     )
-    out_cost = out_shfl * 4.0 + out_bar * 64.0 + out_sec * 0.5 + out_smem / 4096.0
+    out_cost = out_shfl * 2.0 + out_bar * 256.0 + out_sec * 0.5 + out_smem / 4096.0
     return (
         1 if plan.layout.native_equivalent else 0,
         over_2cta_cliff,
-        in_cost + out_cost + stage_bonus,
+        in_cost + out_cost + stage_tiebreak + prep_tiebreak,
         float(smem),
     )
 
@@ -193,27 +202,33 @@ def stratified_shortlist(
     per_bucket: int = 3,
     max_total: int = 32,
 ) -> list[JointPlan]:
-    """Stratify by `(tile, layout_family, warp_specialize)` and pick top-K per bucket in round-robin order
-    so every diagonal basin (`G2R`/`G2S`, `RS`/`SS`, `Dual`/`Native`, `1-Group`/`2-Group WS`) gets sampled!
+    """Stratify by `(tile, layout_family, warp_specialize)` in tile-interleaved analytical score order
+    so every primary diagonal basin (`RS`/`SS`, `Dual`/`Paired`/`Prepack`, `1-Group`/`2-Group WS`) gets
+    sampled at both `s=2` and `s=3` without alphabetical bias or native/tail-family starvation.
     """
     buckets: dict[tuple, list[tuple[tuple[float, ...], JointPlan]]] = {}
     norm_graphs = {tuple(sorted(k)): v[0] for k, v in graph_by_tile.items()}
     for jp in pool:
         tkey = tuple(sorted(jp.tile.items()))
         g = norm_graphs[tkey]
-        bkey = (tkey, layout_family_tag(jp.layout), jp.pipeline.warp_specialize, jp.pipeline.prep_mode)
+        if jp.layout.native_equivalent:
+            bkey = (tkey, "native", False)
+        else:
+            bkey = (tkey, layout_family_tag(jp.layout), jp.pipeline.warp_specialize)
         sc = loop_weighted_score(g, jp, arch)
         buckets.setdefault(bkey, []).append((sc, jp))
 
-    sorted_buckets: list[list[JointPlan]] = []
-    for bkey in sorted(buckets.keys()):
-        items = sorted(buckets[bkey], key=lambda x: x[0])
+    bucket_entries: dict[tuple, tuple[tuple[float, ...], list[JointPlan]]] = {}
+    for bkey, raw_items in buckets.items():
+        items = sorted(raw_items, key=lambda x: x[0])
+        best_sc = items[0][0]
         chosen: list[JointPlan] = []
         deferred: list[JointPlan] = []
         seen_pipe_sig: set[tuple[Any, ...]] = set()
         for _, jp in items:
             p = jp.pipeline
             psig = (
+                p.warp_specialize,
                 p.prep_mode,
                 p.num_stages,
                 tuple(sorted(
@@ -228,16 +243,57 @@ def stratified_shortlist(
             else:
                 deferred.append(jp)
         chosen.extend(deferred)
-        sorted_buckets.append(chosen[:per_bucket])
+        bucket_entries[bkey] = (best_sc, chosen[:per_bucket])
 
-    # Interleave across buckets (round-robin) so budget never gets consumed by a single family
+    # Sort LayPipe buckets within each tile by their best analytical score, then interleave across tiles
+    # so smaller tiles (lower raw CTA bytes) never starve larger tiles.
+    tile_keys = sorted({bk[0] for bk in bucket_entries})
+    lp_by_tile: list[list[list[JointPlan]]] = []
+    native_buckets: list[list[JointPlan]] = []
+    for tkey in tile_keys:
+        t_lp = [
+            (sc, cands)
+            for bk, (sc, cands) in bucket_entries.items()
+            if bk[0] == tkey and bk[1] != "native"
+        ]
+        t_lp.sort(key=lambda x: x[0])
+        lp_by_tile.append([cands for _, cands in t_lp])
+        nat = bucket_entries.get((tkey, "native", False))
+        if nat is not None:
+            native_buckets.append(nat[1])
+
+    ordered_lp: list[list[JointPlan]] = []
+    max_len = max((len(lst) for lst in lp_by_tile), default=0)
+    for idx in range(max_len):
+        for lst in lp_by_tile:
+            if idx < len(lst):
+                ordered_lp.append(lst[idx])
+
+    # 2-Tier round-robin:
+    # Tier 1: primary LayPipe buckets (up to 8) get ranks 0 & 1 (`s=2` + `s=3` / asym Early_Release!)
+    # Tier 2: remaining LayPipe buckets + native fallback get rank 0, then remaining ranks across all.
+    primary_n = min(len(ordered_lp), 8)
+    primary = ordered_lp[:primary_n]
+    secondary = ordered_lp[primary_n:] + native_buckets
+
     shortlist: list[JointPlan] = []
-    for rank in range(per_bucket):
-        for b in sorted_buckets:
-            if rank < len(b):
-                shortlist.append(b[rank])
-                if len(shortlist) >= max_total:
-                    return shortlist
+
+    def _emit(bucket_list: list[list[JointPlan]], ranks: range) -> bool:
+        for r in ranks:
+            for b in bucket_list:
+                if r < len(b):
+                    shortlist.append(b[r])
+                    if len(shortlist) >= max_total:
+                        return True
+        return False
+
+    if _emit(primary, range(min(2, per_bucket))):
+        return shortlist
+    if _emit(secondary, range(min(1, per_bucket))):
+        return shortlist
+    if _emit(primary, range(min(2, per_bucket), per_bucket)):
+        return shortlist
+    _emit(secondary, range(min(1, per_bucket), per_bucket))
     return shortlist
 
 
@@ -364,6 +420,7 @@ def ptxas_guided_tune(
 
         # ptxas-First real hardware-cliff gate BEFORE GPU timing!
         is_spill = ledger.spill_bytes > arch.max_tolerable_spill_bytes
+        is_smem_oom = ledger.smem_bytes > arch.smem_cap_bytes
         is_fake_async = (
             (not jp.layout.native_equivalent)
             and bool(ledger.raw_ptx_sha256)
@@ -372,7 +429,7 @@ def ptxas_guided_tune(
             and ledger.async_cp_count == 0
             and ledger.tma_cp_count == 0
         )
-        if (not jp.layout.native_equivalent) and (is_spill or is_fake_async):
+        if is_smem_oom or ((not jp.layout.native_equivalent) and (is_spill or is_fake_async)):
             prev_min = killed_min_stage.get(fam, 10**9)
             killed_min_stage[fam] = min(prev_min, jp.pipeline.num_stages)
             pruned_ptxas += 1
