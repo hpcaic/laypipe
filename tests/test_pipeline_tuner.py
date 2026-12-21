@@ -1,0 +1,523 @@
+"""Tests for LayPipe Module 5 (`core/pipeline.py`, `core/tuner.py`, `backends/tilelang/pipeline_lower.py`).
+
+Verifies:
+1. Contract-driven conditional pipeline synthesis: `G2R` plans NEVER get `WS=True`, `A100` locks 1-Group,
+   while `shared` async plans emit 1-Group + 2-Group symmetric & asymmetric `Early_Release` schedules.
+2. All 4 deterministic physical hard gates (3-phase SMEM wall, WS/G2R legality, reg-file conservation,
+   same-stage register-fragment invariant, trip_count cap).
+3. Exact reuse-R amortization & piecewise lower-envelope break-even schedule (`build_piecewise_r_schedule`).
+4. `ptxas`-First dead-family pruning (spill kill + IR SHA-256 deduplication) in `ptxas_guided_tune`.
+5. Real H100 E2E GPU test: `ptxas_guided_tune` + TileLang `1-Group tl_pipeline_stage` + `2-Group T.WSSchedule`
+   + real `dyn_shared_memory_buf` + `ptxas -v` register/spill ledger on Marlin W8A16!
+"""
+
+import pytest
+import torch
+import tilelang.language as T
+
+import laypipe
+from laypipe import (
+    A100_SPEC,
+    H100_SPEC,
+    CarrierContract,
+    JointPlan,
+    LayoutPlan,
+    PipelinePlan,
+    PtxasLedger,
+    TuneRecord,
+    amortized_latency,
+    build_piecewise_r_schedule,
+    check_hard_gates,
+    estimate_plan_smem_bytes,
+    materialize_sched_graph,
+    ptxas_guided_tune,
+    solve_graph_layouts,
+    synthesize_pipelines,
+)
+from laypipe.backends.tilelang import extract_graph, lower_and_compile
+
+
+def _make_marlin_pf(M=128, N=256, K=256, BM=64, BN=64, BK=64, threads=128):
+    @T.prim_func
+    def main(
+        X_t: T.Tensor((M, K), "float16"),
+        Wq_t: T.Tensor((K, N), "float8_e4m3fn"),
+        S_t: T.Tensor((N,), "float16"),
+        Y_t: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=threads) as (bx, by):
+            X_s = T.alloc_shared((BM, BK), "float16")
+            Wq_s = T.alloc_shared((BK, BN), "float8_e4m3fn")
+            W_f = T.alloc_fragment((BK, BN), "float16")
+            W_s = T.alloc_shared((BK, BN), "float16")
+            S_f = T.alloc_fragment((BN,), "float16")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.copy(S_t[bx * BN:(bx + 1) * BN], S_f)
+            T.clear(C_f)
+            for k in T.Pipelined(K // BK, num_stages=3):
+                T.copy(X_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], X_s)
+                T.copy(Wq_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], Wq_s)
+                for i, j in T.Parallel(BK, BN):
+                    W_f[i, j] = T.Cast("float16", Wq_s[i, j]) * S_f[j]
+                T.copy(W_f, W_s)
+                T.gemm(X_s, W_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, Y_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+
+    return main
+
+
+def test_conditional_pipeline_synthesis_and_4_hard_gates():
+    pf = _make_marlin_pf(K=512)
+    g = extract_graph(pf, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+
+    # 1. Shared PrepackHBM plan -> generates BOTH 1-Group AND 2-Group (incl. asymmetric Early_Release!)
+    lp_shared = [
+        p for p in plans
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    ][0]
+    pipes_h100 = synthesize_pipelines(g, lp_shared, H100_SPEC, max_stages=4, num_warps=4)
+    assert any(not p.warp_specialize for p in pipes_h100)
+    assert any(p.warp_specialize for p in pipes_h100)
+    # Must include asymmetric Early_Release depth where Wq_s uses fewer versions than X_s!
+    assert any(p.warp_specialize and len(set(p.versions.values())) >= 2 for p in pipes_h100)
+
+    # 2. A100 arch -> NEVER generates warp_specialize=True!
+    pipes_a100 = synthesize_pipelines(g, lp_shared, A100_SPEC, max_stages=4, num_warps=4)
+    assert all(not p.warp_specialize for p in pipes_a100)
+
+    # 3. G2R PrepackHBM_reg plan -> NEVER generates warp_specialize=True (Gate 2)!
+    lp_g2r = [
+        p for p in plans
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_reg" for c in p.contracts.values())
+    ][0]
+    pipes_g2r = synthesize_pipelines(g, lp_g2r, H100_SPEC, max_stages=4, num_warps=4)
+    assert all(not p.warp_specialize for p in pipes_g2r)
+    ok_bad_ws, reason = check_hard_gates(
+        g, JointPlan({}, lp_g2r, PipelinePlan(num_stages=3, num_warps=4, warp_specialize=True)), H100_SPEC
+    )
+    assert not ok_bad_ws and "G2R" in reason
+
+    # 4. Gate 1 (SMEM OOM), Gate 3 (reg-file overflow), Gate 4 (same-stage reg split & trip_count cap)
+    ok_oom, r_oom = check_hard_gates(
+        g, JointPlan({}, lp_shared, PipelinePlan(num_stages=40, num_warps=4, warp_specialize=False)), H100_SPEC
+    )
+    assert not ok_oom and "SMEM OOM" in r_oom
+
+    ok_reg, r_reg = check_hard_gates(
+        g,
+        JointPlan({}, lp_shared, PipelinePlan(num_stages=2, num_warps=8, warp_specialize=True), reg_profile=(128, 256)),
+        H100_SPEC,
+    )
+    assert not ok_reg and "Reg file" in r_reg
+
+    # Same-stage register-fragment split MUST be rejected by Gate 4!
+    sg = materialize_sched_graph(g, lp_shared)
+    reg_dep = [d for d in sg.deps if sg.bufs[d.buf_id].scope == "reg" and d.iter_dist == 0][0]
+    bad_stage_pipe = PipelinePlan(
+        stages={reg_dep.prod_op: 1, reg_dep.cons_op: 2}, num_stages=3, num_warps=4, warp_specialize=False
+    )
+    ok_reg_st, r_reg_st = check_hard_gates(g, JointPlan({}, lp_shared, bad_stage_pipe), H100_SPEC, sgraph=sg)
+    assert not ok_reg_st and "Reg edge" in r_reg_st
+
+    # 3-phase SMEM estimation: asymmetric depth (X=3, Wq=2) strictly < symmetric (X=3, Wq=3)!
+    sym_p = [p for p in pipes_h100 if p.warp_specialize and p.num_stages == 3 and len(set(p.versions.values())) == 1][0]
+    asym_p = [p for p in pipes_h100 if p.warp_specialize and p.num_stages == 3 and len(set(p.versions.values())) >= 2][0]
+    assert estimate_plan_smem_bytes(sg, asym_p) < estimate_plan_smem_bytes(sg, sym_p)
+
+
+def test_piecewise_r_amortization_and_ptxas_first_pruning():
+    # 1. Exact piecewise break-even R:
+    #    on-the-fly: t_call=1.0ms, t_prep=0.0ms
+    #    prepack:    t_call=0.5ms, t_prep=5.0ms  -> break-even at R* = 5.0 / (1.0 - 0.5) = 10.0!
+    r_otf = TuneRecord(JointPlan({}, LayoutPlan("otf"), PipelinePlan()), PtxasLedger(), "h1", t_call_ms=1.0, t_prep_ms=0.0)
+    r_pre = TuneRecord(JointPlan({}, LayoutPlan("pre"), PipelinePlan()), PtxasLedger(), "h2", t_call_ms=0.5, t_prep_ms=5.0)
+    r_dom = TuneRecord(JointPlan({}, LayoutPlan("dom"), PipelinePlan()), PtxasLedger(), "h3", t_call_ms=1.2, t_prep_ms=2.0)
+
+    pw = build_piecewise_r_schedule([r_otf, r_pre, r_dom])
+    assert len(pw) == 2
+    assert pw[0][2].plan.layout.tag == "otf" and abs(pw[0][1] - 10.0) < 1e-6
+    assert pw[1][2].plan.layout.tag == "pre" and abs(pw[1][0] - 10.0) < 1e-6
+    assert amortized_latency(r_otf, 5) < amortized_latency(r_pre, 5)
+    assert amortized_latency(r_pre, 20) < amortized_latency(r_otf, 20)
+
+    # 2. ptxas-First spill pruning + IR SHA-256 deduplication in `ptxas_guided_tune`
+    pf = _make_marlin_pf(K=512)
+    g = extract_graph(pf, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+
+    benched_tags: list[str] = []
+
+    def fake_compile(jp: JointPlan):
+        # Force 2-Group WS family to report 512B spill -> MUST prune remaining deeper WS stages in same family!
+        spill = 512 if (not jp.layout.native_equivalent and jp.pipeline.warp_specialize) else 0
+        sha = f"{jp.layout.tag}_{jp.pipeline.warp_specialize}_{jp.pipeline.num_stages}_{jp.reg_profile}"
+        led = PtxasLedger(regs_per_thread=128, spill_bytes=spill, smem_bytes=24576, cta_per_sm=2, async_cp_count=2)
+        return jp, led, sha
+
+    def fake_bench(art, jp: JointPlan):
+        benched_tags.append(jp.tag)
+        ms = 0.40 if jp.layout.native_equivalent else (0.13 if not jp.pipeline.warp_specialize else 0.19)
+        return ms, 0.0, 0.001, True
+
+    res = ptxas_guided_tune(
+        {(("BM", 64), ("BN", 64), ("BK", 64)): (g, plans)},
+        fake_compile, fake_bench, H100_SPEC, budget=12, max_stages=4,
+    )
+    assert res.best is not None and abs(res.best.t_call_ms - 0.13) < 1e-6
+    assert res.pruned_by_ptxas >= 1
+    assert all("ws_" not in t or "native" in t for t in benched_tags)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA GPU")
+def test_e2e_gpu_joint_tune_marlin_1group_and_ws_schedule():
+    """Real H100 E2E test: `ptxas_guided_tune` compiles & benchmarks Native + 1-Group `tl_pipeline_stage`
+    + 2-Group `T.WSSchedule` with real `dyn_shared_memory_buf` & `ptxas -v` register/spill ledger!
+    """
+    M, N, K = 1024, 2048, 2048
+    pf = _make_marlin_pf(M=M, N=N, K=K, BM=64, BN=64, BK=64, threads=128)
+    g = extract_graph(pf, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+    lp_shared = [
+        p for p in plans
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    ][0]
+
+    torch.manual_seed(0)
+    X = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.1
+    Wq = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    S = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Y = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    ref = (X.float() @ (Wq.float() * S.float()[None, :])).to(torch.float16)
+
+    def _compile(jp: JointPlan):
+        art = lower_and_compile(
+            pf, jp, graph=g, static_weights=("Wq_t", "S_t"), arch=H100_SPEC, extract_ptx=True
+        )
+        return art, art.ledger, art.ir_sha256
+
+    def _bench(art, jp: JointPlan):
+        wq_in = art.repack_fns["Wq_t"](Wq) if "Wq_t" in art.repack_fns else Wq
+        Y.fill_(float("nan"))
+        art.kernel(X, wq_in, S, Y)
+        torch.cuda.synchronize()
+        err = (Y - ref).abs().max().item()
+        if err > 5e-2:
+            return 1e9, 0.0, err, False
+        for _ in range(10):
+            art.kernel(X, wq_in, S, Y)
+        torch.cuda.synchronize()
+        s_ev, e_ev = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        s_ev.record()
+        for _ in range(30):
+            art.kernel(X, wq_in, S, Y)
+        e_ev.record()
+        torch.cuda.synchronize()
+        return s_ev.elapsed_time(e_ev) / 30.0, 0.0, err, True
+
+    res = ptxas_guided_tune(
+        {(("BM", 64), ("BN", 64), ("BK", 64)): (g, [lp_shared])},
+        _compile, _bench, H100_SPEC, budget=6, max_stages=3, include_ws_profiles=False,
+    )
+    assert res.best is not None
+    assert res.best.max_err < 1e-2
+    assert res.best.ledger.regs_per_thread > 0
+    assert res.best.ledger.smem_bytes > 0
+    # Must have successfully measured BOTH a 1-Group and a 2-Group WSSchedule candidate on H100!
+    assert any((not r.plan.layout.native_equivalent) and (not r.plan.pipeline.warp_specialize) for r in res.measured)
+    assert any((not r.plan.layout.native_equivalent) and r.plan.pipeline.warp_specialize for r in res.measured)
+    assert not res.best.plan.layout.native_equivalent
+
+
+def test_audit_regressions_f2_guard_trans_compose_clone_smem_and_monotonic_spill():
+    """Regression coverage for Step 1–5 audit fixes."""
+    from laypipe.core.ir import CarrierContract, Edge, Graph, HbmBoundary, LoopInfo, Node
+    from laypipe.frontends.triton import extract_ttir_graph
+
+    # 1. HbmBoundary.can_fold_to_f2 rejects empty bit_strides & non-positive dynamic dims
+    assert HbmBoundary("X", "float16", 16, 0, (), (64, 64)).can_fold_to_f2() is False
+    assert HbmBoundary("X", "float16", 16, 0, (2, 4), (-1, 64)).can_fold_to_f2() is False
+
+    # 2. Triton chained double-transpose cancels both view_matrix and view_perm to None (identity!)
+    ttir = """
+module {
+  tt.func public @double_t(%x: !tt.ptr<f16>, %y: !tt.ptr<f16>) {
+    %0 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+    %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<64xi32> -> tensor<64x1xi32>
+    %2 = tt.broadcast %1 : tensor<64x1xi32> -> tensor<64x64xi32>
+    %c64 = arith.constant dense<64> : tensor<64x64xi32>
+    %3 = arith.muli %2, %c64 : tensor<64x64xi32>
+    %4 = tt.expand_dims %0 {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+    %5 = tt.broadcast %4 : tensor<1x64xi32> -> tensor<64x64xi32>
+    %6 = arith.addi %3, %5 : tensor<64x64xi32>
+    %7 = tt.splat %x : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>>
+    %8 = tt.addptr %7, %6 : tensor<64x64x!tt.ptr<f16>>, tensor<64x64xi32>
+    %a = tt.load %8 : tensor<64x64x!tt.ptr<f16>>
+    %t1 = tt.trans %a {order = array<i32: 1, 0>} : tensor<64x64xf16> -> tensor<64x64xf16>
+    %t2 = tt.trans %t1 {order = array<i32: 1, 0>} : tensor<64x64xf16> -> tensor<64x64xf16>
+    %9 = tt.splat %y : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>>
+    %10 = tt.addptr %9, %6 : tensor<64x64x!tt.ptr<f16>>, tensor<64x64xi32>
+    tt.store %10, %t2 : tensor<64x64x!tt.ptr<f16>>
+    tt.return
+  }
+}
+"""
+    g_tt = extract_ttir_graph(ttir)
+    assert len(g_tt.edges) == 1
+    e0 = next(iter(g_tt.edges.values()))
+    assert e0.view_matrix is None and e0.view_perm is None
+
+    # 3. Secondary `new_buf` clone on same Load buffer name is charged V=1 (NOT V=num_stages!)
+    g_fork = Graph(
+        name="fork_clone", frontend="tilelang",
+        nodes={
+            0: Node(0, "load", "ld_kv", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float16", elem_bits=16),
+            1: Node(1, "wgmma", "qk", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float32", elem_bits=32),
+            2: Node(2, "wgmma", "pv", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float32", elem_bits=32),
+        },
+        edges={
+            0: Edge(0, 0, 1, "rhs", (64, 64), "float16", 16, buffer_name="KV_s"),
+            1: Edge(1, 0, 2, "rhs", (64, 64), "float16", 16, buffer_name="KV_s"),
+        },
+        loops={0: LoopInfo(0, depth=1, trip_count_est=16, is_pipelined=True)},
+    )
+    lp_clone = LayoutPlan(
+        tag="fork_clone",
+        contracts={
+            0: CarrierContract(0, "shared", loop_id=0, loop_depth=1, tile_bytes=8192, extra_smem_bytes=0, can_async_copy=True),
+            1: CarrierContract(1, "shared", loop_id=0, loop_depth=1, tile_bytes=8192, extra_smem_bytes=8192, can_async_copy=False, call_action="mech3_smem_new_buf"),
+        },
+    )
+    sg_fork = materialize_sched_graph(g_fork, lp_clone)
+    # 3 stages * 8192B primary + 1 * 8192B clone = 32768B (NOT 6 * 8192B = 49152B!)
+    assert estimate_plan_smem_bytes(sg_fork, PipelinePlan(num_stages=3, warp_specialize=False)) == 4 * 8192
+
+    # 4. Monotonic spill pruning: if s=4 spills, s=2 in same family MUST still be evaluated!
+    pf = _make_marlin_pf(K=512)
+    g = extract_graph(pf, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+    lp_sh = [
+        p for p in plans
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    ][0]
+    seen_stages: list[int] = []
+
+    def _compile_s4_spill(jp: JointPlan):
+        # Only s >= 3 spills; s == 2 is clean (0B spill)!
+        sp = 512 if jp.pipeline.num_stages >= 3 else 0
+        sha = f"{jp.pipeline.warp_specialize}_{jp.pipeline.num_stages}_{jp.pipeline.versions}"
+        return jp, PtxasLedger(regs_per_thread=128, spill_bytes=sp, smem_bytes=24576, async_cp_count=2, raw_ptx_sha256="ok"), sha
+
+    def _bench_ok(art, jp: JointPlan):
+        seen_stages.append(jp.pipeline.num_stages)
+        return 0.15, 0.0, 0.0, True
+
+    res = ptxas_guided_tune(
+        {(("BM", 64), ("BN", 64), ("BK", 64)): (g, [lp_sh])},
+        _compile_s4_spill, _bench_ok, H100_SPEC,
+        budget=12, max_stages=4, per_bucket=4, include_native=False, include_ws_profiles=False,
+    )
+    assert res.best is not None and 2 in seen_stages and all(s < 3 for s in seen_stages)
+
+
+def _make_fp8_load_transpose_pf(M=256, N=256, K=512, BM=64, BN=64, BK=64, threads=128):
+    """FP8 FA3-style Load(V -> V_s) + SMEM Transpose(V_s -> VT_s) + WGMMA(A_s, VT_s, C_f)."""
+
+    @T.prim_func
+    def main(
+        A_t: T.Tensor((M, K), "float8_e4m3fn"),
+        V_t: T.Tensor((K, N), "float8_e4m3fn"),
+        C_t: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=threads) as (bx, by):
+            A_s = T.alloc_shared((BM, BK), "float8_e4m3fn")
+            V_s = T.alloc_shared((BK, BN), "float8_e4m3fn")
+            VT_s = T.alloc_shared((BN, BK), "float8_e4m3fn")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.clear(C_f)
+            for k in T.Pipelined(K // BK, num_stages=3):
+                # Deliberately put V + transpose BEFORE A to test Async-First Two-Phase reordering!
+                T.copy(V_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], V_s)
+                for i, j in T.Parallel(BN, BK):
+                    VT_s[i, j] = V_s[j, i]
+                T.copy(A_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], A_s)
+                T.gemm(A_s, VT_s, C_f, transpose_B=True)
+            T.copy(C_f, C_s)
+            T.copy(C_s, C_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+
+    return main
+
+
+def _make_gated_smem_prep_pf(M=256, N=256, K=512, BM=64, BN=64, BK=64, threads=128):
+    """General non-FA3 Load(X, G) + SMEM Prep(A_s = X_s * G_s^T) + WGMMA(A_s, W_s) kernel."""
+
+    @T.prim_func
+    def main(
+        X_t: T.Tensor((M, K), "float16"),
+        G_t: T.Tensor((K, M), "float16"),
+        W_t: T.Tensor((K, N), "float16"),
+        C_t: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=threads) as (bx, by):
+            X_s = T.alloc_shared((BM, BK), "float16")
+            G_s = T.alloc_shared((BK, BM), "float16")
+            A_s = T.alloc_shared((BM, BK), "float16")
+            W_s = T.alloc_shared((BK, BN), "float16")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.clear(C_f)
+            for k in T.Pipelined(K // BK, num_stages=3):
+                T.copy(X_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], X_s)
+                T.copy(G_t[k * BK:(k + 1) * BK, by * BM:(by + 1) * BM], G_s)
+                for i, j in T.Parallel(BM, BK):
+                    A_s[i, j] = X_s[i, j] * G_s[j, i]
+                T.copy(W_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], W_s)
+                T.gemm(A_s, W_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, C_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+
+    return main
+
+
+def test_producer_prep_offload_first_use_and_async_first_ordering():
+    """Verify general Data-Prep Offload (FP8 + Gated), Marlin fragment guard, first_use & Async-First ordering."""
+    from laypipe.backends.tilelang.lower import _find_root_sblock
+    from laypipe.backends.tilelang.pipeline_lower import lower_tilelang_pipeline_plan
+    from laypipe.core.ir import CarrierContract
+
+    # 1. FP8 Load+Transpose graph -> synthesizes all 3 WS prep modes (`consumer`, `producer_unified`, `producer_split`)
+    pf_fp8 = _make_fp8_load_transpose_pf()
+    g_fp8 = extract_graph(pf_fp8, arch=H100_SPEC)
+    lp_fp8 = LayoutPlan(
+        tag="fp8_smem_prep",
+        contracts={
+            eid: CarrierContract(
+                eid,
+                "shared" if e.buffer_name in ("A_s", "V_s", "VT_s", "C_s") else "reg",
+                loop_id=g_fp8.nodes[e.src_op].loop_id,
+                loop_depth=1 if g_fp8.nodes[e.src_op].loop_id is not None else 0,
+                phase=g_fp8.nodes[e.src_op].phase,
+                tile_bytes=4096 if e.elem_bits == 8 else 8192,
+                can_async_copy=(g_fp8.nodes[e.src_op].kind == "load"),
+            )
+            for eid, e in g_fp8.edges.items()
+        },
+    )
+    pipes_fp8 = synthesize_pipelines(g_fp8, lp_fp8, H100_SPEC, max_stages=3, num_warps=4)
+    ws_modes = {p.prep_mode for p in pipes_fp8 if p.warp_specialize}
+    assert ws_modes == {"consumer", "producer_unified", "producer_split"}
+
+    # SMEM check at d=3: `producer_unified` (V_s V=1) < `producer_split` (V_s V=2) < `consumer` (V_s V=3)!
+    sg_fp8 = materialize_sched_graph(g_fp8, lp_fp8)
+    p_cons = [p for p in pipes_fp8 if p.warp_specialize and p.prep_mode == "consumer" and p.num_stages == 3][0]
+    p_uni = [p for p in pipes_fp8 if p.warp_specialize and p.prep_mode == "producer_unified" and p.num_stages == 3][0]
+    p_spl = [p for p in pipes_fp8 if p.warp_specialize and p.prep_mode == "producer_split" and p.num_stages == 3][0]
+    assert estimate_plan_smem_bytes(sg_fp8, p_uni) < estimate_plan_smem_bytes(sg_fp8, p_spl)
+
+    # Async-First Two-Phase check in lowered `producer_unified` WSSchedule:
+    # Even though source wrote `V -> VT` BEFORE `A`, Producer MUST issue non-blocking `pipe_A` BEFORE `tr_v`!
+    pf_uni, used_uni = lower_tilelang_pipeline_plan(pf_fp8, p_uni)
+    assert used_uni
+    ws_uni_repr = repr(_find_root_sblock(pf_uni).annotations["tl.ws_schedule"])
+    assert 'warp_lo=0, warp_hi=4' in ws_uni_repr
+    assert ws_uni_repr.index("pipe_A_s") < ws_uni_repr.index("lp_prep_")
+
+    # Split-WG0 check in lowered `producer_split` WSSchedule: 3 roles (`Load 0..1`, `Prep 2..4`, `Consumer 4..8`)!
+    pf_spl, used_spl = lower_tilelang_pipeline_plan(pf_fp8, p_spl)
+    assert used_spl
+    ws_spl_repr = repr(_find_root_sblock(pf_spl).annotations["tl.ws_schedule"])
+    assert 'name="Load", warp_lo=0, warp_hi=1' in ws_spl_repr
+    assert 'name="Prep", warp_lo=2, warp_hi=4' in ws_spl_repr
+
+    # Show-meta structural fingerprint MUST distinguish all 3 WS modes!
+    pf_cons, _ = lower_tilelang_pipeline_plan(pf_fp8, p_cons)
+    assert len({
+        str(pf_cons.script(show_meta=True)),
+        str(pf_uni.script(show_meta=True)),
+        str(pf_spl.script(show_meta=True)),
+    }) == 3
+
+    # 2. General non-FA3 Gated SMEM Prep (`X_s * G_s^T -> A_s`) ALSO unlocks `producer_unified` & `producer_split`!
+    pf_g = _make_gated_smem_prep_pf()
+    g_g = extract_graph(pf_g, arch=H100_SPEC)
+    lp_g = LayoutPlan(
+        tag="gated_smem_prep",
+        contracts={
+            eid: CarrierContract(
+                eid,
+                "shared" if e.buffer_name in ("X_s", "G_s", "A_s", "W_s", "C_s") else "reg",
+                loop_id=g_g.nodes[e.src_op].loop_id,
+                loop_depth=1 if g_g.nodes[e.src_op].loop_id is not None else 0,
+                phase=g_g.nodes[e.src_op].phase,
+                tile_bytes=8192,
+                can_async_copy=(g_g.nodes[e.src_op].kind == "load"),
+            )
+            for eid, e in g_g.edges.items()
+        },
+    )
+    pipes_g = synthesize_pipelines(g_g, lp_g, H100_SPEC, max_stages=3, num_warps=4)
+    assert {"consumer", "producer_unified", "producer_split"} <= {p.prep_mode for p in pipes_g if p.warp_specialize}
+
+    # 3. Marlin guard & Producer `first_use` ordering:
+    #    - Marlin's dequant reads Consumer-owned fragment `S_f` -> MUST NOT emit `producer_unified`/`producer_split`!
+    #    - Source writes `X_s` BEFORE `Wq_s`, but Consumer reads `Wq_s` FIRST -> Producer MUST emit `pipe_Wq_s` BEFORE `pipe_X_s`!
+    pf_m = _make_marlin_pf(K=512)
+    g_m = extract_graph(pf_m, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+    _, plans_m = solve_graph_layouts(g_m, H100_SPEC)
+    lp_m = [
+        p for p in plans_m
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    ][0]
+    pipes_m = synthesize_pipelines(g_m, lp_m, H100_SPEC, max_stages=3, num_warps=4)
+    assert {p.prep_mode for p in pipes_m if p.warp_specialize} == {"consumer"}
+    pm_ws = [p for p in pipes_m if p.warp_specialize][0]
+    pf_m_ws, used_m_ws = lower_tilelang_pipeline_plan(pf_m, pm_ws)
+    assert used_m_ws
+    ws_m_repr = repr(_find_root_sblock(pf_m_ws).annotations["tl.ws_schedule"])
+    # Inside Producer's loop_k scope, `pipe_Wq_s` is acquired BEFORE `pipe_X_s`!
+    prod_part = ws_m_repr[ws_m_repr.index('role="Producer"') if 'role="Producer"' in ws_m_repr else ws_m_repr.index("lp_loop_k"):]
+    assert prod_part.index("lp_prod_1_Wq_s") < prod_part.index("lp_prod_0_X_s")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA GPU")
+def test_e2e_gpu_fp8_producer_prep_offload_and_split_wg0():
+    """Real H100 E2E test: execute FP8 Load+SMEM-Transpose across `1-Group`, `consumer`, `producer_unified`,
+    and `producer_split` (3-Role Split-WG0) via `lower_and_compile` & verify exact accuracy + SMEM savings!
+    """
+    M, N, K = 256, 256, 512
+    pf = _make_fp8_load_transpose_pf(M=M, N=N, K=K, BM=64, BN=64, BK=64, threads=128)
+    torch.manual_seed(7)
+    A = (torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    V = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    C = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    ref = (A.float() @ V.float()).to(torch.float16)
+
+    smem_by_mode: dict[str, int] = {}
+    shas: set[str] = set()
+    for label, pipe in (
+        ("1g", PipelinePlan(num_stages=3, num_warps=4, warp_specialize=False)),
+        ("consumer", PipelinePlan(num_stages=3, num_warps=4, warp_specialize=True, prep_mode="consumer", sync_edges=({"buf_name": "A_s", "depth": 3, "early_release": False}, {"buf_name": "V_s", "depth": 3, "early_release": True}))),
+        ("producer_unified", PipelinePlan(num_stages=3, num_warps=4, warp_specialize=True, prep_mode="producer_unified", sync_edges=({"buf_name": "A_s", "depth": 3, "early_release": False}, {"buf_name": "VT_s", "depth": 3, "early_release": False}))),
+        ("producer_split", PipelinePlan(num_stages=3, num_warps=4, warp_specialize=True, prep_mode="producer_split", sync_edges=({"buf_name": "A_s", "depth": 3, "early_release": False}, {"buf_name": "VT_s", "depth": 3, "early_release": False}))),
+    ):
+        jp = JointPlan({}, LayoutPlan(f"fp8_{label}", native_equivalent=True), pipe, tag=label)
+        art = lower_and_compile(pf, jp, arch=H100_SPEC, extract_ptx=False)
+        shas.add(art.ir_sha256)
+        smem_by_mode[label] = art.ledger.smem_bytes
+        C.fill_(float("nan"))
+        art.kernel(A, V, C)
+        torch.cuda.synchronize()
+        err = (C - ref).abs().max().item()
+        assert err < 2e-2, f"{label} max_err={err}"
+
+    assert len(shas) == 4
+    # Exact hardware SMEM verification: `producer_unified` (V_s V=1) uses strictly less SMEM than `producer_split` (V_s V=2)!
+    assert smem_by_mode["producer_unified"] < smem_by_mode["producer_split"]

@@ -1,0 +1,674 @@
+"""LayPipe Module 1 Algebraic Core (`f2_core.py`): 4 pure GF(2) primitives for layout resolution.
+
+Implements the exact four algebraic core functions from LAYPIPE_MINIMAL_SYSTEM_DESIGN.md:
+1. `solve_right_T(L_s, L_d)`             — 4-level cost-ordered right-inverse (V_reg -> V_slot -> V_lane -> V_warp)
+2. `solve_left_pi(L_s, L_d)`             — exact invertible affine left-propagation P @ M_d == M_s
+3. `factorize_filtration(...)`           — Law 2 filtration factorization for HBM<->Reg & SMEM<->Reg
+4. `synthesize_swizzle(...)`             — Law 1 joint XOR Swizzle synthesis over all read ports
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from laypipe.core.ir import F2Matrix, Layout, eye_f2, matmul_f2
+
+
+# ---------------------------------------------------------------------------
+# 1. Fundamental GF(2) bitmask linear algebra primitives
+# ---------------------------------------------------------------------------
+
+def matvec_f2(M: F2Matrix, vec: int) -> int:
+    """Multiply GF(2) matrix M (m x n) by bitmask column vector `vec`."""
+    out = 0
+    for r, row in enumerate(M.rows):
+        if (row & vec).bit_count() & 1:
+            out |= 1 << r
+    return out
+
+
+def xor_f2(a: F2Matrix, b: F2Matrix) -> F2Matrix:
+    if a.n_rows != b.n_rows or a.n_cols != b.n_cols:
+        raise ValueError(f"xor_f2 shape mismatch: ({a.n_rows},{a.n_cols}) vs ({b.n_rows},{b.n_cols})")
+    return F2Matrix(rows=tuple(ra ^ rb for ra, rb in zip(a.rows, b.rows)), n_cols=a.n_cols)
+
+
+def from_cols_f2(cols: list[int], n_rows: int) -> F2Matrix:
+    """Build an (n_rows x len(cols)) GF(2) matrix from integer column bitmasks."""
+    n_cols = len(cols)
+    rows = [0] * n_rows
+    for c, col_bits in enumerate(cols):
+        bits = col_bits
+        while bits:
+            lsb = bits & -bits
+            r = lsb.bit_length() - 1
+            if r < n_rows:
+                rows[r] |= 1 << c
+            bits ^= lsb
+    return F2Matrix(rows=tuple(rows), n_cols=n_cols)
+
+
+def slice_cols_f2(M: F2Matrix, start: int, end: int) -> F2Matrix:
+    cols = [M.col(c) for c in range(start, end)]
+    return from_cols_f2(cols, M.n_rows)
+
+
+def rref_f2(M: F2Matrix) -> tuple[list[int], list[int]]:
+    """Reduced row echelon form over GF(2). Returns (rref_rows, pivot_cols)."""
+    rows = list(M.rows)
+    n_rows = len(rows)
+    pivots: list[int] = []
+    r = 0
+    for c in range(M.n_cols):
+        if r >= n_rows:
+            break
+        mask = 1 << c
+        piv = -1
+        for i in range(r, n_rows):
+            if rows[i] & mask:
+                piv = i
+                break
+        if piv == -1:
+            continue
+        rows[r], rows[piv] = rows[piv], rows[r]
+        for i in range(n_rows):
+            if i != r and (rows[i] & mask):
+                rows[i] ^= rows[r]
+        pivots.append(c)
+        r += 1
+    return rows, pivots
+
+
+def rank_f2(M: F2Matrix) -> int:
+    return len(rref_f2(M)[1])
+
+
+def pivot_col_indices_f2(M: F2Matrix) -> tuple[int, ...]:
+    return tuple(rref_f2(M)[1])
+
+
+def kernel_basis_f2(M: F2Matrix) -> tuple[int, ...]:
+    """Return canonical sorted basis of ker(M) over GF(2) (each vector is an n_cols bitmask)."""
+    rref_rows, pivots = rref_f2(M)
+    piv_set = set(pivots)
+    basis: list[int] = []
+    for free_c in range(M.n_cols):
+        if free_c in piv_set:
+            continue
+        vec = 1 << free_c
+        for r_idx, piv_c in enumerate(pivots):
+            if rref_rows[r_idx] & (1 << free_c):
+                vec |= 1 << piv_c
+        basis.append(vec)
+    # Canonicalize ker basis via RREF on row matrix of basis vectors so ker(A) == ker(B) is exact!
+    if not basis:
+        return ()
+    ker_mat = F2Matrix(rows=tuple(basis), n_cols=M.n_cols)
+    canon_rows, _ = rref_f2(ker_mat)
+    return tuple(row for row in canon_rows if row != 0)
+
+
+def _insert_echelon_basis(echelon: dict[int, int], vec: int) -> bool:
+    """Try inserting `vec` into a bit-indexed GF(2) echelon basis; return True if linearly independent."""
+    v = vec
+    while v:
+        msb = v.bit_length() - 1
+        if msb in echelon:
+            v ^= echelon[msb]
+        else:
+            echelon[msb] = v
+            return True
+    return False
+
+
+def in_span_f2(basis_vecs: list[int], target: int) -> bool:
+    """Check whether `target` lies in span(basis_vecs) over GF(2)."""
+    echelon: dict[int, int] = {}
+    for b in basis_vecs:
+        _insert_echelon_basis(echelon, b)
+    v = target
+    while v:
+        msb = v.bit_length() - 1
+        if msb in echelon:
+            v ^= echelon[msb]
+        else:
+            return False
+    return True
+
+
+def invert_f2(M: F2Matrix) -> F2Matrix | None:
+    """Invert square GF(2) matrix M; returns None if singular."""
+    if M.n_rows != M.n_cols:
+        return None
+    n = M.n_rows
+    left = list(M.rows)
+    right = [1 << i for i in range(n)]
+    for c in range(n):
+        mask = 1 << c
+        piv = -1
+        for i in range(c, n):
+            if left[i] & mask:
+                piv = i
+                break
+        if piv == -1:
+            return None
+        left[c], left[piv] = left[piv], left[c]
+        right[c], right[piv] = right[piv], right[c]
+        for i in range(n):
+            if i != c and (left[i] & mask):
+                left[i] ^= left[c]
+                right[i] ^= right[c]
+    return F2Matrix(rows=tuple(right), n_cols=n)
+
+
+def extend_to_invertible_f2(
+    src_cols: list[int],
+    dst_cols: list[int],
+    n_rows: int,
+) -> F2Matrix | None:
+    """Construct invertible P in GL(n_rows, F2) satisfying P @ src_cols[k] == dst_cols[k] for all k."""
+    if len(src_cols) != len(dst_cols):
+        return None
+    s_ech: dict[int, int] = {}
+    d_ech: dict[int, int] = {}
+    s_full = list(src_cols)
+    d_full = list(dst_cols)
+    for sc, dc in zip(src_cols, dst_cols):
+        if not _insert_echelon_basis(s_ech, sc) or not _insert_echelon_basis(d_ech, dc):
+            return None
+
+    for bit in range(n_rows):
+        u = 1 << bit
+        if _insert_echelon_basis(s_ech, u):
+            s_full.append(u)
+    for bit in range(n_rows):
+        u = 1 << bit
+        if _insert_echelon_basis(d_ech, u):
+            d_full.append(u)
+
+    if len(s_full) != n_rows or len(d_full) != n_rows:
+        return None
+    S_inv = invert_f2(from_cols_f2(s_full, n_rows))
+    if S_inv is None:
+        return None
+    return matmul_f2(from_cols_f2(d_full, n_rows), S_inv)
+
+
+def apply_left_pi(lay: Layout, P: F2Matrix, c: int) -> Layout:
+    """Apply left affine permutation pi(y) = P @ y ^ c directly onto Layout."""
+    return Layout(
+        M=matmul_f2(P, lay.M),
+        b=matvec_f2(P, lay.b) ^ c,
+        dims=lay.dims,
+        repeat=lay.repeat,
+    )
+
+
+def apply_view_forward(lay: Layout, view_matrix: F2Matrix | None) -> Layout:
+    """Push Layout forward through a folded zero-copy Edge.view_matrix."""
+    if view_matrix is None or view_matrix.is_identity():
+        return lay
+    return Layout(
+        M=matmul_f2(view_matrix, lay.M),
+        b=matvec_f2(view_matrix, lay.b),
+        dims=lay.dims,
+        repeat=lay.repeat,
+    )
+
+
+def apply_view_backward(lay: Layout, view_matrix: F2Matrix | None) -> Layout:
+    """Pull Layout backward through an invertible Edge.view_matrix."""
+    if view_matrix is None or view_matrix.is_identity():
+        return lay
+    inv_v = invert_f2(view_matrix)
+    if inv_v is None:
+        raise ValueError("Non-invertible view_matrix cannot be pulled backward")
+    return Layout(
+        M=matmul_f2(inv_v, lay.M),
+        b=matvec_f2(inv_v, lay.b),
+        dims=lay.dims,
+        repeat=lay.repeat,
+    )
+
+
+def check_affine_preserves_box(P: F2Matrix, c: int, valid_shape: tuple[int, ...]) -> bool:
+    """Guard 2 (B_valid tail-block safety): check whether affine pi(y) = P@y ^ c satisfies pi(B_valid) == B_valid."""
+    if not valid_shape:
+        return True
+    # Fast exact path: if every dim is a power of 2, B_valid is the entire F2 hypercube -> every bijection preserves it!
+    if all(d > 0 and (d & (d - 1)) == 0 for d in valid_shape):
+        return invert_f2(P) is not None
+
+    # General tail-block check: verify each non-power-of-2 axis stays fixed (identity on its bit slice)
+    # or check directly when total box size is small.
+    axis_bit_ranges: list[tuple[int, int, int]] = []  # (start_bit, n_bits, dim)
+    cur = 0
+    for d in reversed(valid_shape):
+        nb = (d - 1).bit_length() if d > 1 else 0
+        axis_bit_ranges.append((cur, nb, d))
+        cur += nb
+    if cur != P.n_rows:
+        return False
+
+    # Sufficient & fast exact check when non-power-of-2 axes are untouched by P and c
+    all_non_pow2_fixed = True
+    for start, nb, d in axis_bit_ranges:
+        if d > 0 and (d & (d - 1)) == 0:
+            continue
+        for b in range(start, start + nb):
+            if P.rows[b] != (1 << b) or ((c >> b) & 1) != 0:
+                all_non_pow2_fixed = False
+                break
+    if all_non_pow2_fixed:
+        return invert_f2(P) is not None
+
+    # Small-box exact enumeration fallback (<= 4096 points)
+    total_pts = 1
+    for d in valid_shape:
+        total_pts *= max(1, d)
+    if total_pts > 4096:
+        return False
+    for idx in range(total_pts):
+        rem = idx
+        y = 0
+        for start, nb, d in axis_bit_ranges:
+            coord = rem % d
+            rem //= d
+            y |= coord << start
+        y2 = matvec_f2(P, y) ^ c
+        for start, nb, d in axis_bit_ranges:
+            coord2 = (y2 >> start) & ((1 << nb) - 1) if nb > 0 else 0
+            if coord2 >= d:
+                return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 2. Core Function 1: 4-level cost-ordered right-inverse `solve_right_T`
+# ---------------------------------------------------------------------------
+
+def _build_right_inverse_f2(
+    x_basis: list[int],
+    y_basis: list[int],
+    n_in: int,
+    n_out: int,
+) -> F2Matrix:
+    """Build J* (n_in x n_out) satisfying J* @ y_basis[k] == x_basis[k] for all k (and 0 on complement)."""
+    # Extend y_basis to a full basis of F2^{n_out} mapping complement vectors to 0
+    ech: dict[int, int] = {}
+    y_full = list(y_basis)
+    x_full = list(x_basis)
+    for yv in y_basis:
+        _insert_echelon_basis(ech, yv)
+    for bit in range(n_out):
+        u = 1 << bit
+        if _insert_echelon_basis(ech, u):
+            y_full.append(u)
+            x_full.append(0)
+    Y_inv = invert_f2(from_cols_f2(y_full, n_out))
+    assert Y_inv is not None
+    return matmul_f2(from_cols_f2(x_full, n_in), Y_inv)
+
+
+def solve_right_T(L_s: Layout, L_d: Layout) -> tuple[F2Matrix, int] | None:
+    """Core Function 1 (Right-multiplication data movement): solve L_s(T(h)) == L_d(h).
+
+    Extracts basis in strict hardware-cost order:
+      V_reg (0-instr rename) -> V_slot (prmt/shift) -> V_lane (SHFL) -> V_warp (SMEM)
+    so when L_s carries broadcast replicas, the single closed-form solution T* achieves
+    provably minimal communication rank at EVERY hardware hierarchy tier simultaneously.
+    """
+    if L_s.M.n_rows != L_d.M.n_rows or L_s.dims != L_d.dims or L_s.repeat != L_d.repeat:
+        return None
+    n_slot, n_reg, n_lane, n_warp = L_s.dims
+    total = sum(L_s.dims)
+    n_out = L_s.M.n_rows
+
+    # Key: V_reg before V_slot inside F0 -> prefer 0-instruction register rename over prmt/shift
+    col_order = (
+        list(range(n_slot, n_slot + n_reg))
+        + list(range(0, n_slot))
+        + list(range(n_slot + n_reg, n_slot + n_reg + n_lane))
+        + list(range(n_slot + n_reg + n_lane, total))
+    )
+    echelon: dict[int, int] = {}
+    y_basis: list[int] = []
+    x_basis: list[int] = []
+    for c in col_order:
+        v = L_s.M.col(c)
+        if _insert_echelon_basis(echelon, v):
+            y_basis.append(v)
+            x_basis.append(1 << c)
+
+    # Verify im(M_d) <= im(M_s) and (b_d ^ b_s) in im(M_s)
+    for c in range(total):
+        if not in_span_f2(y_basis, L_d.M.col(c)):
+            return None
+    if not in_span_f2(y_basis, L_d.b ^ L_s.b):
+        return None
+
+    J_star = _build_right_inverse_f2(x_basis, y_basis, total, n_out)
+    diff_M = xor_f2(L_d.M, L_s.M)
+    T_mat = xor_f2(eye_f2(total), matmul_f2(J_star, diff_M))
+    t_vec = matvec_f2(J_star, L_d.b ^ L_s.b)
+    return T_mat, t_vec
+
+
+def classify_right_T(T_mat: F2Matrix, t_vec: int, dims: tuple[int, int, int, int]) -> str:
+    """Classify the exact hardware tier required to execute h_src = T_mat @ h_dst ^ t_vec."""
+    n_slot, n_reg, n_lane, n_warp = dims
+    total = sum(dims)
+    delta = xor_f2(T_mat, eye_f2(total))
+    if all(r == 0 for r in delta.rows) and t_vec == 0:
+        return "identity"
+
+    s_end = n_slot
+    r_end = s_end + n_reg
+    l_end = r_end + n_lane
+
+    def _rows_active(lo: int, hi: int) -> bool:
+        return any(delta.rows[r] != 0 or ((t_vec >> r) & 1) != 0 for r in range(lo, hi))
+
+    if _rows_active(l_end, total):
+        return "cross_warp_smem"
+    if _rows_active(r_end, l_end):
+        return "intra_warp_shfl"
+    if _rows_active(0, s_end):
+        return "intra_thread_slot"
+    # Only V_reg rows change: 0-instr compile-time rename iff V_reg depends ONLY on V_reg (not lane/warp/slot)
+    non_reg_mask = ((1 << total) - 1) ^ (((1 << n_reg) - 1) << n_slot)
+    if any((delta.rows[r] & non_reg_mask) != 0 for r in range(s_end, r_end)):
+        return "intra_thread_select"
+    return "zero_reg_rename"
+
+
+def extract_bfly_shfl_rounds(
+    T_mat: F2Matrix,
+    dims: tuple[int, int, int, int],
+    t_vec: int = 0,
+) -> tuple[int, tuple[int, ...]]:
+    """Compute exact minimum warp-SHFL round count and butterfly masks.
+
+    - Each linearly independent column of `T[lane <- F0]` requires 1 butterfly exchange round (`shfl.sync.bfly`).
+    - If any lane row NOT already participating in `T[lane <- F0]` changes via `T[lane <- lane]` or `t_lane`,
+      an extra `shfl.sync.idx` / `shfl.sync.bfly` round handles the pure lane-to-lane permutation.
+    """
+    n_slot, n_reg, n_lane, _ = dims
+    n_f0 = n_slot + n_reg
+    if n_lane == 0:
+        return 0, ()
+    f0_mask = (1 << n_f0) - 1
+    lane_mask = ((1 << n_lane) - 1) << n_f0
+    t_lane = (t_vec >> n_f0) & ((1 << n_lane) - 1)
+
+    sub_rows = tuple(T_mat.rows[n_f0 + i] & f0_mask for i in range(n_lane))
+    sub = F2Matrix(rows=sub_rows, n_cols=n_f0)
+    r_f0 = rank_f2(sub)
+    masks: list[int] = []
+    for c in pivot_col_indices_f2(sub):
+        m = sub.col(c)
+        if m != 0:
+            masks.append(m)
+
+    # Check whether any lane row NOT touched by F0->lane has a lane->lane or constant shift
+    untouched_changed = False
+    pure_lane_identity = True
+    for i in range(n_lane):
+        lane_part = (T_mat.rows[n_f0 + i] & lane_mask) >> n_f0
+        if lane_part != (1 << i):
+            pure_lane_identity = False
+        if sub_rows[i] == 0:
+            if lane_part != (1 << i) or ((t_lane >> i) & 1) != 0:
+                untouched_changed = True
+
+    rounds = r_f0
+    if r_f0 == 0:
+        if not pure_lane_identity or t_lane != 0:
+            rounds = 1
+            if pure_lane_identity and t_lane != 0:
+                masks.append(t_lane)
+    elif untouched_changed:
+        rounds += 1
+    return rounds, tuple(masks)
+
+
+# ---------------------------------------------------------------------------
+# 3. Core Function 2: Invertible left-propagation `solve_left_pi`
+# ---------------------------------------------------------------------------
+
+def solve_left_pi(L_s: Layout, L_d: Layout) -> tuple[F2Matrix, int] | None:
+    """Core Function 2 (Left-multiplication propagation): solve invertible pi(y) = P@y ^ c with pi(L_d(h)) == L_s(h).
+
+    Necessary & sufficient condition: L_s.repeat == L_d.repeat and ker(M_s) == ker(M_d).
+    Strict direction convention: P @ M_d == M_s (prevents inverse-cycle direction bugs).
+    """
+    if L_s.repeat != L_d.repeat or L_s.M.n_rows != L_d.M.n_rows or L_s.M.n_cols != L_d.M.n_cols:
+        return None
+    if kernel_basis_f2(L_s.M) != kernel_basis_f2(L_d.M):
+        return None
+    pivots = pivot_col_indices_f2(L_d.M)
+    src_cols = [L_d.M.col(c) for c in pivots]
+    dst_cols = [L_s.M.col(c) for c in pivots]
+    P = extend_to_invertible_f2(src_cols, dst_cols, L_d.M.n_rows)
+    if P is None or matmul_f2(P, L_d.M) != L_s.M:
+        return None
+    c = L_s.b ^ matvec_f2(P, L_d.b)
+    return P, c
+
+
+# ---------------------------------------------------------------------------
+# 4. Core Function 3: Law 2 Filtration Factorization `factorize_filtration`
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class FiltrationResult:
+    L_mid: Layout
+    rounds: int
+    masks: tuple[int, ...]
+    bank_conflict_way: int
+
+
+def eval_bank_conflict_way(
+    smem_elem_addr_mat: F2Matrix,
+    dims: tuple[int, int, int, int],
+    elem_bits: int,
+    *,
+    access_bytes: int = 4,
+) -> int:
+    """Exact 32-bank SMEM bank-conflict way (properly ignoring same-word broadcasts).
+
+    - `access_bytes=4` (default): 32-lane single-wavefront 32-bit transaction (`ld.shared.b32`).
+    - `access_bytes=16`: 128-bit vector transaction (`ld.shared.v4` / `ldmatrix`), issued in
+      4 sub-wavefronts of 8 lanes where each lane fetches 4 consecutive 32-bit banks.
+    """
+    n_slot, n_reg, n_lane, _ = dims
+    n_f0 = n_slot + n_reg
+    if n_lane == 0:
+        return 1
+    ebits = max(1, elem_bits)
+    n_lanes = 1 << min(n_lane, 5)
+    words_per_lane = max(1, access_bytes // 4)
+    lanes_per_wave = max(1, min(n_lanes, 32 // words_per_lane))
+
+    worst_way = 1
+    for wave_start in range(0, n_lanes, lanes_per_wave):
+        words_per_bank: dict[int, set[int]] = {}
+        for lane in range(wave_start, min(n_lanes, wave_start + lanes_per_wave)):
+            h = lane << n_f0
+            elem_idx = matvec_f2(smem_elem_addr_mat, h)
+            base_word = (elem_idx * ebits) >> 5
+            for w in range(words_per_lane):
+                word_addr = base_word + w
+                bank = word_addr & 31
+                words_per_bank.setdefault(bank, set()).add(word_addr)
+        way = max((len(ws) for ws in words_per_bank.values()), default=1)
+        if way > worst_way:
+            worst_way = way
+    return worst_way
+
+
+def factorize_filtration(
+    L_reg: Layout,
+    elem_bits: int,
+    vec_logic_bits: tuple[int, ...],
+    max_rounds: int,
+    *,
+    direction: str = "load",
+    smem_addr_mat: F2Matrix | None = None,
+    access_bytes: int = 16,
+) -> FiltrationResult | None:
+    """Core Function 3 (Law 2): unified HBM<->Reg and SMEM<->Reg 128-bit coalesced load/store + min Warp-SHFL.
+
+    Necessary & sufficient theorem:
+      V_vec(vec_logic_bits) <= span(M_reg[:, F1])  AND  len(vec_logic_bits) <= dim(F0).
+    Uses exact minimal basis replacement so unaffected lane columns stay fixed at their exact lane indices,
+    achieving provably minimal SHFL round count = dim(V_vec / (V_vec ∩ span(F0))) with zero spurious lane shifts.
+    """
+    n_slot, n_reg, n_lane, n_warp = L_reg.dims
+    n_f0 = n_slot + n_reg
+    n_f1 = n_f0 + n_lane
+    n_out = L_reg.M.n_rows
+
+    if len(vec_logic_bits) > n_f0:
+        return None
+    f0_cols = [L_reg.M.col(c) for c in range(n_f0)]
+    lane_cols = [L_reg.M.col(c) for c in range(n_f0, n_f1)]
+    f1_cols = f0_cols + lane_cols
+    for b in vec_logic_bits:
+        if b < 0 or b >= n_out or not in_span_f2(f1_cols, 1 << b):
+            return None
+
+    # Step 1: Build mid_f0 = vec_logic_bits + independent original F0 columns; collect evicted F0 columns.
+    f0_ech: dict[int, int] = {}
+    mid_f0: list[int] = []
+    for b in vec_logic_bits:
+        u = 1 << b
+        if _insert_echelon_basis(f0_ech, u):
+            mid_f0.append(u)
+
+    evicted_f0: list[int] = []
+    for col_v in f0_cols:
+        if len(mid_f0) < n_f0:
+            if _insert_echelon_basis(f0_ech, col_v):
+                mid_f0.append(col_v)
+            # Duplicate/dependent original F0 cols are already in span(mid_f0)
+        else:
+            if not in_span_f2(mid_f0, col_v):
+                evicted_f0.append(col_v)
+    while len(mid_f0) < n_f0:
+        mid_f0.append(0)
+
+    # Step 2: Keep every unaffected lane column in its exact lane index; drop evicted_f0 into vacated lane slots!
+    f1_ech = dict(f0_ech)
+    mid_lane: list[int | None] = [None] * n_lane
+    vacated_slots: list[int] = []
+    for i, l_col in enumerate(lane_cols):
+        if _insert_echelon_basis(f1_ech, l_col):
+            mid_lane[i] = l_col
+        else:
+            vacated_slots.append(i)
+
+    # Filter evicted_f0 to those not yet in f1_ech and place directly into vacated lane slots
+    ev_iter = [v for v in evicted_f0 if _insert_echelon_basis(f1_ech, v)]
+    for slot_idx in vacated_slots:
+        if ev_iter:
+            mid_lane[slot_idx] = ev_iter.pop(0)
+        else:
+            # Original lane column was a broadcast replica; keep it to preserve broadcast structure
+            mid_lane[slot_idx] = lane_cols[slot_idx]
+
+    mid_f1_cols = mid_f0 + [c if c is not None else 0 for c in mid_lane]
+    warp_cols = [L_reg.M.col(c) for c in range(n_f1, n_f1 + n_warp)]
+    L_mid = Layout(
+        M=from_cols_f2(mid_f1_cols + warp_cols, n_out),
+        b=L_reg.b,
+        dims=L_reg.dims,
+        repeat=L_reg.repeat,
+    )
+
+    res = solve_right_T(L_mid, L_reg) if direction == "load" else solve_right_T(L_reg, L_mid)
+    if res is None:
+        return None
+    T_local, t_local = res
+    if classify_right_T(T_local, t_local, L_reg.dims) == "cross_warp_smem":
+        return None
+
+    rounds, masks = extract_bfly_shfl_rounds(T_local, L_reg.dims, t_local)
+    if rounds > max_rounds:
+        return None
+
+    bc_way = (
+        eval_bank_conflict_way(
+            matmul_f2(smem_addr_mat, L_mid.M), L_reg.dims, elem_bits, access_bytes=access_bytes
+        )
+        if smem_addr_mat is not None
+        else 1
+    )
+    return FiltrationResult(L_mid=L_mid, rounds=rounds, masks=masks, bank_conflict_way=bc_way)
+
+
+# ---------------------------------------------------------------------------
+# 5. Core Function 4: Law 1 Joint XOR Swizzle Synthesis `synthesize_swizzle`
+# ---------------------------------------------------------------------------
+
+def make_xor_swizzle_f2(num_bits: int, b_bits: int, m_base: int, s_shift: int) -> F2Matrix:
+    """Build GF(2) CuTe/Hopper Swizzle<B, M, S> matrix: bit (m_base+k) ^= bit (m_base+s_shift+k) for k in 0..B-1."""
+    rows = [1 << i for i in range(num_bits)]
+    for k in range(b_bits):
+        dst = m_base + k
+        src = m_base + s_shift + k
+        if 0 <= dst < num_bits and 0 <= src < num_bits and dst != src:
+            rows[dst] |= 1 << src
+    return F2Matrix(rows=tuple(rows), n_cols=num_bits)
+
+
+def legal_swizzles_for_dtype(elem_bits: int, num_bits: int, tma_restricted: bool) -> list[tuple[int, int, int]]:
+    """Return legal CuTe/Hopper XOR Swizzles (B, M, S) in element-index space for `elem_bits`.
+
+    16B atom = 128 bits -> M_atom = log2(128 / elem_bits) (3 for fp16, 4 for fp8, 2 for fp32).
+    Hopper TMA supports None (B=0), 32B (B=1), 64B (B=2), 128B (B=3) across any tile row-stride shift S >= B.
+    When `tma_restricted=False`, also allows 4B-atom swizzles (M_word) for 32-bit scalar SMEM loads.
+    """
+    m_atom = max(0, (128 // max(1, elem_bits)).bit_length() - 1)
+    m_word = max(0, (32 // max(1, elem_bits)).bit_length() - 1)
+    cands: list[tuple[int, int, int]] = [(0, m_atom, 3)]
+    seen: set[tuple[int, int, int]] = set(cands)
+    m_list = (m_atom,) if tma_restricted else (m_atom, m_word)
+    for m_base in m_list:
+        max_b = 3 if m_base == m_atom else min(5, num_bits - m_base)
+        for b in range(1, max_b + 1):
+            for s in range(b, num_bits - m_base - b + 1):
+                cand = (b, m_base, s)
+                if cand not in seen:
+                    seen.add(cand)
+                    cands.append(cand)
+    return cands
+
+
+def synthesize_swizzle(
+    read_ports: list[tuple[F2Matrix, tuple[int, int, int, int]]],
+    num_bits: int,
+    elem_bits: int,
+    *,
+    tma_restricted: bool = False,
+    access_bytes: int = 16,
+) -> tuple[tuple[int, int, int], int]:
+    """Core Function 4 (Law 1): jointly choose XOR Swizzle (B, M, S) minimizing total bank conflicts across all read ports."""
+    if not read_ports:
+        m_atom = max(0, (128 // max(1, elem_bits)).bit_length() - 1)
+        return (0, m_atom, 3), 1
+    candidates = legal_swizzles_for_dtype(elem_bits, num_bits, tma_restricted)
+    best_sw = candidates[0]
+    best_bc = 10**9
+    for sw in candidates:
+        S = make_xor_swizzle_f2(num_bits, *sw)
+        total_bc = sum(
+            eval_bank_conflict_way(matmul_f2(S, port_phi), port_dims, elem_bits, access_bytes=access_bytes)
+            for port_phi, port_dims in read_ports
+        )
+        if total_bc < best_bc:
+            best_sw = sw
+            best_bc = total_bc
+            if total_bc == len(read_ports):  # All read ports are 1-way conflict-free!
+                break
+    return best_sw, best_bc
