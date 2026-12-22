@@ -313,8 +313,8 @@ def emit_load_mechanisms(
             c = CarrierContract(
                 edge_id=edge.id, scope="shared", loop_id=lid, loop_depth=depth, phase=phase,
                 smem_map=eye_f2(smem_bits), swizzle=sw, tile_bytes=tbytes, extra_smem_bytes=tbytes,
-                can_async_copy=True, last_use_op=edge.dst_op, gmem_sectors_32b=ideal_sec,
-                shfl_words=0, bar_ops=0, bank_conflict_way=bc, call_action=action,
+                can_async_copy=True, last_use_op=edge.dst_op, early_release=True,
+                gmem_sectors_32b=ideal_sec, shfl_words=0, bar_ops=0, bank_conflict_way=bc, call_action=action,
             )
             plans.append(_build_single_plan(graph, action, edge, c, L_d_dst, fp_steps))
         else:
@@ -329,8 +329,8 @@ def emit_load_mechanisms(
             c = CarrierContract(
                 edge_id=edge.id, scope="shared", loop_id=lid, loop_depth=depth, phase=phase,
                 smem_map=eye_f2(smem_bits), swizzle=sw, tile_bytes=tbytes, extra_smem_bytes=tbytes,
-                can_async_copy=True, last_use_op=edge.dst_op, gmem_sectors_32b=ideal_sec,
-                shfl_words=shfl_w, bar_ops=0, bank_conflict_way=bc_s, call_action=action,
+                can_async_copy=True, last_use_op=edge.dst_op, early_release=True,
+                gmem_sectors_32b=ideal_sec, shfl_words=shfl_w, bar_ops=0, bank_conflict_way=bc_s, call_action=action,
             )
             plans.append(_build_single_plan(graph, action, edge, c, L_d_dst, fp_steps))
 
@@ -405,6 +405,7 @@ def emit_load_mechanisms(
                     smem_map=(eye_f2(smem_bits) if sc_use == "shared" else None),
                     swizzle=sw, tile_bytes=tbytes, extra_smem_bytes=extra_sm,
                     can_async_copy=(sc_use == "shared"), last_use_op=edge.dst_op,
+                    early_release=(sc_use == "shared" and allow_reg),
                     gmem_sectors_32b=ideal_sec, bank_conflict_way=bc,
                     prep_action=prep_tag, call_action=f"mech2_prepack_hbm_{sc_use}",
                 )
@@ -728,6 +729,16 @@ def _is_multi_consumer_fork(graph: Graph, node_id: int) -> bool:
     return len(graph.out_edges(node_id)) >= 2
 
 
+def _effective_depth(graph: Graph, fp: tuple[PropStep, ...]) -> int:
+    """Count non-trivial propagation hops; zero-branching pure elem/cast pass-throughs do not starve
+    multi-op fused activations (e.g. Triton TTIR `sigmoid = subf->exp->addf->divf->mulf`)."""
+    return sum(
+        0 if (st.rewrite is None and st.mutated_node_id is not None and graph.nodes[st.mutated_node_id].kind in ("elem", "cast"))
+        else 1
+        for st in fp
+    )
+
+
 def _solve_and_subgoals(
     graph: Graph,
     and_steps: list[PropStep],
@@ -739,7 +750,7 @@ def _solve_and_subgoals(
     max_depth: int,
     origin_depth: int,
 ) -> list[CandidatePlan]:
-    if len(fp_prefix) >= max_depth:
+    if _effective_depth(graph, fp_prefix) >= max_depth or len(fp_prefix) >= max(max_depth * 3, 14):
         return []
     per_branch: list[list[CandidatePlan]] = []
     for st in and_steps:
@@ -790,7 +801,7 @@ def propagate_edge(
     while queue:
         eid, cur_Ls, cur_Ld, dirs, s_sc, t_sc, fp, last_op = queue.popleft()
         key = (eid, cur_Ls, cur_Ld, dirs, s_sc, t_sc)
-        if key in visited or len(fp) > max_depth:
+        if key in visited or _effective_depth(graph, fp) > max_depth or len(fp) > max(max_depth * 3, 14):
             continue
         visited.add(key)
         edge = graph.edges[eid]
@@ -818,7 +829,15 @@ def propagate_edge(
                 continue
 
             # Pure scope conflict gate: left-multiplication MUST NOT skip S2R/R2S — only try WGMMA bilinear dual!
-            if not scopes_ok:
+            # Also try WGMMA bilinear dual on Hopper FP8 non-K-major `load -> wgmma.rhs` (no MN-major SMEM support).
+            is_fp8_rhs_dual = (
+                scopes_ok
+                and d == "down"
+                and op.kind == "wgmma"
+                and edge.dst_port == "rhs"
+                and edge.elem_bits not in arch.wgmma_mn_major_bits
+            )
+            if (not scopes_ok) or is_fp8_rhs_dual:
                 if d == "down" and op.kind in ("wgmma", "mma"):
                     dual_branches = try_wgmma_bilinear_dual(graph, op, edge, cur_Ls, cur_Ld, fwd, bwd, arch)
                     for and_steps in dual_branches:
@@ -839,7 +858,8 @@ def propagate_edge(
                                     max_depth, origin_depth,
                                 )
                             )
-                continue
+                if not scopes_ok:
+                    continue
 
             # Intermediate op: apply unified 1-law axis equivariance
             mech0_hits, or_branches = apply_axis_equivariance(

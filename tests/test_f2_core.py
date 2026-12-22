@@ -301,3 +301,67 @@ def test_subbyte_fp4_bank_conflict_and_swizzle():
     # 128-bit atom for FP4 holds 32 elems -> m_atom = log2(32) = 5!
     sws = legal_swizzles_for_dtype(elem_bits=4, num_bits=12, tma_restricted=True)
     assert sws[0][1] == 5
+
+
+def test_derive_intra_tile_pack_matrix_arbitrary_precisions_and_subbyte_hbm():
+    """Prove general GF(2) intra-tile 128b/256b packing derives exact `P_tile`, `P_tile_inv`, `P_strip`,
+    `SharedLinearLayout` bases, and transparent bit-packed roundtrips across W8A16/W4A16/W2A16/W4A8 + BK=32."""
+    import torch
+    from laypipe.core.f2_core import derive_intra_tile_pack_matrix, f2_matrix_to_shared_linear_bases
+    from laypipe.core.infer import _mma_rowcol_layout
+    from laypipe.core.ir import HbmBoundary, build_hbm_bit_strides
+    from laypipe.runtime.repack import _pack_subbyte_last_dim, make_f2_2d_repacker, unpack_subbyte_tensor
+
+    # 1. Sub-byte HbmBoundary Guard 1 & Guard 1b (both power-of-2 and Llama-3 non-pow2 N=14336!)
+    hb_pow2_w4 = HbmBoundary(
+        tensor_name="W4", dtype="uint4", elem_bits=4, base_bytes=0,
+        bit_strides=build_hbm_bit_strides((64, 64), (256, 1), elem_bits=4),
+        valid_shape=(64, 64), mutability="static_weight",
+    )
+    assert hb_pow2_w4.can_fold_to_f2() is True
+    assert hb_pow2_w4.can_tile_g2s_tma() is True
+
+    hb_llama_w4 = HbmBoundary(
+        tensor_name="W4_llama", dtype="uint4", elem_bits=4, base_bytes=0,
+        bit_strides=build_hbm_bit_strides((64, 64), (14336, 1), elem_bits=4),
+        valid_shape=(64, 64), mutability="static_weight",
+    )
+    assert hb_llama_w4.can_fold_to_f2() is False
+    assert hb_llama_w4.can_tile_g2s_tma() is True
+
+    # 2. General GF(2) derivation across W8A16 (BK=32/64/128), W4A16 (BK=64/128), W2A16 (BK=128), W4A8 (BK=64)
+    cases = [
+        ((64, 64), 8, 16, False, (16, 64), 256),
+        ((64, 32), 8, 16, False, (16, 32), 128),
+        ((64, 64), 4, 16, False, (16, 64), 128),
+        ((64, 128), 4, 16, False, (16, 128), 256),
+        ((64, 128), 2, 16, False, (16, 128), 128),
+        ((64, 64), 4, 8, True, (16, 64), 128),
+    ]
+    for shape, src_b, mma_b, fp8_a, exp_strip, exp_lane_bits in cases:
+        L = _mma_rowcol_layout(shape, mma_b, 2, is_fp8_wgmma_a=fp8_a)
+        spec = derive_intra_tile_pack_matrix(L, shape, src_elem_bits=src_b, mma_elem_bits=mma_b)
+        assert spec is not None
+        assert spec.strip_shape == exp_strip
+        assert (1 << spec.n_f0_strip_bits) * src_b == exp_lane_bits
+        assert matmul_f2(spec.P_tile, spec.P_tile_inv).is_identity()
+        bases = f2_matrix_to_shared_linear_bases(spec.P_tile, shape)
+        assert len(bases) == (shape[0].bit_length() - 1) + (shape[1].bit_length() - 1)
+        assert len({tuple(b) for b in bases}) == len(bases)
+
+        # Round-trip test including transparent sub-byte packed uint8 input & output
+        W_log = torch.randint(0, 1 << min(src_b, 7), (shape[1], shape[0]), dtype=torch.uint8)
+        if src_b < 8:
+            W_packed_in = _pack_subbyte_last_dim(W_log, src_b)
+            repack = make_f2_2d_repacker(
+                spec.P_strip.rows, 0, tile_shape=spec.strip_shape, pre_transpose=True,
+                elem_bits=src_b, pack_subbyte=True, expected_in_last_dim=shape[0],
+            )
+            packed_out = repack(W_packed_in)
+            assert packed_out.shape == (shape[0], shape[1] // (8 // src_b))
+            unp = unpack_subbyte_tensor(packed_out, src_b)
+        else:
+            repack = make_f2_2d_repacker(spec.P_strip.rows, 0, tile_shape=spec.strip_shape, pre_transpose=True, elem_bits=src_b)
+            unp = repack(W_log)
+        recovered = make_f2_2d_repacker(spec.P_tile_inv.rows, 0, tile_shape=shape)(unp)
+        assert torch.equal(recovered, W_log.T)

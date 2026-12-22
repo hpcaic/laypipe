@@ -672,3 +672,167 @@ def synthesize_swizzle(
             if total_bc == len(read_ports):  # All read ports are 1-way conflict-free!
                 break
     return best_sw, best_bc
+
+
+# ---------------------------------------------------------------------------
+# 6. General Algebraic Intra-Tile Coalesced Packing Derivation (Any elem_bits & Layout)
+# ---------------------------------------------------------------------------
+
+def ptx_mma_f0_sort_key(
+    vec: int,
+    col_nb: int,
+    orig_c: int,
+    mma_elem_bits: int,
+    role: str = "wgmma_a",
+) -> tuple[int, int]:
+    """Canonical NVIDIA PTX `m16n8` intra-thread `F0` register ordering for any `mma_elem_bits`.
+
+    Derived purely from PTX MMA geometry (zero dtype-specific branches):
+      - `k_vec  = max(1, 32 // max(1, mma_elem_bits))`   (elements packed per 32-bit register: 2 for fp16, 4 for fp8)
+      - `k_atom = max(8, 256 // max(1, mma_elem_bits))`  (K span of one m16n8 MMA atom: 16 for fp16, 32 for fp8)
+    Order: [inner k_vec col bits, row_3, remaining k_atom col bits (or all cols for acc), high rows, high cols].
+    """
+    if vec == 0 or (vec & (vec - 1)) != 0:
+        return (9, orig_c)
+    lb = vec.bit_length() - 1
+    is_row = lb >= col_nb
+    ax_bit = (lb - col_nb) if is_row else lb
+    n_kvec = max(1, (max(1, 32 // max(1, mma_elem_bits))).bit_length() - 1)
+    n_katom = (max(8, 256 // max(1, mma_elem_bits))).bit_length() - 1
+    if not is_row and ax_bit < n_kvec:
+        return (0, ax_bit)
+    if is_row and ax_bit == 3:
+        return (1, 0)
+    if role == "wgmma_a":
+        if not is_row and ax_bit < n_katom:
+            return (2, ax_bit)
+        if is_row:
+            return (3, ax_bit)
+        return (4, ax_bit)
+    # Accumulator (`wgmma_c`): all remaining col bits before high row bits
+    if not is_row:
+        return (2, ax_bit)
+    return (3, ax_bit)
+
+
+@dataclass(frozen=True)
+class IntraTilePackSpec:
+    """Exact GF(2) intra-tile coalesced PrepackHBM specification derived purely from a target `Layout`."""
+
+    tile_shape: tuple[int, int]   # Full on-chip 2D tile `(H, W)`
+    strip_shape: tuple[int, int]  # Minimal atomic warp-strip `(strip_H, strip_W)` tiled across global HBM
+    P_tile: F2Matrix              # Full tile bijection: `logical_coord = P_tile @ packed_coord`
+    P_tile_inv: F2Matrix          # Exact inverse: `packed_coord = P_tile_inv @ logical_coord`
+    P_strip: F2Matrix             # Strip bijection on `strip_shape`: `logical_strip = P_strip @ packed_strip`
+    n_f0_strip_bits: int          # Contiguous intra-thread bits at packed_col[0..n_f0_strip_bits-1]
+    src_elem_bits: int            # Element bitwidth of the prepacked HBM/SMEM tensor (2, 4, 8, 16, ...)
+
+
+def derive_intra_tile_pack_matrix(
+    L_target: Layout,
+    tile_shape: tuple[int, int],
+    src_elem_bits: int,
+    *,
+    mma_elem_bits: int | None = None,
+    role: str = "wgmma_a",
+    min_lane_bits: int = 128,
+    prefer_lane_bits: int = 256,
+) -> IntraTilePackSpec | None:
+    """Derive the exact GF(2) intra-tile 128b/256b coalesced packing matrix `P_tile` for ANY `src_elem_bits`
+    (W2, W4/INT4/FP4, W8/FP8/INT8, W16, ...) and ANY full-rank 2D target register `Layout`.
+
+    Places each thread's intra-strip `F0` elements (`V_slot` + low `V_reg`) contiguously at packed inner bits
+    `0 .. n_f0_strip_bits-1` so `ld.shared.v4` / `ld.global.v4` is 100% 128-bit coalesced with zero scalar loads,
+    while preserving identity high-order strip tiling across arbitrary global shapes `(N % strip_H == 0, K % strip_W == 0)`.
+    """
+    h, w = int(tile_shape[0]), int(tile_shape[1])
+    if h <= 0 or w <= 0 or (h & (h - 1)) != 0 or (w & (w - 1)) != 0:
+        return None
+    bh = h.bit_length() - 1
+    bw = w.bit_length() - 1
+    total = bh + bw
+    if total == 0 or L_target.M.n_rows != total:
+        return None
+
+    n_slot, n_reg, n_lane, _ = L_target.dims
+    n_f0 = n_slot + n_reg
+    f0_active = [c for c in range(n_f0) if L_target.M.col(c) != 0]
+    lane_vecs = [L_target.M.col(c) for c in range(n_f0, n_f0 + n_lane) if L_target.M.col(c) != 0]
+    if not f0_active or not lane_vecs:
+        return None
+
+    # Identify warp-strip row ceiling: all lane row bits plus at most 1 intra-atom row bit (e.g. r3 for m16n8)
+    lane_row_bits = [((v >> bw).bit_length() - 1) for v in lane_vecs if (v >> bw) != 0]
+    atom_max_r = (max(lane_row_bits) + 1) if lane_row_bits else 0
+
+    strip_f0_cols = [c for c in f0_active if (L_target.M.col(c) >> (bw + atom_max_r + 1)) == 0]
+    if mma_elem_bits is not None:
+        strip_f0_cols = sorted(
+            strip_f0_cols,
+            key=lambda c: ptx_mma_f0_sort_key(L_target.M.col(c), bw, c, mma_elem_bits, role=role),
+        )
+    strip_f0_vecs = [L_target.M.col(c) for c in strip_f0_cols]
+
+    eb = max(1, int(src_elem_bits))
+    req_min = max(1, (max(1, min_lane_bits // eb)).bit_length() - 1)
+    req_pref = max(req_min, (max(1, prefer_lane_bits // eb)).bit_length() - 1)
+    k_cands = [req_pref] if req_pref == req_min else [req_pref, req_min]
+
+    col_all_mask = (1 << bw) - 1
+    for k in k_cands:
+        if k > len(strip_f0_vecs):
+            continue
+        chosen_f0 = strip_f0_vecs[:k]
+        strip_vecs = chosen_f0 + lane_vecs
+        union_mask = 0
+        for v in strip_vecs:
+            union_mask |= v
+        strip_bw = (union_mask & col_all_mask).bit_length()
+        strip_bh = (union_mask >> bw).bit_length()
+        if strip_bh > bh or strip_bw > bw:
+            continue
+        if len(strip_vecs) != strip_bh + strip_bw or k > strip_bw:
+            continue
+        if rank_f2(from_cols_f2(strip_vecs, total)) != strip_bh + strip_bw:
+            continue
+
+        n_lane_in_col = strip_bw - k
+        col_part = chosen_f0 + lane_vecs[:n_lane_in_col] + [1 << b for b in range(strip_bw, bw)]
+        row_part = lane_vecs[n_lane_in_col:] + [1 << (bw + r) for r in range(strip_bh, bh)]
+        P_tile = from_cols_f2(col_part + row_part, total)
+        P_tile_inv = invert_f2(P_tile)
+        if P_tile_inv is None:
+            continue
+
+        strip_col_mask = (1 << strip_bw) - 1
+        strip_row_mask = (1 << strip_bh) - 1
+        strip_cols = [
+            (((v >> bw) & strip_row_mask) << strip_bw) | (v & strip_col_mask)
+            for v in strip_vecs
+        ]
+        P_strip = from_cols_f2(strip_cols, strip_bh + strip_bw)
+        return IntraTilePackSpec(
+            tile_shape=(h, w),
+            strip_shape=(1 << strip_bh, 1 << strip_bw),
+            P_tile=P_tile,
+            P_tile_inv=P_tile_inv,
+            P_strip=P_strip,
+            n_f0_strip_bits=k,
+            src_elem_bits=eb,
+        )
+    return None
+
+
+def f2_matrix_to_shared_linear_bases(
+    P_tile: F2Matrix,
+    tile_shape: tuple[int, int],
+) -> list[list[int]]:
+    """Convert ANY 2D GF(2) bijection `P_tile` (`logical = P_tile @ packed`) into Gluon
+    `SharedLinearLayout(offset_bases=...)` basis vectors `[[row_off, col_off], ...]`."""
+    h, w = int(tile_shape[0]), int(tile_shape[1])
+    bh = (h - 1).bit_length() if h > 1 else 0
+    bw = (w - 1).bit_length() if w > 1 else 0
+    if P_tile.n_rows != bh + bw or P_tile.n_cols != bh + bw:
+        raise ValueError(f"P_tile shape ({P_tile.n_rows},{P_tile.n_cols}) mismatches tile {tile_shape}")
+    col_mask = (1 << bw) - 1
+    return [[P_tile.col(c) >> bw, P_tile.col(c) & col_mask] for c in range(bh + bw)]

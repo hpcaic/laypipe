@@ -12,9 +12,15 @@ Automatically lowers ANY verified LayPipe `LayoutPlan` onto a naive user TileLan
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable
 
 from laypipe.core.ir import ArchSpec, Graph, H100_SPEC, LayoutPlan
+from laypipe.runtime.repack import (
+    make_f2_2d_repacker,
+    make_f2_axis_repacker,
+    make_transpose_repacker,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -62,6 +68,10 @@ def f2_perm_2d_to_tir_expr(
 ) -> tuple[Any, Any]:
     """Convert a general 2D GF(2) affine permutation `(P_rows, c_off)` on `(vi, vj)` into exact
     FloorDiv/FloorMod TVM `PrimExpr` pair `(i_new, j_new)` (innermost dim `j` at low bits `0..b_j-1`).
+
+    Coalesces contiguous zero-offset single-bit runs from the same input coordinate into compact
+    `(coord // 2^s) % 2^L * 2^d` terms so TVM's `arith::Analyzer` & `VectorizeLoop` emit optimal
+    128-bit vectorized loads for ANY GF(2) matrix `P_rows`.
     """
     from tvm import tirx
 
@@ -91,13 +101,44 @@ def f2_perm_2d_to_tir_expr(
             expr = tirx.floormod(expr + 1, 2)
         return expr
 
-    j_new = tirx.IntImm("int32", 0)
-    for b in range(bw):
-        j_new = j_new + _out_bit(b) * (1 << b)
-    i_new = tirx.IntImm("int32", 0)
-    for b in range(bh):
-        i_new = i_new + _out_bit(bw + b) * (1 << b)
-    return i_new, j_new
+    def _single_bit_info(dst_b: int) -> tuple[int, int] | None:
+        mask = P_rows[dst_b]
+        if mask != 0 and (mask & (mask - 1)) == 0 and ((c_off >> dst_b) & 1) == 0:
+            sb = mask.bit_length() - 1
+            return (0, sb) if sb < bw else (1, sb - bw)
+        return None
+
+    def _build_axis_expr(dst_start: int, n_bits: int) -> Any:
+        acc: Any = tirx.IntImm("int32", 0)
+        b = 0
+        while b < n_bits:
+            info = _single_bit_info(dst_start + b)
+            if info is not None:
+                ax_id, s0 = info
+                run = 1
+                while b + run < n_bits and _single_bit_info(dst_start + b + run) == (ax_id, s0 + run):
+                    run += 1
+                coord = vj if ax_id == 0 else vi
+                ax_nb = bw if ax_id == 0 else bh
+                if s0 == 0 and run == ax_nb:
+                    chunk = coord
+                elif s0 + run == ax_nb:
+                    chunk = tirx.floordiv(coord, 1 << s0)
+                elif s0 == 0:
+                    chunk = tirx.floormod(coord, 1 << run)
+                else:
+                    chunk = tirx.floormod(tirx.floordiv(coord, 1 << s0), 1 << run)
+                term = chunk if b == 0 else chunk * (1 << b)
+                acc = term if (isinstance(acc, tirx.IntImm) and int(acc.value) == 0) else (acc + term)
+                b += run
+            else:
+                ob = _out_bit(dst_start + b)
+                term = ob if b == 0 else ob * (1 << b)
+                acc = term if (isinstance(acc, tirx.IntImm) and int(acc.value) == 0) else (acc + term)
+                b += 1
+        return acc
+
+    return _build_axis_expr(bw, bh), _build_axis_expr(0, bw)
 
 
 def f2_smem_to_tl_layout(
@@ -257,47 +298,13 @@ def f2_reg_to_tl_fragment(
 
     # Zero-cost intra-thread F0 ordering to match NVIDIA PTX / TileLang m16n8 WGMMA register layout!
     if len(dims_int) == 2 and role in ("wgmma_a", "wgmma_c"):
+        from laypipe.core.f2_core import ptx_mma_f0_sort_key
+
         col_nb = slices[1][1]
-
-        def _f0_sort_key(orig_c: int) -> tuple[int, int]:
-            vec = lp_layout.M.col(orig_c)
-            if vec == 0 or (vec & (vec - 1)) != 0:
-                return (9, orig_c)
-            lb = vec.bit_length() - 1
-            is_row = lb >= col_nb
-            ax_bit = (lb - col_nb) if is_row else lb
-            if role == "wgmma_a" and elem_bits == 8:
-                # FP8 WGMMA-RS A (k_atom=32): [col_0, col_1, row_3, col_4, high_row, col_5..]
-                if not is_row and ax_bit <= 1:
-                    return (0, ax_bit)
-                if is_row and ax_bit == 3:
-                    return (1, 0)
-                if not is_row and ax_bit == 4:
-                    return (2, 0)
-                if is_row:
-                    return (3, ax_bit)
-                return (4, ax_bit)
-            if role == "wgmma_a":
-                # FP16 WGMMA-RS A (k_atom=16): [col_0, row_3, col_3, high_row, col_4..]
-                if not is_row and ax_bit == 0:
-                    return (0, 0)
-                if is_row and ax_bit == 3:
-                    return (1, 0)
-                if not is_row and ax_bit == 3:
-                    return (2, 0)
-                if is_row:
-                    return (3, ax_bit)
-                return (4, ax_bit)
-            # WGMMA Acc C: [col_0, row_3, col_3.., high_row..]
-            if not is_row and ax_bit == 0:
-                return (0, 0)
-            if is_row and ax_bit == 3:
-                return (1, 0)
-            if not is_row:
-                return (2, ax_bit)
-            return (3, ax_bit)
-
-        active_f0_cols = sorted(active_f0_cols, key=_f0_sort_key)
+        active_f0_cols = sorted(
+            active_f0_cols,
+            key=lambda orig_c: ptx_mma_f0_sort_key(lp_layout.M.col(orig_c), col_nb, orig_c, elem_bits, role=role),
+        )
 
     rep_factor = 1 << len(rep_thr_bits)
 
@@ -351,75 +358,25 @@ def f2_reg_to_tl_fragment(
 
 
 def make_intra_tile_128b_w8a16_repacker() -> Callable[[Any], Any]:
-    """Exact GF(2) intra-tile 128-bit PrepackHBM repacker for W8A16 FP16 WGMMA-RS (`rp['P_rows']`!).
+    """Backward-compatible wrapper delegating directly to the general GF(2) `derive_intra_tile_pack_matrix`."""
+    from laypipe.core.f2_core import derive_intra_tile_pack_matrix
+    from laypipe.core.infer import _mma_rowcol_layout
 
-    Maps `W_q: (K, N) -> W_q_packed: (N, K)` so inside each `(16, 64)` warp-strip:
-      lane = (r0 % 8) * 4 + (j % 8) // 2              (0..31)
-      idx  = (j // 8) * 4 + (r0 // 8) * 2 + (j % 2)   (0..31 -> 32 contiguous bytes = 2x 128-bit ld.shared.v4!)
-      packed_row = (i // 16) * 16 + (lane // 2)
-      packed_col = (j // 64) * 64 + (lane % 2) * 32 + idx
-    Eliminates scalar `ld.shared.u16` (32 -> 2 `ld.shared.v4` instructions, 0 sub-32-bit loads!).
-    """
-    _lut_cache: dict[Any, Any] = {}
-
-    def _repack(tensor: Any) -> Any:
-        import torch
-
-        W_T = tensor.transpose(-2, -1).contiguous()
-        N, K = W_T.shape[-2], W_T.shape[-1]
-        if N % 16 != 0 or K % 64 != 0:
-            return W_T
-        dev = W_T.device
-        inv_lut = _lut_cache.get(dev)
-        if inv_lut is None:
-            r0 = torch.arange(16, device=dev)[:, None]
-            j = torch.arange(64, device=dev)[None, :]
-            lane = (r0 % 8) * 4 + (j % 8) // 2
-            idx = (j // 8) * 4 + (r0 // 8) * 2 + (j % 2)
-            dst_flat = ((lane // 2) * 64 + (lane % 2) * 32 + idx).reshape(-1)
-            inv_lut = torch.argsort(dst_flat)
-            _lut_cache[dev] = inv_lut
-        lead = W_T.shape[:-2]
-        blocks = W_T.view(*lead, N // 16, 16, K // 64, 64).transpose(-3, -2).contiguous().view(-1, 1024)
-        packed = blocks[:, inv_lut].view(*lead, N // 16, K // 64, 16, 64).transpose(-3, -2).contiguous()
-        return packed.view(*lead, N, K)
-
-    return _repack
+    L = _mma_rowcol_layout((16, 64), 16, 2, is_fp8_wgmma_a=False)
+    spec = derive_intra_tile_pack_matrix(L, (16, 64), src_elem_bits=8, mma_elem_bits=16)
+    assert spec is not None
+    return make_f2_2d_repacker(spec.P_strip.rows, 0, tile_shape=spec.strip_shape, pre_transpose=True, elem_bits=8)
 
 
-def make_f2_axis_repacker(
-    P_rows: tuple[int, ...],
-    c_off: int = 0,
-    axis: int = -1,
-) -> Callable[[Any], Any]:
-    """Build a fast PyTorch runtime tensor repacker applying `(P_rows, c_off)` along `axis`.
-
-    Mapping convention: `out[..., j_dst, ...] = inp[..., pi(j_dst), ...]` matching `f2_perm_to_tir_expr`!
-    """
-    k = len(P_rows)
-    blk = 1 << k
-    perm_lut = []
-    for j in range(blk):
-        src = 0
-        for dst_bit, row_mask in enumerate(P_rows):
-            bit_val = ((row_mask & j).bit_count() ^ ((c_off >> dst_bit) & 1)) & 1
-            if bit_val:
-                src |= 1 << dst_bit
-        perm_lut.append(src)
-
-    def _repack(tensor: Any) -> Any:
-        import torch
-
-        ax = axis if axis >= 0 else tensor.ndim + axis
-        n = tensor.shape[ax]
-        if n % blk != 0:
-            return tensor
-        base = torch.arange(0, n, blk, device=tensor.device, dtype=torch.long).unsqueeze(1)
-        lut = torch.tensor(perm_lut, device=tensor.device, dtype=torch.long).unsqueeze(0)
-        idx = (base + lut).reshape(-1)
-        return torch.index_select(tensor, ax, idx).contiguous()
-
-    return _repack
+def _tir_dtype_bits(dtype_str: str) -> int:
+    """Parse exact element bitwidth from any TVM/TileLang dtype string (e.g. `float16`, `float8_e4m3`, `int4`, `uint2`)."""
+    s = dtype_str.lower()
+    if "e4m3" in s or "e5m2" in s:
+        return 8
+    if "e2m1" in s:
+        return 4
+    m = re.search(r"(\d+)$", s)
+    return int(m.group(1)) if m else 16
 
 
 # ---------------------------------------------------------------------------
@@ -630,6 +587,7 @@ def _lower_wgmma_bilinear_dual(
     rw: dict[str, Any],
     layout_plan: LayoutPlan,
     repack_fns: dict[str, Callable[[Any], Any]],
+    arch: ArchSpec = H100_SPEC,
     transposed_bufs: set[str] | None = None,
     linear_smem_bufs: set[str] | None = None,
     frag_alias_pairs: list[tuple[str, str]] | None = None,
@@ -704,9 +662,9 @@ def _lower_wgmma_bilinear_dual(
                 if graph.nodes[ie.src_op].kind != "broadcast":
                     stack.append(ie.src_op)
 
-    # Decide if full GF(2) intra-tile 128-bit PrepackHBM applies:
-    # 8-bit static weight loaded into SMEM (`mech2_prepack_hbm_shared`), feeding 16-bit WGMMA-RS (`BN % 16 == 0, BK % 64 == 0`)!
-    use_128b_intratile = False
+    # Derive general GF(2) intra-tile 128b/256b PrepackHBM spec directly from target WGMMA-RS Layout
+    # (works identically for ANY low-precision weight width: W8A16, W4A16, W2A16, W4A8, arbitrary pow2 tiles!).
+    pack_spec = None
     wq_frag_buf: Any = None
     if (
         repack_global_name is not None
@@ -715,10 +673,10 @@ def _lower_wgmma_bilinear_dual(
         and wq_buf_name != shell_src_name
         and "shared" in str(allocs_by_name[wq_buf_name].scope())
         and shell_src_name in allocs_by_name
-        and str(allocs_by_name[shell_src_name].dtype) in ("float16", "bfloat16")
-        and any(k in str(allocs_by_name[wq_buf_name].dtype) for k in ("float8", "int8", "uint8"))
         and repack_load_nid is not None
     ):
+        src_bits = _tir_dtype_bits(str(allocs_by_name[wq_buf_name].dtype))
+        mma_bits = _tir_dtype_bits(str(allocs_by_name[shell_src_name].dtype))
         wq_out_es = graph.out_edges(repack_load_nid)
         wq_stays_shared = all(
             (e.id not in layout_plan.contracts) or (layout_plan.contracts[e.id].scope == "shared")
@@ -726,8 +684,19 @@ def _lower_wgmma_bilinear_dual(
         )
         old_wq = allocs_by_name[wq_buf_name]
         bn_i, bk_i = _as_int(old_wq.shape[1], 0), _as_int(old_wq.shape[0], 0)
-        if wq_stays_shared and bn_i > 0 and bk_i > 0 and bn_i % 16 == 0 and bk_i % 64 == 0:
-            use_128b_intratile = True
+        if wq_stays_shared and 0 < src_bits < mma_bits and bn_i > 0 and bk_i > 0:
+            from laypipe.core.f2_core import derive_intra_tile_pack_matrix
+            from laypipe.core.infer import _cta_warp_bits, _mma_rowcol_layout
+
+            n_warp = _cta_warp_bits(graph, arch)
+            L_tgt = _mma_rowcol_layout(
+                (bn_i, bk_i), mma_bits, n_warp,
+                is_fp8_wgmma_a=(mma_bits == 8 and arch.mma_isa == "wgmma"),
+            )
+            pack_spec = derive_intra_tile_pack_matrix(
+                L_tgt, (bn_i, bk_i), src_bits, mma_elem_bits=mma_bits, role="wgmma_a",
+            )
+    use_128b_intratile = pack_spec is not None
 
     # 1. If weight is prepacked in HBM, transpose its global buffer + register repack_fn;
     #    otherwise (dynamic/non-prepacked weight), keep HBM & Wq buffer un-transposed and transpose in T.Parallel!
@@ -737,15 +706,23 @@ def _lower_wgmma_bilinear_dual(
     if repack_global_name is not None:
         for p_var, g_buf in func.buffer_map.items():
             if str(g_buf.name) == repack_global_name and len(g_buf.shape) >= 2:
+                orig_last_dim = _as_int(g_buf.shape[-1], 0)
                 sh = list(g_buf.shape)
                 sh[-2], sh[-1] = sh[-1], sh[-2]
                 new_global_buf = _decl_buffer_like(g_buf, shape=tuple(sh))
                 new_buffer_map[p_var] = new_global_buf
                 buf_rebind[repack_global_name] = new_global_buf
                 repack_fns[repack_global_name] = (
-                    make_intra_tile_128b_w8a16_repacker()
-                    if use_128b_intratile
-                    else (lambda t: t.transpose(-2, -1).contiguous())
+                    make_f2_2d_repacker(
+                        pack_spec.P_strip.rows, 0,
+                        tile_shape=pack_spec.strip_shape,
+                        pre_transpose=True,
+                        elem_bits=pack_spec.src_elem_bits,
+                        pack_subbyte=(pack_spec.src_elem_bits < 8),
+                        expected_in_last_dim=(orig_last_dim if orig_last_dim > 0 else None),
+                    )
+                    if pack_spec is not None
+                    else make_transpose_repacker()
                 )
                 break
 
@@ -920,18 +897,13 @@ def _lower_wgmma_bilinear_dual(
                         new_i, node.body.min, node.body.extent, tirx.ForKind.PARALLEL,
                         tirx.For(new_j, node.min, node.extent, tirx.ForKind.PARALLEL, new_inner_body),
                     )
-                    if use_128b_intratile and wq_buf_name is not None and wq_frag_buf is not None:
-                        # Emit 128-bit vectorized `Wq_f[i, j] = Wq_s[packed_row(i, j), packed_col(i, j)]`!
+                    if pack_spec is not None and wq_buf_name is not None and wq_frag_buf is not None:
+                        # Emit general 128-bit vectorized `Wq_f[i, j] = Wq_s[P_tile_inv(i, j)]` from GF(2) `P_tile_inv`!
                         pi = tirx.Var("lp_wi", "int32")
                         pj = tirx.Var("lp_wj", "int32")
-                        lane_e = tirx.floormod(pi, 8) * 4 + tirx.floordiv(tirx.floormod(pj, 8), 2)
-                        idx_e = (
-                            tirx.floordiv(tirx.floormod(pj, 64), 8) * 4
-                            + tirx.floordiv(tirx.floormod(pi, 16), 8) * 2
-                            + tirx.floormod(pj, 2)
+                        p_row, p_col = f2_perm_2d_to_tir_expr(
+                            pi, pj, pack_spec.tile_shape, pack_spec.P_tile_inv.rows, 0,
                         )
-                        p_row = tirx.floordiv(pi, 16) * 16 + tirx.floordiv(lane_e, 2)
-                        p_col = tirx.floordiv(pj, 64) * 64 + tirx.floormod(lane_e, 2) * 32 + idx_e
                         ld_st = tirx.BufferStore(
                             wq_frag_buf, tirx.BufferLoad(buf_rebind[wq_buf_name], [p_row, p_col]), [pi, pj]
                         )
@@ -1277,7 +1249,7 @@ def _lower_standalone_prepacks(
                     sh[-2], sh[-1] = sh[-1], sh[-2]
                     new_g_buf = _decl_buffer_like(g_buf, shape=tuple(sh))
                     new_buffer_map[p_var] = new_g_buf
-                    repack_fns[tname] = lambda t: t.transpose(-2, -1).contiguous()
+                    repack_fns[tname] = make_transpose_repacker()
                     break
             if new_g_buf is None:
                 continue
@@ -1329,9 +1301,10 @@ def _lower_standalone_prepacks(
             cur = _update_root_sblock(cur, new_alloc_buffers=new_allocs, new_root_body=new_body)
             continue
 
-        # Case B: Single-axis GF(2) bit-permutation along innermost axis (-1) or outer axis (-2)
-        b_inner = (lnode.shape[1] - 1).bit_length()
-        b_outer = (lnode.shape[0] - 1).bit_length()
+        # Case B/C: Single-axis or general 2D GF(2) bit-permutation on `(H, W)` tile
+        h_sh, w_sh = int(lnode.shape[0]), int(lnode.shape[1])
+        b_inner = (w_sh - 1).bit_length() if w_sh > 1 else 0
+        b_outer = (h_sh - 1).bit_length() if h_sh > 1 else 0
         if len(P_rows) == b_inner + b_outer:
             outer_id = all(P_rows[b_inner + i] == (1 << (b_inner + i)) for i in range(b_outer)) and (c_off >> b_inner) == 0
             inner_id = all(P_rows[i] == (1 << i) for i in range(b_inner)) and (c_off & ((1 << b_inner) - 1)) == 0
@@ -1340,6 +1313,10 @@ def _lower_standalone_prepacks(
             elif inner_id:
                 shifted = tuple(r >> b_inner for r in P_rows[b_inner:])
                 repack_fns[tname] = make_f2_axis_repacker(shifted, c_off >> b_inner, axis=-2)
+            elif (1 << b_outer) == h_sh and (1 << b_inner) == w_sh:
+                repack_fns[tname] = make_f2_2d_repacker(
+                    P_rows, c_off, tile_shape=(h_sh, w_sh), elem_bits=int(lnode.elem_bits),
+                )
 
     return cur
 
@@ -2033,7 +2010,7 @@ def lower_tilelang_layout_plan(
         kind = rw.get("kind", "")
         if kind == "wgmma_bilinear_dual":
             cur = _lower_wgmma_bilinear_dual(
-                cur, graph, rw, layout_plan, repack_fns,
+                cur, graph, rw, layout_plan, repack_fns, arch,
                 transposed_bufs, linear_smem_bufs, frag_alias_pairs,
             )
             handled_nodes.update(graph.nodes.keys())

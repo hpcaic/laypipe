@@ -704,8 +704,8 @@ def try_wgmma_bilinear_dual(
         "orig_rhs_edge": edge.id,
     }
     and_steps: list[PropStep] = []
-    # 1) Upstream Marlin derivation: push WGMMA-RS lhs layout backward through dequant/elem -> Load(W_q) PrepackHBM!
-    if graph.nodes[edge.src_op].kind in ("elem", "cast"):
+    # 1) Upstream Marlin/FP8-dual derivation: push WGMMA-RS lhs layout backward through dequant/elem OR direct FP8 Load!
+    if graph.nodes[edge.src_op].kind in ("elem", "cast", "load"):
         and_steps.append(
             PropStep(
                 edge_id=edge.id,

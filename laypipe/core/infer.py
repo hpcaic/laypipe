@@ -179,7 +179,7 @@ def make_128b_coalesced_layout(
         ordered_bits.extend(range(st, st + nb))
 
     # 128-bit vector width per thread = log2(128 / elem_bits) bits (split into V_slot + low V_reg)
-    vec_bits = max(n_slot_target, (128 // max(4, elem_bits)).bit_length() - 1)
+    vec_bits = max(n_slot_target, (128 // max(1, elem_bits)).bit_length() - 1)
     avail = list(ordered_bits)
 
     # 1. Assign V_slot from lowest contiguous bits

@@ -726,3 +726,124 @@ def test_auto_lower_non_pow2_llama3_ffn_prepack_e2e_gpu():
     art.kernel(X, art.repack_fns["Wq_t"](Wq), S, Y)
     torch.cuda.synchronize()
     assert (Y - ref).abs().max().item() < 2e-2
+
+
+def test_auto_lower_marlin_w4a16_uint4_and_w8a16_bk32_e2e_gpu():
+    """Prove general GF(2) intra-tile 128b PrepackHBM works end-to-end on H100 with ZERO case-by-case
+    hardcoding across BOTH W4A16 (`uint4` with transparent packed-uint8 ABI) AND W8A16 `BK=32`!"""
+    import re
+    import torch
+    import tilelang.language as T
+    from laypipe import H100_SPEC, JointPlan, PipelinePlan, solve_graph_layouts
+    from laypipe.backends.tilelang import extract_graph as tl_extract_graph, lower_and_compile
+    from laypipe.runtime.repack import _pack_subbyte_last_dim
+
+    M, N, K = 256, 256, 256
+    BM, BN, BK64, BK32 = 64, 64, 64, 32
+
+    @T.prim_func
+    def marlin_w4a16_pf(
+        X: T.Tensor((M, K), "float16"),
+        W_q: T.Tensor((K, N), "uint4"),
+        Scale: T.Tensor((N,), "float16"),
+        Y: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=128) as (bx, by):
+            X_s = T.alloc_shared((BM, BK64), "float16")
+            Wq_s = T.alloc_shared((BK64, BN), "uint4")
+            W_f = T.alloc_fragment((BK64, BN), "float16")
+            W_s = T.alloc_shared((BK64, BN), "float16")
+            Sc_f = T.alloc_fragment((BN,), "float16")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.clear(C_f)
+            T.copy(Scale[bx * BN], Sc_f)
+            for k in T.Pipelined(K // BK64, num_stages=2):
+                T.copy(X[by * BM, k * BK64], X_s)
+                T.copy(W_q[k * BK64, bx * BN], Wq_s)
+                for i, j in T.Parallel(BK64, BN):
+                    W_f[i, j] = T.cast(Wq_s[i, j], "float16") * Sc_f[j]
+                T.copy(W_f, W_s)
+                T.gemm(X_s, W_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, Y[by * BM, bx * BN])
+
+    @T.prim_func
+    def marlin_w8a16_bk32_pf(
+        X: T.Tensor((M, K), "float16"),
+        W_q: T.Tensor((K, N), "float8_e4m3fn"),
+        Scale: T.Tensor((N,), "float16"),
+        Y: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=128) as (bx, by):
+            X_s = T.alloc_shared((BM, BK32), "float16")
+            Wq_s = T.alloc_shared((BK32, BN), "float8_e4m3fn")
+            W_f = T.alloc_fragment((BK32, BN), "float16")
+            W_s = T.alloc_shared((BK32, BN), "float16")
+            Sc_f = T.alloc_fragment((BN,), "float16")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.clear(C_f)
+            T.copy(Scale[bx * BN], Sc_f)
+            for k in T.Pipelined(K // BK32, num_stages=2):
+                T.copy(X[by * BM, k * BK32], X_s)
+                T.copy(W_q[k * BK32, bx * BN], Wq_s)
+                for i, j in T.Parallel(BK32, BN):
+                    W_f[i, j] = T.cast(Wq_s[i, j], "float16") * Sc_f[j]
+                T.copy(W_f, W_s)
+                T.gemm(X_s, W_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, Y[by * BM, bx * BN])
+
+    torch.manual_seed(11)
+    X = torch.randn((M, K), dtype=torch.float16, device="cuda") * 0.05
+    Sc = torch.rand((N,), dtype=torch.float16, device="cuda") * 0.2 + 0.1
+
+    # 1. W4A16 (`uint4`): transparent packed-uint8 (K, N//2) -> repacked (N, K//2) + 128b `ld.shared.v4.u32`!
+    g4 = tl_extract_graph(marlin_w4a16_pf, static_weights=("W_q",), arch=H100_SPEC)
+    _, plans4 = solve_graph_layouts(g4, H100_SPEC)
+    lp4 = next(
+        p for p in plans4
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    )
+    art4 = lower_and_compile(
+        marlin_w4a16_pf,
+        JointPlan({}, lp4, PipelinePlan(num_stages=2, warp_specialize=False), tag="w4a16_dual"),
+        graph=g4, static_weights=("W_q",), arch=H100_SPEC, extract_ptx=True,
+    )
+    ptx4 = str(art4.kernel._get_ptx())
+    assert len(re.findall(r"ld\.shared(?:\.\w+)*\.v4", ptx4)) >= 1
+    assert len(re.findall(r"ld\.shared(?:\.\w+)*\.[su](?:8|16)\b", ptx4)) == 0
+    wq4_log = torch.randint(0, 16, (K, N), dtype=torch.uint8, device="cuda")
+    wq4_native_packed = _pack_subbyte_last_dim(wq4_log, 4)
+    wq4_repacked = art4.repack_fns["W_q"](wq4_native_packed)
+    assert wq4_repacked.shape == (N, K // 2) and wq4_repacked.dtype == torch.uint8
+    Y4 = torch.empty((M, N), dtype=torch.float16, device="cuda")
+    ref4 = (X.float() @ (wq4_log.float() * Sc.float()[None, :])).half()
+    art4.kernel(X, wq4_repacked, Sc, Y4)
+    torch.cuda.synchronize()
+    assert (Y4 - ref4).abs().max().item() < 2e-2
+
+    # 2. W8A16 with `BK=32`: 128-bit `ld.shared.v4.u32` (0 scalar loads) on (16, 32) strip!
+    g32 = tl_extract_graph(marlin_w8a16_bk32_pf, static_weights=("W_q",), arch=H100_SPEC)
+    _, plans32 = solve_graph_layouts(g32, H100_SPEC)
+    lp32 = next(
+        p for p in plans32
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    )
+    art32 = lower_and_compile(
+        marlin_w8a16_bk32_pf,
+        JointPlan({}, lp32, PipelinePlan(num_stages=2, warp_specialize=False), tag="w8a16_bk32"),
+        graph=g32, static_weights=("W_q",), arch=H100_SPEC, extract_ptx=True,
+    )
+    ptx32 = str(art32.kernel._get_ptx())
+    assert len(re.findall(r"ld\.shared(?:\.\w+)*\.v4", ptx32)) >= 1
+    assert len(re.findall(r"ld\.shared(?:\.\w+)*\.[su](?:8|16)\b", ptx32)) == 0
+    wq8 = (torch.randn((K, N), dtype=torch.float16, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+    Y32 = torch.empty((M, N), dtype=torch.float16, device="cuda")
+    ref32 = (X.float() @ (wq8.float() * Sc.float()[None, :])).half()
+    art32.kernel(X, art32.repack_fns["W_q"](wq8), Sc, Y32)
+    torch.cuda.synchronize()
+    assert (Y32 - ref32).abs().max().item() < 1e-2

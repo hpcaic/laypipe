@@ -45,6 +45,8 @@ _RE_PTR_ELEM = re.compile(r"!tt\.ptr<([^>]+)>")
 _RE_TENSORDESC_ELEM = re.compile(r"!tt\.tensordesc<tensor<((?:\d+x)*)([^>]+)>>")
 _RE_DENSE_INT = re.compile(r"arith\.constant\s+dense<(-?\d+)>\s*:\s*tensor<")
 _RE_SCALAR_INT = re.compile(r"arith\.constant\s+(-?\d+)\s*:\s*i\d+")
+_RE_DENSE_FLOAT = re.compile(r"arith\.constant\s+dense<([^>\[\]]+)>\s*:\s*tensor<[^>]*f\d+>")
+_RE_SCALAR_FLOAT = re.compile(r"arith\.constant\s+([-\d.eE+]+|0x[0-9a-fA-F]+)\s*:\s*f\d+")
 _RE_ZERO_FLOAT = re.compile(r"arith\.constant\s+dense<0(?:\.0+)?(?:e[+-]\d+)?>\s*:\s*tensor<")
 _RE_ASSIGN = re.compile(r"^(%[\w$]+(?::\d+)?)\s*=\s*(.+)$")
 _RE_ORDER = re.compile(r"order\s*=\s*array<i32:\s*([^>]+)>")
@@ -244,6 +246,264 @@ def _trace_ptr_and_strides(
     return base_name, strides
 
 
+def _parse_mlir_float(tok: str) -> float | None:
+    t = tok.strip()
+    if t.startswith("0x") or t.startswith("0X"):
+        import struct
+        try:
+            u = int(t, 16)
+            if len(t) <= 10:
+                return struct.unpack("!f", struct.pack("!I", u & 0xFFFFFFFF))[0]
+            return struct.unpack("!d", struct.pack("!Q", u & 0xFFFFFFFFFFFFFFFF))[0]
+        except Exception:
+            return None
+    try:
+        return float(t)
+    except Exception:
+        return None
+
+
+def _trace_scalar_expr(
+    ssa: str,
+    raw_defs: dict[str, _RawDef],
+    int_consts: dict[str, int],
+    params: dict[str, str],
+    loop_ivars: dict[str, str],
+    depth: int = 0,
+) -> str:
+    """Trace a TTIR scalar index SSA expression back to clean symbolic Gluon Python syntax."""
+    if depth > 24:
+        return ssa.lstrip("%")
+    if ssa in loop_ivars:
+        return loop_ivars[ssa]
+    if ssa in int_consts:
+        return str(int_consts[ssa])
+    if ssa in params:
+        return ssa.lstrip("%")
+    d = raw_defs.get(ssa)
+    if d is None:
+        return ssa.lstrip("%")
+    if d.op == "tt.get_program_id":
+        ax = 0
+        if " y " in f" {d.rhs} " or " y:" in d.rhs:
+            ax = 1
+        elif " z " in f" {d.rhs} " or " z:" in d.rhs:
+            ax = 2
+        return f"gl.program_id({ax})"
+    if d.op in ("arith.extsi", "arith.extui", "arith.trunci", "tt.splat") and d.operands:
+        return _trace_scalar_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+    if len(d.operands) >= 2:
+        a = _trace_scalar_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        b = _trace_scalar_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        if d.op == "arith.muli":
+            return f"({a} * {b})"
+        if d.op == "arith.addi":
+            return f"({a} + {b})"
+        if d.op == "arith.subi":
+            return f"({a} - {b})"
+        if d.op in ("arith.divsi", "arith.divui"):
+            return f"({a} // {b})"
+        if d.op in ("arith.remsi", "arith.remui"):
+            return f"({a} % {b})"
+    return ssa.lstrip("%")
+
+
+def _trace_1d_ptr_base_offset(
+    ptr_ssa: str,
+    raw_defs: dict[str, _RawDef],
+    int_consts: dict[str, int],
+    params: dict[str, str],
+    loop_ivars: dict[str, str],
+    depth: int = 0,
+) -> str:
+    """Recover scalar base offset expression for a 1D `tt.load(base + scalar_off + arange(0, N))`."""
+    if depth > 24:
+        return "0"
+    if ptr_ssa in params:
+        return "0"
+    d = raw_defs.get(ptr_ssa)
+    if d is None:
+        return "0"
+    if d.op == "tt.make_range":
+        return "0"
+    if d.op == "tt.splat" and d.operands:
+        op0 = d.operands[0]
+        if op0 in params:
+            return "0"
+        d0 = raw_defs.get(op0)
+        if d0 is not None and d0.op in ("tt.addptr", "tt.splat"):
+            return _trace_1d_ptr_base_offset(op0, raw_defs, int_consts, params, loop_ivars, depth + 1)
+        return _trace_scalar_expr(op0, raw_defs, int_consts, params, loop_ivars, depth + 1)
+    if d.op == "tt.addptr" and len(d.operands) >= 2:
+        a = _trace_1d_ptr_base_offset(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        op1 = d.operands[1]
+        d1 = raw_defs.get(op1)
+        if d1 is not None and d1.op in ("tt.make_range", "tt.addptr", "tt.splat"):
+            b = _trace_1d_ptr_base_offset(op1, raw_defs, int_consts, params, loop_ivars, depth + 1)
+        elif d1 is not None and d1.op == "arith.addi" and "tensor<" in d1.type_str:
+            b = _trace_1d_ptr_base_offset(op1, raw_defs, int_consts, params, loop_ivars, depth + 1)
+        else:
+            b = _trace_scalar_expr(op1, raw_defs, int_consts, params, loop_ivars, depth + 1)
+        if a == "0":
+            return b
+        if b == "0":
+            return a
+        return f"({a} + {b})"
+    if d.op == "arith.addi" and len(d.operands) >= 2:
+        a = _trace_1d_ptr_base_offset(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        b = _trace_1d_ptr_base_offset(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        if a == "0":
+            return b
+        if b == "0":
+            return a
+        return f"({a} + {b})"
+    return "0"
+
+
+def _fuse_pure_elem_chains(
+    nodes: dict[int, Node],
+    edges: dict[int, Edge],
+) -> tuple[dict[int, Node], dict[int, Edge]]:
+    """Collapse maximal single-loop, same-shape, same-dtype pure `elem` DAGs (e.g. `tl.sigmoid = subf->exp->addf->divf->mulf`)
+    into one canonical `elem` node while preserving the exact ordered micro-op list in `attrs['fused_ops']`."""
+    in_by_n: dict[int, list[Edge]] = {}
+    out_by_n: dict[int, list[Edge]] = {}
+    for e in edges.values():
+        in_by_n.setdefault(e.dst_op, []).append(e)
+        out_by_n.setdefault(e.src_op, []).append(e)
+
+    # Identify pure elem nodes eligible for absorption into their unique/common elem sink
+    # Group connected pure elem components sharing (loop_id, phase, shape, dtype) with a SINGLE sink elem node
+    elem_ids = [nid for nid, n in nodes.items() if n.kind == "elem" and not n.attrs.get("is_const_table")]
+    if len(elem_ids) < 2:
+        return nodes, edges
+
+    # Build sink-rooted clusters: an elem node `u` is absorbed into sink `s` if ALL consumers of `u`
+    # lie in the same (loop_id, phase, shape, dtype) elem cluster feeding `s` with identity views.
+    absorbed_into: dict[int, int] = {}
+    # Process in reverse topo order (approximate by descending node id since SSA is topo-sorted)
+    for nid in sorted(elem_ids, reverse=True):
+        n = nodes[nid]
+        outs = out_by_n.get(nid, [])
+        if not outs:
+            continue
+        # Check if every outgoing edge goes to an elem node in the same cluster (same loop/shape/dtype, identity view)
+        sinks: set[int] = set()
+        ok = True
+        for oe in outs:
+            if oe.is_loop_carried or oe.view_matrix is not None or oe.view_perm is not None:
+                ok = False
+                break
+            dst = nodes[oe.dst_op]
+            if dst.kind != "elem" or dst.loop_id != n.loop_id or dst.phase != n.phase or dst.shape != n.shape or dst.dtype != n.dtype:
+                ok = False
+                break
+            sinks.add(absorbed_into.get(dst.id, dst.id))
+        if ok and len(sinks) == 1:
+            absorbed_into[nid] = next(iter(sinks))
+
+    if not absorbed_into:
+        return nodes, edges
+
+    clusters: dict[int, list[int]] = {}
+    for u, s in absorbed_into.items():
+        clusters.setdefault(s, []).append(u)
+
+    new_nodes = dict(nodes)
+    new_edges = dict(edges)
+    next_eid = max(new_edges.keys(), default=-1) + 1
+
+    for sink_id, members in clusters.items():
+        member_set = set(members) | {sink_id}
+        ordered = sorted(member_set)  # SSA order == valid topological order!
+        sink_n = new_nodes[sink_id]
+
+        # Collect external incoming edges (deduped by (src_op, view_perm))
+        ext_edges: list[Edge] = []
+        ext_key_to_idx: dict[tuple[int, tuple[int, ...] | None], int] = {}
+        # Map internal node id -> micro-op step index
+        node_to_step: dict[int, int] = {}
+        fused_ops: list[dict[str, Any]] = []
+
+        for mid in ordered:
+            mn = nodes[mid]
+            m_ins = in_by_n.get(mid, [])
+            raw_ops = mn.attrs.get("expr_operands")
+            step_args: list[tuple[str, Any]] = []
+            if raw_ops is not None:
+                in_cursor = 0
+                for kind_tok, val_tok in raw_ops:
+                    if kind_tok == "const":
+                        step_args.append(("const", val_tok))
+                    else:
+                        if in_cursor < len(m_ins):
+                            ie = m_ins[in_cursor]
+                            in_cursor += 1
+                            if ie.src_op in node_to_step:
+                                step_args.append(("tmp", node_to_step[ie.src_op]))
+                            else:
+                                ek = (ie.src_op, ie.view_perm)
+                                if ek not in ext_key_to_idx:
+                                    ext_key_to_idx[ek] = len(ext_edges)
+                                    ext_edges.append(ie)
+                                step_args.append(("ext", ext_key_to_idx[ek]))
+            else:
+                for ie in m_ins:
+                    if ie.src_op in node_to_step:
+                        step_args.append(("tmp", node_to_step[ie.src_op]))
+                    else:
+                        ek = (ie.src_op, ie.view_perm)
+                        if ek not in ext_key_to_idx:
+                            ext_key_to_idx[ek] = len(ext_edges)
+                            ext_edges.append(ie)
+                        step_args.append(("ext", ext_key_to_idx[ek]))
+            node_to_step[mid] = len(fused_ops)
+            fused_ops.append({"op": mn.attrs.get("op", "arith.mulf"), "args": step_args})
+
+        # Remove absorbed nodes and all internal/old incoming edges into cluster
+        for eid, e in list(new_edges.items()):
+            if e.dst_op in member_set:
+                del new_edges[eid]
+        for u in members:
+            new_nodes.pop(u, None)
+
+        # Wire deduplicated external inputs directly into sink_id
+        for ie in ext_edges:
+            new_edges[next_eid] = Edge(
+                id=next_eid,
+                src_op=ie.src_op,
+                dst_op=sink_id,
+                dst_port="in",
+                shape=ie.shape,
+                dtype=ie.dtype,
+                elem_bits=ie.elem_bits,
+                view_matrix=ie.view_matrix,
+                view_perm=ie.view_perm,
+                is_loop_carried=ie.is_loop_carried,
+                buffer_name=ie.buffer_name,
+            )
+            next_eid += 1
+
+        new_attrs = dict(sink_n.attrs)
+        new_attrs["fused_ops"] = fused_ops
+        new_nodes[sink_id] = Node(
+            id=sink_n.id,
+            kind=sink_n.kind,
+            name=f"fused_{sink_n.name}",
+            loop_id=sink_n.loop_id,
+            phase=sink_n.phase,
+            shape=sink_n.shape,
+            dtype=sink_n.dtype,
+            elem_bits=sink_n.elem_bits,
+            contraction_axes=sink_n.contraction_axes,
+            free_axes=sink_n.free_axes,
+            hbm_boundary=sink_n.hbm_boundary,
+            attrs=new_attrs,
+        )
+
+    return new_nodes, new_edges
+
+
 # ---------------------------------------------------------------------------
 # 3. Main extractor: TTIR text -> LayPipe Graph
 # ---------------------------------------------------------------------------
@@ -264,27 +524,35 @@ def extract_ttir_graph(
     *,
     static_weights: tuple[str, ...] = (),
     arch: ArchSpec = H100_SPEC,
+    fuse_elem_chains: bool = False,
+    tensor_strides: dict[str, tuple[int, ...]] | None = None,
 ) -> Graph:
     """Extract a clean LayPipe Graph directly from Triton TTIR MLIR text."""
     lines = ttir_text.splitlines()
     static_set = set(static_weights)
+    stride_hints = dict(tensor_strides or {})
 
     fn_name = "triton_kernel"
     params: dict[str, str] = {}
+    param_order: list[tuple[str, str]] = []
     for line in lines:
         m = _RE_FUNC.search(line)
         if m:
             fn_name = m.group(1)
             for pm in _RE_PARAM.finditer(m.group(2)):
                 params[pm.group(1)] = pm.group(2)
+                param_order.append((pm.group(1).lstrip("%"), pm.group(2)))
             break
 
     nodes: dict[int, Node] = {}
     edges: dict[int, Edge] = {}
     loops: dict[int, LoopInfo] = {}
+    loop_bounds: dict[int, dict[str, Any]] = {}
+    loop_ivars: dict[str, str] = {}
 
     raw_defs: dict[str, _RawDef] = {}
     int_consts: dict[str, int] = {}
+    float_consts: dict[str, float] = {}
     const_data_ssas: set[str] = set()
     zero_float_consts: set[str] = set()
     # Maps SSA name -> (node_id, shape, dtype, elem_bits)
@@ -482,6 +750,13 @@ def extract_ttir_graph(
                 var_name=ivar.lstrip("%"),
                 step=st or 1,
             )
+            loop_ivars[ivar] = f"k_{lid}"
+            loop_bounds[lid] = {
+                "ivar": f"k_{lid}",
+                "lb_expr": _trace_scalar_expr(lb_ssa, raw_defs, int_consts, params, loop_ivars),
+                "ub_expr": _trace_scalar_expr(ub_ssa, raw_defs, int_consts, params, loop_ivars),
+                "step": int(st or 1),
+            }
 
             # Parse iter_args(%a_27 = %a, %m_28 = %m, ...) and output types -> (...)
             phi_entries: list[tuple[str, int, tuple[int, ...], str, int]] = []
@@ -502,12 +777,13 @@ def extract_ttir_graph(
                     if is_ptr:
                         continue
                     is_const_init = init_ssa in const_data_ssas
+                    init_val = float_consts.get(init_ssa, 0.0 if init_ssa in zero_float_consts else None)
                     phi = add_node(
                         "phi",
                         f"phi_{iter_ssa.lstrip('%')}_L{lid}",
                         shape=shape, dtype=dt, elem_bits=bits,
                         free_axes=tuple(range(len(shape))),
-                        attrs={"iter_ssa": iter_ssa, "loop_id": lid, "const_init": is_const_init},
+                        attrs={"iter_ssa": iter_ssa, "loop_id": lid, "const_init": is_const_init, "init_val": init_val},
                     )
                     if not is_const_init:
                         src = resolve_source(init_ssa)
@@ -532,20 +808,29 @@ def extract_ttir_graph(
             operands = _RE_SSA_NAMES.findall(clean_ops)
             if is_desc and len(operands) >= 2:
                 desc_ssa, val_ssa = operands[0], operands[-1]
+                coord_ssas = operands[1:-1]
+                coord_exprs = tuple(
+                    _trace_scalar_expr(cs, raw_defs, int_consts, params, loop_ivars) for cs in coord_ssas
+                )
                 parsed = _parse_tensor_type(type_str)
                 if parsed is not None:
                     shape, dt, bits, _ = parsed
-                    default_st = [1] * len(shape)
-                    for ax in range(len(shape) - 2, -1, -1):
-                        default_st[ax] = default_st[ax + 1] * max(1, shape[ax + 1])
+                    bname_st = desc_ssa.lstrip("%")
+                    if bname_st in stride_hints and len(stride_hints[bname_st]) == len(shape):
+                        use_st = tuple(int(x) for x in stride_hints[bname_st])
+                    else:
+                        default_st = [1] * len(shape)
+                        for ax in range(len(shape) - 2, -1, -1):
+                            default_st[ax] = default_st[ax + 1] * max(1, shape[ax + 1])
+                        use_st = tuple(default_st)
                     hb = HbmBoundary(
-                        tensor_name=desc_ssa.lstrip("%"), dtype=dt, elem_bits=bits,
-                        base_bytes=0, bit_strides=build_hbm_bit_strides(shape, tuple(default_st), bits),
+                        tensor_name=bname_st, dtype=dt, elem_bits=bits,
+                        base_bytes=0, bit_strides=build_hbm_bit_strides(shape, use_st, bits),
                         valid_shape=shape, mutability="output_abi",
                     )
                     sn = add_node("store", f"store_{hb.tensor_name}", shape=shape, dtype=dt, elem_bits=bits,
                                   free_axes=tuple(range(len(shape))), hbm_boundary=hb,
-                                  attrs={"elem_strides": tuple(default_st)})
+                                  attrs={"elem_strides": use_st, "is_descriptor": True, "coord_exprs": coord_exprs})
                     src = resolve_source(val_ssa)
                     if src:
                         add_edge(src[0], sn.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
@@ -626,9 +911,22 @@ def extract_ttir_graph(
             if m := _RE_DENSE_INT.search(rhs):
                 int_consts[lhs] = int(m.group(1))
                 continue
+            if m := _RE_SCALAR_FLOAT.search(rhs):
+                fv = _parse_mlir_float(m.group(1))
+                if fv is not None:
+                    float_consts[lhs] = fv
+                    if fv == 0.0:
+                        zero_float_consts.add(lhs)
+                const_data_ssas.add(lhs)
+                continue
             if "dense<[" not in rhs:
+                if m := _RE_DENSE_FLOAT.search(rhs):
+                    fv = _parse_mlir_float(m.group(1))
+                    if fv is not None:
+                        float_consts[lhs] = fv
                 if _RE_ZERO_FLOAT.search(rhs):
                     zero_float_consts.add(lhs)
+                    float_consts.setdefault(lhs, 0.0)
                 const_data_ssas.add(lhs)
                 continue
             parsed = _parse_tensor_type(rd.type_str)
@@ -643,6 +941,13 @@ def extract_ttir_graph(
                 ssa_to_node[lhs] = (cn.id, shape, dt, bits)
             continue
 
+        if rd.op == "tt.splat" and rd.operands and rd.operands[0] in float_consts:
+            float_consts[lhs] = float_consts[rd.operands[0]]
+            const_data_ssas.add(lhs)
+            if float_consts[lhs] == 0.0:
+                zero_float_consts.add(lhs)
+            continue
+
         # --- Global Loads (tt.load & tt.descriptor_load) ---
         if rd.op in ("tt.load", "tt.descriptor_load"):
             is_desc = rd.op == "tt.descriptor_load"
@@ -650,17 +955,31 @@ def extract_ttir_graph(
             if parsed is None:
                 continue
             shape, dt, bits, _ = parsed
+            extra_load_attrs: dict[str, Any] = {"ssa": lhs, "is_descriptor": is_desc}
             if is_desc:
                 bname = rd.operands[0].lstrip("%") if rd.operands else lhs.lstrip("%")
-                default_st = [1] * len(shape)
-                for ax in range(len(shape) - 2, -1, -1):
-                    default_st[ax] = default_st[ax + 1] * max(1, shape[ax + 1])
-                strides = tuple(default_st)
+                coord_exprs = tuple(
+                    _trace_scalar_expr(cs, raw_defs, int_consts, params, loop_ivars) for cs in rd.operands[1:]
+                )
+                extra_load_attrs["coord_exprs"] = coord_exprs
+                if bname in stride_hints and len(stride_hints[bname]) == len(shape):
+                    strides = tuple(int(x) for x in stride_hints[bname])
+                else:
+                    default_st = [1] * len(shape)
+                    for ax in range(len(shape) - 2, -1, -1):
+                        default_st[ax] = default_st[ax + 1] * max(1, shape[ax + 1])
+                    strides = tuple(default_st)
                 has_mask = False
             else:
                 ptr_ssa = rd.operands[0]
                 has_mask = len(rd.operands) >= 2
                 bname, strides = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, shape)
+                if len(shape) == 1:
+                    extra_load_attrs["ptr_param"] = bname
+                    extra_load_attrs["ptr_base_expr"] = _trace_1d_ptr_base_offset(
+                        ptr_ssa, raw_defs, int_consts, params, loop_ivars
+                    )
+            extra_load_attrs["elem_strides"] = strides
             mut = "static_weight" if bname in static_set else "dynamic"
             hb = HbmBoundary(
                 tensor_name=bname, dtype=dt, elem_bits=bits,
@@ -672,7 +991,7 @@ def extract_ttir_graph(
                 shape=shape, dtype=dt, elem_bits=bits,
                 free_axes=tuple(range(len(shape))),
                 hbm_boundary=hb,
-                attrs={"ssa": lhs, "elem_strides": strides},
+                attrs=extra_load_attrs,
             )
             ssa_to_node[lhs] = (ln.id, shape, dt, bits)
             continue
@@ -834,8 +1153,17 @@ def extract_ttir_graph(
         # --- Data elementwise ops (arith.* / math.*) ---
         if rd.op.startswith(("arith.", "math.")):
             out_p = _parse_tensor_type(rd.type_str)
-            resolved_in = [resolve_source(op) for op in rd.operands]
-            resolved_in = [r for r in resolved_in if r is not None]
+            resolved_in: list[Any] = []
+            expr_operands: list[tuple[str, Any]] = []
+            for op_ssa in rd.operands:
+                r = resolve_source(op_ssa)
+                if r is not None:
+                    expr_operands.append(("in", len(resolved_in)))
+                    resolved_in.append(r)
+                elif op_ssa in float_consts:
+                    expr_operands.append(("const", float_consts[op_ssa]))
+                elif op_ssa in int_consts:
+                    expr_operands.append(("const", float(int_consts[op_ssa])))
             # Filter out constant-only inputs unless paired with live dataflow ops
             if out_p and resolved_in:
                 out_shape, dt, bits, _ = out_p
@@ -843,12 +1171,15 @@ def extract_ttir_graph(
                     "elem", f"{rd.op.split('.')[-1]}_{lhs.lstrip('%')}",
                     shape=out_shape, dtype=dt, elem_bits=bits,
                     free_axes=tuple(range(len(out_shape))),
-                    attrs={"op": rd.op, "ssa": lhs},
+                    attrs={"op": rd.op, "ssa": lhs, "expr_operands": expr_operands},
                 )
                 for src in resolved_in:
                     add_edge(src[0], en.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
                              view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
                 ssa_to_node[lhs] = (en.id, out_shape, dt, bits)
+
+    if fuse_elem_chains:
+        nodes, edges = _fuse_pure_elem_chains(nodes, edges)
 
     attach_linked_meta(nodes, edges)
     nodes, edges = compact_graph_ids(nodes, edges)
@@ -859,7 +1190,12 @@ def extract_ttir_graph(
         nodes=nodes,
         edges=edges,
         loops=loops,
-        attrs={"arch": arch.name, "params": params},
+        attrs={
+            "arch": arch.name,
+            "params": params,
+            "param_order": param_order,
+            "loop_bounds": loop_bounds,
+        },
     )
 
 

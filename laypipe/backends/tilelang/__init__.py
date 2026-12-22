@@ -13,6 +13,7 @@ from laypipe.backends.tilelang.lower import (
     f2_smem_to_tl_layout,
     has_inloop_global_to_frag_copy,
     lower_tilelang_layout_plan,
+    make_f2_2d_repacker,
     make_f2_axis_repacker,
     make_intra_tile_128b_w8a16_repacker,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "lower_and_compile",
     "lower_tilelang_layout_plan",
     "lower_tilelang_pipeline_plan",
+    "make_f2_2d_repacker",
     "make_f2_axis_repacker",
     "make_intra_tile_128b_w8a16_repacker",
 ]

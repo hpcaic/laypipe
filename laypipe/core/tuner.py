@@ -290,12 +290,14 @@ def stratified_shortlist(
             if idx < len(lst):
                 ordered_lp.append(lst[idx])
 
-    # 2-Tier round-robin:
-    # Tier 1: primary LayPipe buckets (up to 8) get ranks 0 & 1 (`s=2` + `s=3` / asym Early_Release!)
-    # Tier 2: remaining LayPipe buckets + native fallback get rank 0, then remaining ranks across all.
-    primary_n = min(len(ordered_lp), 8)
+    # 3-Tier round-robin:
+    # Tier 1: top primary LayPipe buckets (up to 4) get ranks 0 & 1 (`s=2` + `s=3` / asym Early_Release)
+    # Tier 2: mandatory Native safety floor gets rank 0 (always sampled within default budget=16!)
+    # Tier 3: top primary LayPipe buckets get rank 2 (`s=4` / deep stages, monotonic after `s=2,3` for ptxas pruning!)
+    # Tier 4: remaining tail LayPipe buckets get rank 0, then remaining ranks across all.
+    primary_n = min(len(ordered_lp), 4)
     primary = ordered_lp[:primary_n]
-    secondary = ordered_lp[primary_n:] + native_buckets
+    tail_lp = ordered_lp[primary_n:]
 
     shortlist: list[JointPlan] = []
 
@@ -310,11 +312,15 @@ def stratified_shortlist(
 
     if _emit(primary, range(min(2, per_bucket))):
         return shortlist
-    if _emit(secondary, range(min(1, per_bucket))):
+    if _emit(native_buckets, range(min(1, per_bucket))):
         return shortlist
-    if _emit(primary, range(min(2, per_bucket), per_bucket)):
+    if per_bucket > 2 and _emit(primary, range(2, min(3, per_bucket))):
         return shortlist
-    _emit(secondary, range(min(1, per_bucket), per_bucket))
+    if _emit(tail_lp, range(min(1, per_bucket))):
+        return shortlist
+    if _emit(primary, range(min(3, per_bucket), per_bucket)):
+        return shortlist
+    _emit(native_buckets + tail_lp, range(min(1, per_bucket), per_bucket))
     return shortlist
 
 

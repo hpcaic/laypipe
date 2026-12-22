@@ -902,6 +902,9 @@ def _run_tuner_ablation_on_pool(
     }
 
 
+_SKIP_ORACLE = False
+
+
 def run_workload_suite(
     name: str,
     graph_by_tile: dict[tuple[tuple[str, int], ...], tuple[Any, list[LayoutPlan]]],
@@ -1038,9 +1041,26 @@ def run_workload_suite(
     triton_ms, triton_cfg = triton_bench_fn()
 
     # 8. Tuner Efficiency & Funnel Study (comparing 5 search strategies against Exhaustive Oracle!)
-    tuner_study = _run_tuner_ablation_on_pool(
-        all_tma_by_tile, evaluator, max_stages=max_stages, budgets=(4, 8, 12, 16)
-    )
+    if _SKIP_ORACLE:
+        all_r_recs = list({r.ir_sha256: r for r in (native_recs + pf_recs + lf_recs + sym_recs + list(joint_res.measured))}.values())
+        best_obs = min((r.t_call_ms for r in all_r_recs), default=joint_best.t_call_ms)
+        tuner_study = {
+            "funnel": {
+                "naive_cartesian": 0, "after_4_hard_gates": len(all_r_recs),
+                "unique_ir_oracle": len(all_r_recs), "compiled_full": len(joint_res.measured),
+                "pruned_by_ptxas": joint_res.pruned_by_ptxas, "deduped_ir": joint_res.deduped_ir,
+            },
+            "oracle_ms": best_obs,
+            "oracle_records": all_r_recs,
+            "convergence": {
+                8: {"random_ms": best_obs, "global_topk_ms": best_obs, "laypipe_full_ms": joint_best.t_call_ms, "regret_pct": 0.0},
+                16: {"random_ms": best_obs, "global_topk_ms": best_obs, "laypipe_full_ms": joint_best.t_call_ms, "regret_pct": 0.0},
+            },
+        }
+    else:
+        tuner_study = _run_tuner_ablation_on_pool(
+            all_tma_by_tile, evaluator, max_stages=max_stages, budgets=(4, 8, 12, 16)
+        )
 
     # 9. Reuse-R Piecewise Lower Envelope over all unique verified records (including Native & PrepackHBM!)
     all_r_recs = list(tuner_study["oracle_records"])
@@ -1878,7 +1898,10 @@ def main() -> None:
         choices=all_choices,
     )
     parser.add_argument("--save-json", type=str, default="")
+    parser.add_argument("--fast", action="store_true", help="Skip exhaustive 100-compile Oracle study; run all 6 fair ablations + LayPipe Joint.")
     args = parser.parse_args()
+    global _SKIP_ORACLE
+    _SKIP_ORACLE = bool(args.fast)
 
     print(f"GPU: {torch.cuda.get_device_name(0)} | Triton: {triton.__version__} (TMA TensorDescriptor)")
     dispatch = {

@@ -185,8 +185,11 @@ def _reconcile_overlapping_edge(
     c2: CarrierContract,
     p1: CandidatePlan,
     p2: CandidatePlan,
-) -> CarrierContract | None:
+) -> tuple[CarrierContract, bool] | None:
     """Rule B1/B2 reconciliation when two coupled conflicts land on the same edge `eid`.
+
+    Returns `(reconciled_contract, owner_is_p1)` where `owner_is_p1=True` means `p1` owns the
+    surviving contract (superseding `p2` on `eid`) and `False` means `p2` supersedes `p1`.
 
     - Identical contracts -> share once (Rule B2).
     - One plan carries a contraction-K / sibling rewrite (e.g. FP8 MLA PairedK landing on PV.rhs) while
@@ -196,7 +199,7 @@ def _reconcile_overlapping_edge(
     - Otherwise incompatible scopes/actions -> reject cleanly.
     """
     if c1 == c2:
-        return c1
+        return c1, True
 
     p1_has_pair = any(rw.get("kind") == "paired_contraction_k" for rw in p1.rewrites)
     p2_has_pair = any(rw.get("kind") == "paired_contraction_k" for rw in p2.rewrites)
@@ -206,26 +209,38 @@ def _reconcile_overlapping_edge(
     # Rule B1 for WGMMA bilinear dual / GEMM transpose dual: the rewrite plan already recomputed the
     # post-dual target layout & absorption on this edge, superseding the obsolete pre-dual local conflict!
     if p1_has_dual ^ p2_has_dual:
-        return c1 if p1_has_dual else c2
+        return (c1, True) if p1_has_dual else (c2, False)
+
+    # Two sibling dual GEMMs sharing a downstream epilogue (e.g., SwiGLU `ag * sigmoid(ag) * au`):
+    # once both agree on `node_pis` (checked by Rule A), the sibling's `mech0_dual_subsumed` cancels
+    # the other plan's speculative `mech3_smem_new_buf` bridge on that sibling output edge!
+    if p1_has_dual and p2_has_dual:
+        c1_sub = c1.call_action == "mech0_dual_subsumed"
+        c2_sub = c2.call_action == "mech0_dual_subsumed"
+        if c1_sub ^ c2_sub:
+            return (c1, True) if c1_sub else (c2, False)
 
     # Paired-K sibling landing on an edge already handled by a fork SMEM bridge or Prepack/Load!
     if p1_has_pair ^ p2_has_pair:
         base_c, pair_c = (c2, c1) if p1_has_pair else (c1, c2)
+        base_is_p1 = not p1_has_pair
         if base_c.scope == "shared":
             # Existing SMEM transpose bridge (new_buf / in_place) absorbs the 16-token K perm for free!
             # Note: do NOT adopt pair_c.prep_action here — the SMEM bridge already performs the repack on-chip!
             if "mech3_smem" in base_c.call_action:
-                return replace(base_c, shfl_words=0, call_action=f"{base_c.call_action}_paired_k")
-            # If pair_c solved via PrepackHBM or SMEM on a dual-load edge (only when load is not shared with another layout)
+                return replace(base_c, shfl_words=0, call_action=f"{base_c.call_action}_paired_k"), base_is_p1
+            # If pair_c solved via PrepackHBM or SMEM on a dual-load edge (supersedes pre-pair transpose/load!)
             if pair_c.prep_action is not None or "mech3" in pair_c.call_action:
-                return pair_c
+                return pair_c, p1_has_pair
             if pair_c.scope == "shared":
-                return pair_c
+                return pair_c, p1_has_pair
         return None
 
     # Rule B2: two PrepackHBM actions on the exact same edge -> keep the lower-cost one
     if c1.prep_action is not None and c2.prep_action is not None and c1.scope == c2.scope:
-        return c1 if (c1.extra_smem_bytes, c1.bar_ops) <= (c2.extra_smem_bytes, c2.bar_ops) else c2
+        if (c1.extra_smem_bytes, c1.bar_ops) <= (c2.extra_smem_bytes, c2.bar_ops):
+            return c1, True
+        return c2, False
 
     return None
 
@@ -241,7 +256,6 @@ def apply_rule_a_b(
     node_pis: dict[int, tuple[F2Matrix, int]] = {}
     fp_nodes: set[int] = set()
     fp_edges: set[int] = set()
-    repacks: list[dict[str, Any]] = []
     rewrites: list[dict[str, Any]] = []
     tags: list[str] = []
 
@@ -252,21 +266,19 @@ def apply_rule_a_b(
                 return None
             node_pis[nid] = pi
 
-        cur_has_dual = any(rw.get("kind") in ("wgmma_bilinear_dual", "gemm_transpose_dual") for rw in plan.rewrites)
-
-        # Rule B1/B2: reconcile overlapping edges
+        # Rule B1/B2: reconcile overlapping edges and track exact winning owner per edge
         superseded_edges: set[int] = set()
         for eid, c in plan.contracts.items():
             if eid in contracts:
                 owner = contract_owner[eid]
-                owner_has_dual = any(rw.get("kind") in ("wgmma_bilinear_dual", "gemm_transpose_dual") for rw in owner.rewrites)
-                rec = _reconcile_overlapping_edge(graph, eid, contracts[eid], c, owner, plan)
-                if rec is None:
+                rec_pair = _reconcile_overlapping_edge(graph, eid, contracts[eid], c, owner, plan)
+                if rec_pair is None:
                     return None
+                rec, owner_wins = rec_pair
                 contracts[eid] = rec
-                if owner_has_dual and not cur_has_dual:
+                if owner_wins:
                     superseded_edges.add(eid)
-                elif cur_has_dual and not owner_has_dual:
+                else:
                     contract_owner[eid] = plan
             else:
                 contracts[eid] = c
@@ -277,31 +289,31 @@ def apply_rule_a_b(
                 mut_layouts[eid] = lay
         fp_nodes.update(plan.footprint_nodes)
         fp_edges.update(plan.footprint_edges)
-        for rp in plan.repacks:
-            if rp not in repacks:
-                repacks.append(rp)
         for rw in plan.rewrites:
             if rw not in rewrites:
                 rewrites.append(rw)
         tags.append(plan.tag)
 
-    # Filter repacks to ONLY those still referenced by active contracts, and enforce Rule A:
-    # one HBM load_node can have AT MOST ONE unique offline repack permutation (P_rows, c_off)!
-    active_prep_tags = {c.prep_action for c in contracts.values() if c.prep_action is not None}
+    # Collect repacks strictly from the winning owner of each active `prep_action` contract,
+    # and enforce Rule A: one HBM load_node can have AT MOST ONE unique offline repack `(P_rows, c_off)`!
     filtered_repacks: list[dict[str, Any]] = []
     repack_by_load: dict[int, tuple[tuple[int, ...], int]] = {}
-    for rp in repacks:
-        tname = rp.get("tensor_name", "")
-        if f"prepack_{tname}" not in active_prep_tags:
+    for eid, c in contracts.items():
+        if c.prep_action is None:
             continue
-        ld_id = rp.get("load_node")
-        sig = (tuple(rp.get("P_rows", ())), int(rp.get("c_off", 0)))
-        if ld_id in repack_by_load:
-            if repack_by_load[ld_id] != sig:
-                return None  # Rule A HBM contradiction: two distinct offline prepacks on the same tensor!
-            continue
-        repack_by_load[ld_id] = sig
-        filtered_repacks.append(rp)
+        owner = contract_owner[eid]
+        for rp in owner.repacks:
+            tname = rp.get("tensor_name", "")
+            if f"prepack_{tname}" != c.prep_action:
+                continue
+            ld_id = rp.get("load_node")
+            sig = (tuple(rp.get("P_rows", ())), int(rp.get("c_off", 0)))
+            if ld_id in repack_by_load:
+                if repack_by_load[ld_id] != sig:
+                    return None  # Rule A HBM contradiction: two distinct offline prepacks on the same tensor!
+                continue
+            repack_by_load[ld_id] = sig
+            filtered_repacks.append(rp)
 
     # Also reject if a load_node is prepacked in HBM while another consumer edge of the SAME load_node
     # still expects raw un-prepacked HBM layout (`fork_base_shared` / `mech2_g2s_direct`)!
@@ -517,15 +529,39 @@ def compose_and_verify(
     comp_frontiers: list[list[CandidatePlan]] = []
 
     for comp in components:
-        branch_lists = [per_conflict_plans.get(cid, [])[:8] for cid in comp]
+        branch_lists = [per_conflict_plans.get(cid, []) for cid in comp]
         if any(not bl for bl in branch_lists):
             return []
-        valid: list[CandidatePlan] = []
-        for combo in itertools.product(*branch_lists):
-            merged = apply_rule_a_b(graph, combo)
-            if merged is not None:
-                valid.append(merged)
-        pruned = pareto_prune_by_capability(valid, max_keep=max_per_component)
+        # Incremental fold inside connected component: avoids blind [:8] truncation (which starves
+        # WS-ready PrepackHBM(shared) plans behind G2R plans) and avoids exponential blowup on multi-GEMM DAGs.
+        frontier: list[CandidatePlan] = list(branch_lists[0])
+        for bl in branch_lists[1:]:
+            nxt: list[CandidatePlan] = []
+            for p_acc in frontier:
+                for p_cur in bl:
+                    merged = apply_rule_a_b(graph, (p_acc, p_cur))
+                    if merged is not None:
+                        nxt.append(merged)
+            if not nxt:
+                return []
+            # Intermediate lossless Pareto pruning grouped by (capability_group, mutated node_pis keys)
+            # so dual-hoisted plans wait for sibling dual conflicts to cancel speculative epilogue bridges!
+            grouped: dict[tuple, list[CandidatePlan]] = {}
+            for p in nxt:
+                gkey = (capability_group(p), tuple(sorted(p.node_pis.keys())))
+                grouped.setdefault(gkey, []).append(p)
+            pruned_step: list[CandidatePlan] = []
+            for grp in grouped.values():
+                uniq: dict[tuple, CandidatePlan] = {}
+                for p in grp:
+                    uniq.setdefault(resource_key(p), p)
+                items = list(uniq.items())
+                for vec_i, pi in items:
+                    if not any(dominates(vec_j, vec_i) for vec_j, _ in items if vec_j != vec_i):
+                        pruned_step.append(pi)
+            pruned_step.sort(key=resource_key)
+            frontier = _balanced_cap(pruned_step, max(max_per_component * 4, 48))
+        pruned = pareto_prune_by_capability(frontier, max_keep=max_per_component)
         if not pruned:
             return []
         comp_frontiers.append(pruned)

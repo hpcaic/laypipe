@@ -239,22 +239,36 @@ class HbmBoundary:
     has_mask: bool = False
 
     def can_fold_to_f2(self) -> bool:
-        """Guard 1 (Z -> F2): zero base_bytes, positive static valid_shape, and non-empty distinct pow2 bit strides."""
+        """Guard 1 (Z -> F2): zero base_bytes, positive static valid_shape, and non-empty distinct pow2 bit strides.
+
+        Supports sub-byte types (`elem_bits < 8`, e.g. INT4/FP4/INT2) whose innermost `log2(8/elem_bits)`
+        intra-byte slot bits have byte stride 0 followed by distinct power-of-2 byte strides starting at 1.
+        """
         if self.base_bytes != 0 or not self.bit_strides or any(d <= 0 for d in self.valid_shape):
             return False
-        powers = [s for s in self.bit_strides if s > 0 and (s & (s - 1)) == 0]
-        return len(powers) == len(self.bit_strides) and len(set(powers)) == len(powers)
+        sub_bits = (8 // self.elem_bits).bit_length() - 1 if (0 < self.elem_bits < 8 and (8 % self.elem_bits) == 0) else 0
+        if sub_bits > 0:
+            if len(self.bit_strides) <= sub_bits:
+                return False
+            if any(s != 0 for s in self.bit_strides[:sub_bits]) or self.bit_strides[sub_bits] != 1:
+                return False
+            rem = self.bit_strides[sub_bits:]
+        else:
+            rem = self.bit_strides
+        powers = [s for s in rem if s > 0 and (s & (s - 1)) == 0]
+        return len(powers) == len(rem) and len(set(powers)) == len(powers)
 
     def can_tile_g2s_tma(self) -> bool:
         """Guard 1b (Tile-aligned HBM->SMEM TMA & intra-tile PrepackHBM legality).
 
         Strict superset of `can_fold_to_f2()` that also admits real LLM non-power-of-2 global
-        dimensions (e.g., Llama-3 70B `N=14336 = 112 * 128`) whenever:
+        dimensions (e.g., Llama-3 70B `N=14336 = 112 * 128`) and sub-byte precisions (INT4/FP4/INT2) whenever:
         1. `base_bytes == 0` and every tile dimension in `valid_shape` is a positive power of 2
            (so the on-chip SMEM tile box is an exact GF(2) space `F_2^m`);
-        2. Within each tile axis, bit strides double linearly (`s[b] == s[0] << b`);
-        3. In physical memory order (ascending axis base stride), the innermost axis has a power-of-2
-           byte stride and every outer axis has a 16-byte TMA-aligned byte stride that is an exact
+        2. Within each tile axis, bit strides double linearly (allowing `log2(8/elem_bits)` leading 0-byte
+           intra-byte slot bits on the contiguous axis for sub-byte types);
+        3. In physical memory order (ascending axis base bit stride), the innermost axis has a power-of-2
+           bit stride and every outer axis has a 16-byte TMA-aligned byte stride that is an exact
            integer multiple of the contiguous tile span below it (`N % BN == 0`, zero OOB/overlap).
         """
         if self.can_fold_to_f2():
@@ -270,29 +284,42 @@ class HbmBoundary:
         if len(self.bit_strides) != total_bits:
             return False
 
-        axes: list[tuple[int, int]] = []  # (base_byte_stride, tile_dim)
+        sub_bits = (8 // self.elem_bits).bit_length() - 1 if (0 < self.elem_bits < 8 and (8 % self.elem_bits) == 0) else 0
+        axes: list[tuple[int, int]] = []  # (base_bit_stride, tile_byte_span)
         off = 0
         for d in active_dims:
             nb = (d - 1).bit_length()
             sl = self.bit_strides[off : off + nb]
             off += nb
-            s0 = sl[0]
-            if s0 <= 0:
-                return False
-            for b, sb in enumerate(sl):
-                if sb != s0 * (1 << b):
+            if sub_bits > 0 and nb > sub_bits and all(x == 0 for x in sl[:sub_bits]) and sl[sub_bits] > 0:
+                s_byte = sl[sub_bits]
+                for b in range(sub_bits, nb):
+                    if sl[b] != s_byte * (1 << (b - sub_bits)):
+                        return False
+                base_bit_s = (s_byte * 8) >> sub_bits
+                span_bytes = s_byte * (d >> sub_bits)
+            else:
+                s0 = sl[0]
+                if s0 <= 0:
                     return False
-            axes.append((s0, d))
+                for b, sb in enumerate(sl):
+                    if sb != s0 * (1 << b):
+                        return False
+                base_bit_s = s0 * 8
+                span_bytes = s0 * d
+            axes.append((base_bit_s, span_bytes))
 
         axes.sort(key=lambda x: x[0])
-        inner_s, inner_d = axes[0]
-        if (inner_s & (inner_s - 1)) != 0:
+        inner_bit_s, prev_span = axes[0]
+        if inner_bit_s <= 0 or (inner_bit_s & (inner_bit_s - 1)) != 0:
             return False
-        prev_span = inner_s * inner_d
-        for outer_s, outer_d in axes[1:]:
+        for outer_bit_s, outer_span in axes[1:]:
+            if outer_bit_s % 8 != 0:
+                return False
+            outer_s = outer_bit_s // 8
             if outer_s < prev_span or (outer_s % 16) != 0 or (outer_s % prev_span) != 0:
                 return False
-            prev_span = outer_s * outer_d
+            prev_span = outer_span
         return True
 
 
