@@ -240,7 +240,7 @@ def _subst_ivar(expr: str, ivar: str, repl: str) -> str:
 
 def _format_const(val: Any) -> str:
     if isinstance(val, bool):
-        return "1.0" if val else "0.0"
+        return "True" if val else "False"
     if isinstance(val, (int, float)):
         fv = float(val)
         if math.isinf(fv):
@@ -251,7 +251,7 @@ def _format_const(val: Any) -> str:
     return str(val)
 
 
-def _emit_scalar_elem_op(op_name: str, args: list[str]) -> str:
+def _emit_scalar_elem_op(op_name: str, args: list[str], predicate: str | None = None) -> str:
     if op_name in ("arith.mulf", "arith.muli") and len(args) >= 2:
         return f"({args[0]} * {args[1]})"
     if op_name in ("arith.addf", "arith.addi") and len(args) >= 2:
@@ -268,6 +268,23 @@ def _emit_scalar_elem_op(op_name: str, args: list[str]) -> str:
         return f"gl.maximum({args[0]}, {args[1]})"
     if op_name in ("arith.minimumf", "arith.minnumf") and len(args) >= 2:
         return f"gl.minimum({args[0]}, {args[1]})"
+    if op_name in ("tt.clampf", "clampf") and len(args) >= 3:
+        return f"gl.minimum(gl.maximum({args[0]}, {args[1]}), {args[2]})"
+    if op_name in ("arith.select", "tt.where") and len(args) >= 3:
+        return f"gl.where({args[0]}, {args[1]}, {args[2]})"
+    if op_name in ("arith.andi", "arith.ori", "arith.xori") and len(args) >= 2:
+        op_sym = {"arith.andi": "&", "arith.ori": "|", "arith.xori": "^"}[op_name]
+        return f"({args[0]} {op_sym} {args[1]})"
+    if op_name in ("arith.cmpi", "arith.cmpf") and len(args) >= 2:
+        pred = str(predicate or "").lower()
+        if op_name == "arith.cmpf" and pred.startswith("o"):
+            pred = pred[1:]
+        ops = {"eq": "==", "ne": "!=", "slt": "<", "sle": "<=", "sgt": ">", "sge": ">=",
+               "ult": "<", "ule": "<=", "ugt": ">", "uge": ">=",
+               "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
+        if pred not in ops:
+            raise GluonLoweringUnsupported(f"Unsupported compare predicate {predicate!r} for {op_name}")
+        return f"(({args[0]}) {ops[pred]} ({args[1]}))"
     unary_map = {
         "math.exp": "gl.exp", "math.exp2": "gl.exp2",
         "math.log": "gl.log", "math.log2": "gl.log2",
@@ -295,7 +312,7 @@ def _emit_elem_node_lines(node: Node, in_vars: list[str], out_var: str, indent: 
                 else in_vars[int(val_tok)]
                 for kind_tok, val_tok in step["args"]
             ]
-            lines.append(f"{indent}{tvar} = {_emit_scalar_elem_op(step['op'], args_str)}")
+            lines.append(f"{indent}{tvar} = {_emit_scalar_elem_op(step['op'], args_str, step.get('predicate'))}")
             tmp_vars.append(tvar)
         return lines
 
@@ -306,7 +323,7 @@ def _emit_elem_node_lines(node: Node, in_vars: list[str], out_var: str, indent: 
         if raw_ops is not None
         else list(in_vars)
     )
-    return [f"{indent}{out_var} = {_emit_scalar_elem_op(op_name, args_str)}"]
+    return [f"{indent}{out_var} = {_emit_scalar_elem_op(op_name, args_str, node.attrs.get('predicate'))}"]
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +435,7 @@ class _LayoutRegistry:
         self.mma_cache: dict[tuple[int, int, int], tuple[str, str]] = {}
         self.slice_cache: dict[tuple[int, str], str] = {}
         self.blocked_cache: dict[tuple[tuple[int, int], int, int], str] = {}
+        self.blocked1d_cache: dict[tuple[tuple[int], int, int], str] = {}
 
     def get_mma_pair(self, m_dim: int, n_dim: int, operand_bits: int) -> tuple[str, str]:
         key = (m_dim, n_dim, operand_bits)
@@ -446,6 +464,15 @@ class _LayoutRegistry:
             self.defs.append((bvar, _blocked_layout_expr(shape_2d, bits, w)))
             self.blocked_cache[key] = bvar
         return self.blocked_cache[key]
+
+    def get_blocked_1d(self, shape_1d: tuple[int], bits: int, warps: int | None = None) -> str:
+        w = self.num_warps if warps is None else warps
+        key = (shape_1d, bits, w)
+        if key not in self.blocked1d_cache:
+            bvar = f"_blk1_l{len(self.blocked1d_cache)}"
+            self.defs.append((bvar, f"gl.BlockedLayout(size_per_thread=[1], threads_per_warp=[32], warps_per_cta=[{w}], order=[0])"))
+            self.blocked1d_cache[key] = bvar
+        return self.blocked1d_cache[key]
 
 
 def _propagate_transposed_orientation(
@@ -669,6 +696,22 @@ def _assign_reg_layouts_and_phis(
                 node_reg_layout[n.id] = inherited
             elif len(n.shape) == 2:
                 node_reg_layout[n.id] = lreg.get_blocked((int(n.shape[0]), int(n.shape[1])), n.elem_bits)
+            elif len(n.shape) == 1:
+                node_reg_layout[n.id] = lreg.get_blocked_1d((int(n.shape[0]),), n.elem_bits)
+    # Raw (non-descriptor) stores: layout from stored value / 1D blocked layout
+    for n in topo_nodes:
+        if n.kind != "store" or n.attrs.get("is_descriptor"):
+            continue
+        ins = graph.in_edges(n.id)
+        lv = None
+        if ins:
+            lv = node_reg_layout.get(ins[0].src_op)
+        if lv is None and len(n.shape) == 1:
+            lv = lreg.get_blocked_1d((int(n.shape[0]),), n.elem_bits)
+        if lv is None and len(n.shape) == 2:
+            lv = lreg.get_blocked((int(n.shape[0]), int(n.shape[1])), n.elem_bits)
+        if lv is not None:
+            node_reg_layout[n.id] = lv
 
     phis: dict[int, _PhiInfo] = {}
     for n in topo_nodes:
@@ -957,15 +1000,20 @@ def _analyze_loads_and_stores(
     if not store_nodes:
         raise GluonLoweringUnsupported("Graph contains no store node")
     for sn in store_nodes:
-        if not sn.attrs.get("is_descriptor") or len(sn.shape) != 2:
-            raise GluonLoweringUnsupported(f"Output store '{sn.name}' must be a 2D TensorDescriptor store")
-        sname = sn.hbm_boundary.tensor_name if sn.hbm_boundary is not None else sn.name
-        s_sh = (int(sn.shape[0]), int(sn.shape[1]))
-        desc_specs[sname] = GluonDescSpec(
-            param_name=sname, block_shape=s_sh,
-            swizzle_bytes=_pick_swizzle_bytes(None, s_sh, sn.elem_bits, is_wgmma_or_tma=True),
-            elem_bits=sn.elem_bits, is_output=True,
-        )
+        if sn.attrs.get("is_descriptor"):
+            if len(sn.shape) != 2:
+                raise GluonLoweringUnsupported(f"Output store '{sn.name}' must be a 2D TensorDescriptor store")
+            sname = sn.hbm_boundary.tensor_name if sn.hbm_boundary is not None else sn.name
+            s_sh = (int(sn.shape[0]), int(sn.shape[1]))
+            desc_specs[sname] = GluonDescSpec(
+                param_name=sname, block_shape=s_sh,
+                swizzle_bytes=_pick_swizzle_bytes(None, s_sh, sn.elem_bits, is_wgmma_or_tma=True),
+                elem_bits=sn.elem_bits, is_output=True,
+            )
+        else:
+            # Raw pointer store (e.g. 1D LSE `store_M`) emitted in epilogue alongside TMA output store.
+            if len(sn.shape) not in (1, 2):
+                raise GluonLoweringUnsupported(f"Raw output store '{sn.name}' rank {len(sn.shape)} unsupported")
 
     return inloop_loads, prologue_2d_loads, prologue_1d_loads, gf2_layout_vars, desc_specs, repack_fns
 
@@ -1010,7 +1058,7 @@ def _analyze_lowering(
             if c is not None and c.scope == "reg":
                 raise GluonLoweringUnsupported(
                     f"In-loop G2R contract ({c.call_action}) on TMA TensorDescriptor '{src_n.hbm_boundary.tensor_name}' "
-                    "is incompatible with Hopper TMA async_copy_global_to_shared."
+                    "is incompatible with Hopper TMA async_load."
                 )
 
     topo_nodes = graph.topo_order()
@@ -1055,7 +1103,7 @@ def _smem_slot_load_expr(
 ) -> str:
     if lb.use_gf2_128b:
         f2_var = ctx.gf2_layout_vars[lb.node_id]
-        return f"{slot_expr}._reinterpret({_gl_dtype(lb.dtype)}, [{lb.phys_shape[0]}, {lb.phys_shape[1]}], {f2_var}).load({target_layout_var})"
+        return f"{slot_expr}.reinterpret({_gl_dtype(lb.dtype)}, [{lb.phys_shape[0]}, {lb.phys_shape[1]}], {f2_var}).load({target_layout_var})"
     return f"{slot_expr}.permute((1, 0)).load({target_layout_var})" if need_transpose else f"{slot_expr}.load({target_layout_var})"
 
 
@@ -1110,7 +1158,7 @@ def _emit_prologue_2d(ctx: _LowerContext, indent: str) -> tuple[list[str], dict[
     ])
     for lb in ctx.prologue_2d_loads.values():
         lines.append(
-            f"{indent}tma.async_copy_global_to_shared({lb.param_name}, [{', '.join(lb.phys_coords)}], _pro_bar.index(0), _pro_smem_{lb.node_id})"
+            f"{indent}tma.async_load({lb.param_name}, [{', '.join(lb.phys_coords)}], _pro_bar.index(0), _pro_smem_{lb.node_id})"
         )
     lines.extend([f"{indent}mbarrier.wait(_pro_bar.index(0), 0)", f"{indent}mbarrier.invalidate(_pro_bar.index(0))"])
     return lines, slot_map
@@ -1168,6 +1216,50 @@ def _emit_epilogue(
         if n.loop_id is not None or n.id in val_of or n.kind in ("load", "phi", "wgmma", "mma"):
             continue
         ins = ctx.graph.in_edges(n.id)
+        if n.kind == "store" and not n.attrs.get("is_descriptor"):
+            ie = ins[0]
+            src_v = val_of[ie.src_op]
+            lv = ctx.node_reg_layout.get(ie.src_op) or ctx.node_reg_layout.get(n.id)
+            if lv is None:
+                raise GluonLoweringUnsupported(f"Raw epilogue store '{n.name}' has no register layout")
+            a = n.attrs
+            hb = n.hbm_boundary
+            param = a.get("ptr_param") or (hb.tensor_name if hb is not None else None)
+            if not param:
+                raise GluonLoweringUnsupported(f"Raw epilogue store '{n.name}' missing ptr_param")
+            scalar_off = str(a.get("ptr_scalar_offset", "0"))
+            starts = tuple(str(x) for x in a.get("axis_start_exprs", ("0",)))
+            strides = tuple(str(x) for x in a.get("axis_stride_exprs", ("1",)))
+            addr = str(param)
+            if scalar_off not in ("0", "0.0"):
+                addr = f"({addr} + ({scalar_off}))"
+            if len(n.shape) == 1:
+                idx = f"gl.arange(0, {int(n.shape[0])}, layout={lv})"
+                if starts[0] not in ("0", "0.0"):
+                    idx = f"(({starts[0]}) + {idx})"
+                if strides[0] not in ("1", "1.0"):
+                    idx = f"(({idx}) * ({strides[0]}))"
+                addr = f"{addr} + ({idx})"
+            else:
+                m, nn = int(n.shape[0]), int(n.shape[1])
+                r_idx = f"gl.arange(0, {m}, layout={lv})"
+                addr = f"{addr} + ({r_idx})[:, None] * ({strides[0]}) + gl.arange(0, {nn}, layout={lv})[None, :] * ({strides[1]})"
+            if n.dtype and ctx.graph.nodes[ie.src_op].dtype != n.dtype:
+                src_v = f"({src_v}).to({_gl_dtype(n.dtype)})"
+            mask_v = None
+            mn = a.get("mask_node")
+            if mn is not None:
+                mn = int(mn)
+                if mn in val_of:
+                    mask_v = val_of[mn]
+                    if ctx.node_reg_layout.get(mn) not in (None, lv):
+                        mask_v = f"gl.convert_layout({mask_v}, {lv})"
+            if mask_v:
+                lines.append(f"{indent}gl.store({addr}, {src_v}, mask=({mask_v}))")
+            else:
+                lines.append(f"{indent}gl.store({addr}, {src_v})")
+            continue
+
         if n.kind == "store":
             ie = ins[0]
             sname = n.hbm_boundary.tensor_name if n.hbm_boundary is not None else n.name
@@ -1191,7 +1283,7 @@ def _emit_epilogue(
             lines.extend([
                 f"{indent}{sm_v}.store({store_val})",
                 f"{indent}hopper.fence_async_shared()",
-                f"{indent}tma.async_copy_shared_to_global({sname}, [{', '.join(coords)}], {sm_v})",
+                f"{indent}tma.async_store({sname}, [{', '.join(coords)}], {sm_v})",
                 f"{indent}tma.store_wait(0)",
             ])
             continue
@@ -1218,6 +1310,15 @@ def _emit_epilogue(
                 in_exprs.append(sv)
 
         out_v = f"_v{n.id}"
+        if n.kind == "elem" and n.attrs.get("op") == "tt.make_range":
+            lv = ctx.node_reg_layout.get(n.id)
+            if lv is None:
+                raise GluonLoweringUnsupported(f"make_range node '{n.name}' has no register layout")
+            st = int(n.attrs.get("start", 0))
+            en = int(n.attrs.get("end", int(n.shape[0]) if n.shape else 0))
+            lines.append(f"{indent}{out_v} = gl.arange({st}, {en}, layout={lv})")
+            val_of[n.id] = out_v
+            continue
         if n.kind == "cast":
             lines.append(f"{indent}{out_v} = {in_exprs[0]}.to({_gl_dtype(n.dtype)})")
         elif n.kind == "broadcast":
@@ -1419,6 +1520,15 @@ def _emit_inloop_compute_body(
                 in_exprs.append(val_of[ie.src_op])
 
         out_v = f"_v{n.id}"
+        if n.kind == "elem" and n.attrs.get("op") == "tt.make_range":
+            lv = ctx.node_reg_layout.get(n.id)
+            if lv is None:
+                raise GluonLoweringUnsupported(f"make_range node '{n.name}' has no register layout")
+            st = int(n.attrs.get("start", 0))
+            en = int(n.attrs.get("end", int(n.shape[0]) if n.shape else 0))
+            lines.append(f"{indent}{out_v} = gl.arange({st}, {en}, layout={lv})")
+            val_of[n.id] = out_v
+            continue
         if n.kind == "cast":
             lines.append(f"{indent}{out_v} = {in_exprs[0]}.to({_gl_dtype(n.dtype)})")
         elif n.kind == "broadcast":
@@ -1480,6 +1590,16 @@ def lower_triton_to_gluon(
 
     if lp.native_equivalent:
         raise GluonLoweringUnsupported("native_equivalent plans compile unmodified @triton.jit directly, not Gluon")
+
+    # Raw-pointer / reduce / elementwise / dot path (non-TMA-descriptor graphs)
+    has_mma = any(n.kind in ("wgmma", "mma") for n in graph.nodes.values())
+    uses_desc = any(
+        n.kind in ("load", "store") and bool(n.attrs.get("is_descriptor"))
+        for n in graph.nodes.values()
+    )
+    if (not has_mma) or (not uses_desc):
+        from laypipe.backends.triton.raw_lower import lower_raw_triton_to_gluon
+        return lower_raw_triton_to_gluon(graph, lp, pp, arch=arch)
 
     ctx = _analyze_lowering(graph, lp, pp, reg_profile=rp, arch=arch)
     func_name = f"lp_gl_{re.sub(r'[^0-9a-zA-Z_]', '_', graph.name or 'lp_kernel')}"

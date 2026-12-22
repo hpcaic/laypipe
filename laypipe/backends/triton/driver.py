@@ -90,7 +90,18 @@ def _make_gluon_descriptor(tensor: Any, spec: GluonDescSpec) -> Any:
         rank=len(spec.block_shape),
         transposed=spec.transposed_layout,
     )
-    return GlTensorDesc.from_tensor(tensor, list(spec.block_shape), layout)
+    base = _unwrap_tensor(tensor)
+    # Preserve custom descriptor shape/strides when given a Triton TensorDescriptor over a higher-rank base
+    # (e.g. tritonbench flash-attention views a [B,H,S,D] tensor as a 2D [B*H*S,D] descriptor).
+    if hasattr(tensor, "base") and hasattr(tensor, "shape") and hasattr(tensor, "strides"):
+        try:
+            shape = [int(x) for x in tensor.shape]
+            strides = [int(x) for x in tensor.strides]
+            if len(shape) == len(spec.block_shape) and len(strides) == len(shape):
+                return GlTensorDesc(base, shape, strides, list(spec.block_shape), layout)
+        except Exception:
+            pass
+    return GlTensorDesc.from_tensor(base, list(spec.block_shape), layout)
 
 
 def _bind_arg_map(
@@ -247,16 +258,20 @@ def _make_gluon_launcher(
             else:
                 raise KeyError(f"Missing runtime argument '{pname}' for Gluon kernel '{res.func_name}'")
             if spec is not None:
+                desc_src = val
                 if prepacked is not None and pname in prepacked:
                     t = prepacked[pname]
+                    desc_src = t
                 else:
                     t = _unwrap_tensor(val)
                     if rfn is not None:
                         t = wcache.get_or_repack(pname, t, ptag, rfn)
-                ckey = (pname, int(t.data_ptr()), t.shape, t.stride())
+                        desc_src = t
+                ckey = (pname, int(t.data_ptr()), t.shape, t.stride(),
+                        tuple(getattr(desc_src, "shape", ()) or ()), tuple(getattr(desc_src, "strides", ()) or ()))
                 desc = desc_cache.get(ckey)
                 if desc is None:
-                    desc = _make_gluon_descriptor(t, spec)
+                    desc = _make_gluon_descriptor(desc_src, spec)
                     if len(desc_cache) > 64:
                         desc_cache.clear()
                     desc_cache[ckey] = desc
@@ -406,10 +421,11 @@ def lower_and_compile(
     for pname in res.runtime_params:
         val = bound[pname]
         if pname in res.desc_specs:
-            t = _unwrap_tensor(val)
+            desc_src = val
             if pname in res.repack_fns:
-                t = res.repack_fns[pname](t)
-            gl_warmup_args.append(_make_gluon_descriptor(t, res.desc_specs[pname]))
+                t = res.repack_fns[pname](_unwrap_tensor(val))
+                desc_src = t
+            gl_warmup_args.append(_make_gluon_descriptor(desc_src, res.desc_specs[pname]))
         else:
             gl_warmup_args.append(val)
 
