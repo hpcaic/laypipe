@@ -253,7 +253,7 @@ def emit_load_mechanisms(
     tbytes = _tile_bytes(load_node.shape, load_node.elem_bits)
     ideal_sec = _ideal_32b_sectors(load_node.shape, load_node.elem_bits)
     hb = load_node.hbm_boundary
-    can_f2 = True if hb is None else hb.can_fold_to_f2()
+    can_f2 = True if hb is None else hb.can_tile_g2s_tma()
 
     # Pull both layouts into load_node's own pre-view coordinate space!
     L_s_ld = apply_view_backward(L_s_dst, edge.view_matrix)
@@ -446,7 +446,7 @@ def emit_store_mechanisms(
     vec_bits = _hbm_vec_logic_bits(store_node)
     smem_bits = L_d.M.n_rows
     hb = store_node.hbm_boundary
-    can_f2 = True if hb is None else hb.can_fold_to_f2()
+    can_f2 = True if hb is None else hb.can_tile_g2s_tma()
 
     # Mech 0: already matches Store layout
     if _is_zero_cost_reg_rename(L_s, L_d):
@@ -971,7 +971,7 @@ def solve_conflict(
                 s0 == "shared"
                 and node.kind == "load"
                 and node.hbm_boundary is not None
-                and not node.hbm_boundary.can_fold_to_f2()
+                and not node.hbm_boundary.can_tile_g2s_tma()
             ):
                 continue
             branch_lists: list[list[CandidatePlan]] = []

@@ -81,11 +81,11 @@ def verify_plan(
 
         # --- 3a. HBM F2-folding guard on TMA/SMEM Load & Store boundaries ---
         if c.scope == "shared" and src_n.kind == "load" and src_n.hbm_boundary is not None:
-            if not src_n.hbm_boundary.can_fold_to_f2():
-                errors.append(f"E{eid}: Load '{src_n.name}' uses shared/TMA despite can_fold_to_f2() == False")
+            if not src_n.hbm_boundary.can_tile_g2s_tma():
+                errors.append(f"E{eid}: Load '{src_n.name}' uses shared/TMA despite can_tile_g2s_tma() == False")
         if c.scope == "shared" and dst_n.kind == "store" and dst_n.hbm_boundary is not None:
-            if not dst_n.hbm_boundary.can_fold_to_f2():
-                errors.append(f"E{eid}: Store '{dst_n.name}' uses shared/TMA despite can_fold_to_f2() == False")
+            if not dst_n.hbm_boundary.can_tile_g2s_tma():
+                errors.append(f"E{eid}: Store '{dst_n.name}' uses shared/TMA despite can_tile_g2s_tma() == False")
 
         # --- 5. Resource ledger sanity ---
         if c.extra_smem_bytes < 0 or c.shfl_words < 0 or c.bar_ops < 0 or c.gmem_sectors_32b < 0:

@@ -134,15 +134,17 @@ def f2_smem_to_tl_layout(
         stride_ok = (stride == 4) or (stride % 8 == 0)
 
         # WGMMA operands reject SwizzleMode::None when MergeSwizzleLayouts runs against GemmWGMMA;
-        # honor LayPipe's exact b_bits in {1, 2, 3}, and promote b_bits=0 only when WGMMA requires swizzle.
+        # for TMA-copied swizzled buffers (`is_tma_copy and eff_b >= 1`), promote to the widest hardware
+        # TMA swizzle box (128B > 64B > 32B) so Hopper TensorMap issues a single box per row-width instead
+        # of splitting 128B rows into 2x 64B TMA boxes while remaining strictly bank-conflict-free!
         eff_b = b_bits
-        if is_wgmma_operand and eff_b == 0 and stride_ok and continuous % (vec * 2) == 0:
+        if ((is_wgmma_operand and eff_b == 0) or (is_tma_copy and eff_b >= 1)) and stride_ok and continuous % (vec * 2) == 0:
             if continuous % (vec * 8) == 0:
-                eff_b = 3
+                eff_b = max(eff_b, 3)
             elif continuous % (vec * 4) == 0:
-                eff_b = 2
+                eff_b = max(eff_b, 2)
             else:
-                eff_b = 1
+                eff_b = max(eff_b, 1)
 
         if stride_ok and eff_b >= 3 and continuous % (vec * 8) == 0:
             return tl_sw.make_full_bank_swizzled_layout(buf)
@@ -1490,6 +1492,154 @@ def _lower_shell_copies_and_scopes(
     return cur
 
 
+def _lower_smem_to_frag_copy_split(
+    func: Any,
+    graph: Graph,
+    layout_plan: LayoutPlan,
+    frag_alias_pairs: list[tuple[str, str]],
+) -> Any:
+    """Split multi-source SMEM-reading 2D `T.Parallel` fragment producers into explicit `T.copy(S, F)` +
+    register-only `T.Parallel` so TileLang emits wide vectorized SMEM loads (`ldmatrix` / `ld.shared.v4`)
+    instead of scalar `ld.shared` inside fused elementwise loops (e.g., Gated GEMM `A_f = X_s * G_s`).
+    """
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import ir_transform, post_order_visit
+
+    root = _find_root_sblock(func)
+    if root is None:
+        return func
+    allocs = {str(b.name): b for b in root.alloc_buffers}
+
+    # Resolve registered `tl.tileop.copy` op + canonical tail args from existing copies in the PrimFunc
+    copy_proto: list[Any] = []
+    post_order_visit(root.body, lambda n: (
+        copy_proto.append(n)
+        if not copy_proto and isinstance(n, tirx.Call) and str(n.op.name) in ("tl.tileop.copy", "tl.copy") and len(n.args) >= 2
+        else None
+    ))
+    if not copy_proto:
+        return func
+    c_op = copy_proto[0].op
+    c_tail = list(copy_proto[0].args[2:])
+
+    # Shared buffers explicitly scheduled as direct SMEM-to-reg loads (`ldsm` / `prepack_hbm_shared`)
+    ldsm_smem_bufs: set[str] = set()
+    for eid, contract in layout_plan.contracts.items():
+        if contract.loop_depth <= 0 or contract.scope != "shared":
+            continue
+        if contract.call_action in ("mech2_g2s_ldsm", "mech2_prepack_hbm_shared"):
+            edge = graph.edges.get(eid)
+            if edge is not None and edge.buffer_name:
+                ldsm_smem_bufs.add(edge.buffer_name)
+    if not ldsm_smem_bufs:
+        return func
+
+    extra_allocs: list[Any] = []
+    extra_alloc_by_name: dict[str, Any] = {}
+
+    def _get_or_make_frag(src_buf: Any) -> Any:
+        fname = f"{src_buf.name}_lp_ldsm_f"
+        if fname in extra_alloc_by_name:
+            return extra_alloc_by_name[fname]
+        fb = tirx.decl_buffer(
+            shape=list(src_buf.shape),
+            dtype=str(src_buf.dtype),
+            name=fname,
+            scope="local.fragment",
+        )
+        extra_allocs.append(fb)
+        extra_alloc_by_name[fname] = fb
+        return fb
+
+    def _split_parallel(node: Any) -> Any:
+        if not (isinstance(node, tirx.For) and int(node.kind) == int(tirx.ForKind.PARALLEL)):
+            return None
+        inner = node.body
+        if not (isinstance(inner, tirx.For) and int(inner.kind) == int(tirx.ForKind.PARALLEL)):
+            return None
+        st = inner.body
+        if not isinstance(st, tirx.BufferStore):
+            return None
+        dst_buf = st.buffer
+        dst_name = str(dst_buf.name)
+        if dst_name not in allocs or "fragment" not in str(dst_buf.scope()) or len(dst_buf.shape) != 2:
+            return None
+        vi, vj = node.loop_var, inner.loop_var
+        if len(st.indices) != 2 or str(st.indices[0]) != str(vi) or str(st.indices[1]) != str(vj):
+            return None
+
+        # Collect all 2D shared buffer loads in `st.value`
+        all_smem_names: set[str] = set()
+        id_eligible: list[str] = []
+        reads_dst = [False]
+
+        def _scan(e: Any) -> None:
+            if isinstance(e, tirx.BufferLoad):
+                bn = str(e.buffer.name)
+                if bn == dst_name:
+                    reads_dst[0] = True
+                b = allocs.get(bn)
+                if b is not None and "shared" in str(b.scope()) and len(b.shape) == 2:
+                    all_smem_names.add(bn)
+                    if (
+                        bn in ldsm_smem_bufs
+                        and bn not in id_eligible
+                        and len(e.indices) == 2
+                        and str(e.indices[0]) == str(vi)
+                        and str(e.indices[1]) == str(vj)
+                        and str(b.dtype) == str(dst_buf.dtype)
+                        and _as_int(b.shape[0], -1) == _as_int(dst_buf.shape[0], -2)
+                        and _as_int(b.shape[1], -1) == _as_int(dst_buf.shape[1], -2)
+                    ):
+                        id_eligible.append(bn)
+
+        post_order_visit(st.value, _scan)
+        # Only split multi-source SMEM elementwise loops (2+ 2D shared inputs) where at least one is identity-indexed
+        if len(all_smem_names) < 2 or not id_eligible:
+            return None
+
+        copies: list[Any] = []
+        src_to_frag: dict[str, Any] = {}
+        reused_dst = False
+        for bn in id_eligible:
+            sb = allocs[bn]
+            if not reused_dst and not reads_dst[0]:
+                fb = dst_buf
+                reused_dst = True
+            else:
+                fb = _get_or_make_frag(sb)
+                frag_alias_pairs.append((str(fb.name), dst_name))
+            src_to_frag[bn] = fb
+            copies.append(tirx.Evaluate(tirx.Call(
+                "handle", c_op,
+                [_make_full_region(sb, 1), _make_full_region(fb, 2), *c_tail],
+            )))
+
+        def _rebind_loads(e: Any) -> Any:
+            if isinstance(e, tirx.BufferLoad) and str(e.buffer.name) in src_to_frag:
+                if len(e.indices) == 2 and str(e.indices[0]) == str(vi) and str(e.indices[1]) == str(vj):
+                    return tirx.BufferLoad(src_to_frag[str(e.buffer.name)], e.indices, e.predicate)
+            return None
+
+        new_st = ir_transform(st, None, _rebind_loads, ["tirx.BufferLoad"])
+        new_par = tirx.For(
+            vi, node.min, node.extent, tirx.ForKind.PARALLEL,
+            tirx.For(vj, inner.min, inner.extent, tirx.ForKind.PARALLEL, new_st),
+        )
+        return tirx.SeqStmt([*copies, new_par])
+
+    new_body = ir_transform(root.body, None, _split_parallel, ["tirx.For"])
+    # Flatten nested SeqStmts so `pipeline_lower.py` schedules each T.copy and T.Parallel as top-level loop stmts!
+    new_body = ir_transform(
+        new_body, None,
+        lambda n: _clean_seq(list(n.seq)) if isinstance(n, tirx.SeqStmt) else None,
+        ["tirx.SeqStmt"],
+    )
+    if not extra_allocs and new_body.same_as(root.body):
+        return func
+    return _update_root_sblock(func, new_alloc_buffers=list(root.alloc_buffers) + extra_allocs, new_root_body=new_body)
+
+
 def _lower_store_shell_elimination(
     func: Any,
     graph: Graph,
@@ -1907,6 +2057,9 @@ def lower_tilelang_layout_plan(
 
     # 4. Materialize shell-copy elimination, direct Load scope switches & SMEM scratch bridges
     cur = _lower_shell_copies_and_scopes(cur, graph, layout_plan)
+
+    # 4b. Split multi-source SMEM-reading `T.Parallel` into explicit `T.copy(S, F)` + reg-only `T.Parallel`
+    cur = _lower_smem_to_frag_copy_split(cur, graph, layout_plan, frag_alias_pairs)
 
     # 5. Materialize Store epilogue `C_s` shell elimination when Store contract selects `scope == "reg"`
     cur = _lower_store_shell_elimination(cur, graph, layout_plan)

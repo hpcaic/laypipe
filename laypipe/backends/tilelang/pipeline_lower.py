@@ -518,8 +518,8 @@ def _lower_ws_schedule(
         prod_nreg, cons_nreg = reg_profile
     else:
         prod_nreg = 40
-        max_safe_cons = ((65536 - 128 * prod_nreg) // (cons_warps * 32)) // 8 * 8
-        cons_nreg = min(232 if cons_warps == 4 else 160, max(32, max_safe_cons))
+        max_safe_cons = ((64512 - 128 * prod_nreg) // (cons_warps * 32)) // 8 * 8
+        cons_nreg = min(232, max(32, max_safe_cons))
 
     # --- Step 4: Build Role Bodies & Pipelines per `eff_mode` ---
     ws_pipelines: list[Any] = []

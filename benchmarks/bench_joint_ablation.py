@@ -455,6 +455,302 @@ def _triton_tma_fp8_fa(
     o_desc.store([b, m_off, 0], (acc / l[:, None]).to(tl.float16).reshape(1, BM, D))
 
 
+def _make_fp8_dual_out_pf(M: int, N: int, K: int, BM: int, BN: int, BK: int, threads: int):
+    @T.prim_func
+    def main(
+        A_t: T.Tensor((M, K), "float8_e4m3fn"),
+        V1_t: T.Tensor((K, N), "float8_e4m3fn"),
+        V2_t: T.Tensor((K, N), "float8_e4m3fn"),
+        C1_t: T.Tensor((M, N), "float16"),
+        C2_t: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=threads) as (bx, by):
+            A_s = T.alloc_shared((BM, BK), "float8_e4m3fn")
+            V1_s = T.alloc_shared((BK, BN), "float8_e4m3fn")
+            V2_s = T.alloc_shared((BK, BN), "float8_e4m3fn")
+            V1T_s = T.alloc_shared((BN, BK), "float8_e4m3fn")
+            V2T_s = T.alloc_shared((BN, BK), "float8_e4m3fn")
+            C1_f = T.alloc_fragment((BM, BN), "float32")
+            C2_f = T.alloc_fragment((BM, BN), "float32")
+            C1_s = T.alloc_shared((BM, BN), "float16")
+            C2_s = T.alloc_shared((BM, BN), "float16")
+            T.clear(C1_f)
+            T.clear(C2_f)
+            for k in T.Pipelined(K // BK, num_stages=3):
+                T.copy(A_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], A_s)
+                T.copy(V1_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], V1_s)
+                T.copy(V2_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], V2_s)
+                for i, j in T.Parallel(BN, BK):
+                    V1T_s[i, j] = V1_s[j, i]
+                T.gemm(A_s, V1T_s, C1_f, transpose_B=True)
+                for i, j in T.Parallel(BN, BK):
+                    V2T_s[i, j] = V2_s[j, i]
+                T.gemm(A_s, V2T_s, C2_f, transpose_B=True)
+            T.copy(C1_f, C1_s)
+            T.copy(C1_s, C1_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+            T.copy(C2_f, C2_s)
+            T.copy(C2_s, C2_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+
+    return main
+
+
+@triton.jit
+def _triton_tma_fp8_dual_out(
+    a_desc, v1_desc, v2_desc, c1_desc, c2_desc, K,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, WS: tl.constexpr,
+):
+    pm = tl.program_id(0) * BM
+    pn = tl.program_id(1) * BN
+    a1 = tl.zeros((BM, BN), dtype=tl.float32)
+    a2 = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in tl.range(0, K, BK, warp_specialize=WS):
+        a = a_desc.load([pm, k])
+        v1 = v1_desc.load([k, pn])
+        v2 = v2_desc.load([k, pn])
+        a1 = tl.dot(a, v1, a1)
+        a2 = tl.dot(a, v2, a2)
+    c1_desc.store([pm, pn], a1.to(tl.float16))
+    c2_desc.store([pm, pn], a2.to(tl.float16))
+
+
+def _make_fp8_fa_online_v_pf(B: int, H: int, S: int, D: int, BM: int, BK: int, threads: int):
+    scale = 1.4426950408889634 / math.sqrt(D)
+
+    @T.prim_func
+    def main(
+        Q_t: T.Tensor((B, H, D), "float8_e4m3fn"),
+        K_t: T.Tensor((B, S, D), "float8_e4m3fn"),
+        V_t: T.Tensor((B, S, D), "float8_e4m3fn"),
+        O_t: T.Tensor((B, H, D), "float16"),
+    ):
+        with T.Kernel(H // BM, B, threads=threads) as (bx, by):
+            Q_s = T.alloc_shared((BM, D), "float8_e4m3fn")
+            K_s = T.alloc_shared((BK, D), "float8_e4m3fn")
+            V_s = T.alloc_shared((BK, D), "float8_e4m3fn")
+            VT_s = T.alloc_shared((D, BK), "float8_e4m3fn")
+            S_s = T.alloc_shared((BM, BK), "float8_e4m3fn")
+            acc_s = T.alloc_fragment((BM, BK), "float32")
+            acc_o = T.alloc_fragment((BM, D), "float32")
+            O_s = T.alloc_shared((BM, D), "float16")
+            m_max = T.alloc_fragment((BM,), "float32")
+            m_prev = T.alloc_fragment((BM,), "float32")
+            m_scale = T.alloc_fragment((BM,), "float32")
+            s_sum = T.alloc_fragment((BM,), "float32")
+            logsum = T.alloc_fragment((BM,), "float32")
+            T.copy(Q_t[by, bx * BM:(bx + 1) * BM, :], Q_s)
+            T.fill(acc_o, 0.0)
+            T.fill(logsum, 0.0)
+            T.fill(m_max, -1e9)
+            for k in T.Pipelined(S // BK, num_stages=2):
+                T.copy(K_t[by, k * BK:(k + 1) * BK, :], K_s)
+                T.copy(V_t[by, k * BK:(k + 1) * BK, :], V_s)
+                T.gemm(Q_s, K_s, acc_s, transpose_B=True, clear_accum=True)
+                T.copy(m_max, m_prev)
+                T.reduce_max(acc_s, m_max, dim=1, clear=False)
+                for i in T.Parallel(BM):
+                    m_scale[i] = T.exp2((m_prev[i] - m_max[i]) * scale)
+                for i, j in T.Parallel(BM, BK):
+                    acc_s[i, j] = T.exp2((acc_s[i, j] - m_max[i]) * scale)
+                T.reduce_sum(acc_s, s_sum, dim=1)
+                for i in T.Parallel(BM):
+                    logsum[i] = logsum[i] * m_scale[i] + s_sum[i]
+                T.copy(acc_s, S_s)
+                for i, j in T.Parallel(D, BK):
+                    VT_s[i, j] = V_s[j, i]
+                for i, j in T.Parallel(BM, D):
+                    acc_o[i, j] *= m_scale[i]
+                T.gemm(S_s, VT_s, acc_o, transpose_B=True)
+            for i, j in T.Parallel(BM, D):
+                acc_o[i, j] /= logsum[i]
+            T.copy(acc_o, O_s)
+            T.copy(O_s, O_t[by, bx * BM:(bx + 1) * BM, :])
+
+    return main
+
+
+@triton.jit
+def _triton_tma_fp8_fa_online_v(
+    q_desc, k_desc, v_desc, o_desc, S,
+    H: tl.constexpr, D: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, WS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    b = pid // (H // BM)
+    m_off = (pid % (H // BM)) * BM
+    q = q_desc.load([b, m_off, 0]).reshape(BM, D)
+    acc = tl.zeros((BM, D), dtype=tl.float32)
+    m = tl.full((BM,), -float("inf"), dtype=tl.float32)
+    l = tl.zeros((BM,), dtype=tl.float32)
+    scale = 1.4426950408889634 / (D ** 0.5)
+    for k in tl.range(0, S, BK, warp_specialize=WS):
+        kt = k_desc.load([b, k, 0]).reshape(BK, D)
+        v = v_desc.load([b, k, 0]).reshape(BK, D)
+        sc = tl.dot(q, tl.trans(kt)) * scale
+        mx = tl.maximum(m, tl.max(sc, 1))
+        p = tl.exp2(sc - mx[:, None])
+        z = tl.exp2(m - mx)
+        acc = acc * z[:, None]
+        l = l * z + tl.sum(p, 1)
+        m = mx
+        acc = tl.dot(p.to(tl.float8e4nv), v, acc)
+    o_desc.store([b, m_off, 0], (acc / l[:, None]).to(tl.float16).reshape(1, BM, D))
+
+
+def _make_w8a16_swiglu_pf(M: int, N: int, K: int, BM: int, BN: int, BK: int, threads: int):
+    @T.prim_func
+    def main(
+        X_t: T.Tensor((M, K), "float16"),
+        Wgq_t: T.Tensor((K, N), "float8_e4m3fn"),
+        Sg_t: T.Tensor((N,), "float16"),
+        Wuq_t: T.Tensor((K, N), "float8_e4m3fn"),
+        Su_t: T.Tensor((N,), "float16"),
+        Y_t: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=threads) as (bx, by):
+            X_s = T.alloc_shared((BM, BK), "float16")
+            Wgq_s = T.alloc_shared((BK, BN), "float8_e4m3fn")
+            Wuq_s = T.alloc_shared((BK, BN), "float8_e4m3fn")
+            Wg_f = T.alloc_fragment((BK, BN), "float16")
+            Wu_f = T.alloc_fragment((BK, BN), "float16")
+            Wg_s = T.alloc_shared((BK, BN), "float16")
+            Wu_s = T.alloc_shared((BK, BN), "float16")
+            Sg_f = T.alloc_fragment((BN,), "float16")
+            Su_f = T.alloc_fragment((BN,), "float16")
+            Cg_f = T.alloc_fragment((BM, BN), "float32")
+            Cu_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.copy(Sg_t[bx * BN:(bx + 1) * BN], Sg_f)
+            T.copy(Su_t[bx * BN:(bx + 1) * BN], Su_f)
+            T.clear(Cg_f)
+            T.clear(Cu_f)
+            for k in T.Pipelined(K // BK, num_stages=3):
+                T.copy(X_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], X_s)
+                T.copy(Wgq_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], Wgq_s)
+                T.copy(Wuq_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], Wuq_s)
+                for i, j in T.Parallel(BK, BN):
+                    Wg_f[i, j] = T.Cast("float16", Wgq_s[i, j]) * Sg_f[j]
+                T.copy(Wg_f, Wg_s)
+                T.gemm(X_s, Wg_s, Cg_f)
+                for i, j in T.Parallel(BK, BN):
+                    Wu_f[i, j] = T.Cast("float16", Wuq_s[i, j]) * Su_f[j]
+                T.copy(Wu_f, Wu_s)
+                T.gemm(X_s, Wu_s, Cu_f)
+            for i, j in T.Parallel(BM, BN):
+                g = Cg_f[i, j]
+                C_s[i, j] = T.Cast("float16", (g / (T.float32(1.0) + T.exp(-g))) * Cu_f[i, j])
+            T.copy(C_s, Y_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+
+    return main
+
+
+@triton.jit
+def _triton_tma_w8a16_swiglu(
+    x_desc, wgq_desc, sg_ptr, wuq_desc, su_ptr, y_desc, K,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, WS: tl.constexpr,
+):
+    pm = tl.program_id(0) * BM
+    pn = tl.program_id(1) * BN
+    sg = tl.load(sg_ptr + pn + tl.arange(0, BN))
+    su = tl.load(su_ptr + pn + tl.arange(0, BN))
+    ag = tl.zeros((BM, BN), dtype=tl.float32)
+    au = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in tl.range(0, K, BK, warp_specialize=WS):
+        x = x_desc.load([pm, k])
+        wg = wgq_desc.load([k, pn]).to(tl.float16) * sg[None, :]
+        wu = wuq_desc.load([k, pn]).to(tl.float16) * su[None, :]
+        ag = tl.dot(x, wg, ag)
+        au = tl.dot(x, wu, au)
+    out = (ag * tl.sigmoid(ag)) * au
+    y_desc.store([pm, pn], out.to(tl.float16))
+
+
+def _make_fp8_mla_pf(B: int, H: int, S: int, D: int, D_pe: int, BM: int, BK: int, threads: int):
+    scale = (1.0 / math.sqrt(D + D_pe)) * 1.4426950408889634
+
+    @T.prim_func
+    def main(
+        Q_t: T.Tensor((B, H, D), "float8_e4m3fn"),
+        Qpe_t: T.Tensor((B, H, D_pe), "float8_e4m3fn"),
+        K_t: T.Tensor((B, S, D), "float8_e4m3fn"),
+        Kpe_t: T.Tensor((B, S, D_pe), "float8_e4m3fn"),
+        VT_t: T.Tensor((B, D, S), "float8_e4m3fn"),
+        O_t: T.Tensor((B, H, D), "float16"),
+    ):
+        with T.Kernel(H // BM, B, threads=threads) as (bx, by):
+            Q_s = T.alloc_shared((BM, D), "float8_e4m3fn")
+            Qpe_s = T.alloc_shared((BM, D_pe), "float8_e4m3fn")
+            K_s = T.alloc_shared((BK, D), "float8_e4m3fn")
+            Kpe_s = T.alloc_shared((BK, D_pe), "float8_e4m3fn")
+            VT_s = T.alloc_shared((D, BK), "float8_e4m3fn")
+            S_s = T.alloc_shared((BM, BK), "float8_e4m3fn")
+            acc_s = T.alloc_fragment((BM, BK), "float32")
+            acc_o = T.alloc_fragment((BM, D), "float32")
+            O_s = T.alloc_shared((BM, D), "float16")
+            m_max = T.alloc_fragment((BM,), "float32")
+            m_prev = T.alloc_fragment((BM,), "float32")
+            m_scale = T.alloc_fragment((BM,), "float32")
+            s_sum = T.alloc_fragment((BM,), "float32")
+            logsum = T.alloc_fragment((BM,), "float32")
+            T.copy(Q_t[by, bx * BM:(bx + 1) * BM, :], Q_s)
+            T.copy(Qpe_t[by, bx * BM:(bx + 1) * BM, :], Qpe_s)
+            T.fill(acc_o, 0.0)
+            T.fill(logsum, 0.0)
+            T.fill(m_max, -1e9)
+            for k in T.Pipelined(S // BK, num_stages=2):
+                T.copy(K_t[by, k * BK:(k + 1) * BK, :], K_s)
+                T.copy(Kpe_t[by, k * BK:(k + 1) * BK, :], Kpe_s)
+                T.copy(VT_t[by, :, k * BK:(k + 1) * BK], VT_s)
+                T.gemm(Q_s, K_s, acc_s, transpose_B=True, clear_accum=True)
+                T.gemm(Qpe_s, Kpe_s, acc_s, transpose_B=True)
+                T.copy(m_max, m_prev)
+                T.reduce_max(acc_s, m_max, dim=1, clear=False)
+                for i in T.Parallel(BM):
+                    m_scale[i] = T.exp2((m_prev[i] - m_max[i]) * scale)
+                for i, j in T.Parallel(BM, BK):
+                    acc_s[i, j] = T.exp2((acc_s[i, j] - m_max[i]) * scale)
+                T.reduce_sum(acc_s, s_sum, dim=1)
+                for i in T.Parallel(BM):
+                    logsum[i] = logsum[i] * m_scale[i] + s_sum[i]
+                T.copy(acc_s, S_s)
+                for i, j in T.Parallel(BM, D):
+                    acc_o[i, j] *= m_scale[i]
+                T.gemm(S_s, VT_s, acc_o, transpose_B=True)
+            for i, j in T.Parallel(BM, D):
+                acc_o[i, j] /= logsum[i]
+            T.copy(acc_o, O_s)
+            T.copy(O_s, O_t[by, bx * BM:(bx + 1) * BM, :])
+
+    return main
+
+
+@triton.jit
+def _triton_tma_fp8_mla(
+    q_desc, qpe_desc, k_desc, kpe_desc, vt_desc, o_desc, S,
+    H: tl.constexpr, D: tl.constexpr, D_PE: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr, WS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    b = pid // (H // BM)
+    m_off = (pid % (H // BM)) * BM
+    q = q_desc.load([b, m_off, 0]).reshape(BM, D)
+    qpe = qpe_desc.load([b, m_off, 0]).reshape(BM, D_PE)
+    acc = tl.zeros((BM, D), dtype=tl.float32)
+    m = tl.full((BM,), -float("inf"), dtype=tl.float32)
+    l = tl.zeros((BM,), dtype=tl.float32)
+    scale = 1.4426950408889634 / ((D + D_PE) ** 0.5)
+    for k in tl.range(0, S, BK, warp_specialize=WS):
+        kt = k_desc.load([b, k, 0]).reshape(BK, D)
+        kpe = kpe_desc.load([b, k, 0]).reshape(BK, D_PE)
+        vt = vt_desc.load([b, 0, k]).reshape(D, BK)
+        sc = (tl.dot(q, tl.trans(kt)) + tl.dot(qpe, tl.trans(kpe))) * scale
+        mx = tl.maximum(m, tl.max(sc, 1))
+        p = tl.exp2(sc - mx[:, None])
+        z = tl.exp2(m - mx)
+        acc = acc * z[:, None]
+        l = l * z + tl.sum(p, 1)
+        m = mx
+        acc = tl.dot(p.to(tl.float8e4nv), tl.trans(vt), acc)
+    o_desc.store([b, m_off, 0], (acc / l[:, None]).to(tl.float16).reshape(1, BM, D))
+
+
 # ---------------------------------------------------------------------------
 # 3. Unified Fair 5-Way Ablation + Tuner Efficiency + Reuse-R Study Engine
 # ---------------------------------------------------------------------------
@@ -1156,6 +1452,362 @@ def eval_fp8_fa() -> dict[str, Any]:
     )
 
 
+def eval_fp8_dual_out() -> dict[str, Any]:
+    M, N, K = 1024, 4096, 4096
+    tile_configs = [(64, 64, 128, 128), (128, 128, 128, 256)]
+    torch.manual_seed(7)
+    A = (torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    V1 = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    V2 = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    C1 = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    C2 = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    ref1 = (A[:64].float() @ V1[:, :64].float()).to(torch.float16)
+    ref2 = (A[:64].float() @ V2[:, :64].float()).to(torch.float16)
+
+    pfs: dict[tuple, tuple[Any, Any]] = {}
+    graph_by_tile: dict[tuple, tuple[Any, list[LayoutPlan]]] = {}
+    for BM, BN, BK, threads in tile_configs:
+        tkey = (("BK", BK), ("BM", BM), ("BN", BN), ("threads", threads))
+        pf = _make_fp8_dual_out_pf(M, N, K, BM, BN, BK, threads)
+        g = tl_extract_graph(pf, arch=H100_SPEC)
+        _, plans = solve_graph_layouts(g, H100_SPEC)
+        pfs[tkey] = (pf, g)
+        graph_by_tile[tkey] = (g, [p for p in plans if is_all_g2s_tma_layout(g, p)])
+
+    def _compile(jp: JointPlan):
+        pf, g = pfs[tuple(sorted(jp.tile.items()))]
+        art = tl_lower_and_compile(pf, jp, graph=g, arch=H100_SPEC, extract_ptx=True)
+        return art, art.ledger, art.ir_sha256
+
+    def _bench(art, jp: JointPlan):
+        C1.fill_(float("nan"))
+        C2.fill_(float("nan"))
+        art.kernel(A, V1, V2, C1, C2)
+        torch.cuda.synchronize()
+        err = max((C1[:64, :64] - ref1).abs().max().item(), (C2[:64, :64] - ref2).abs().max().item())
+        if not math.isfinite(err) or err > 0.1:
+            return 1e9, 0.0, err, False
+        return bench_ms(lambda: art.kernel(A, V1, V2, C1, C2)), 0.0, err, True
+
+    def _triton_tma():
+        best = (1e9, "none")
+        C1t = torch.empty((M, N), device="cuda", dtype=torch.float16)
+        C2t = torch.empty((M, N), device="cuda", dtype=torch.float16)
+        for BM, BN, BK, threads in tile_configs:
+            nw = threads // 32
+            da = TensorDescriptor.from_tensor(A, [BM, BK])
+            dv1 = TensorDescriptor.from_tensor(V1, [BK, BN])
+            dv2 = TensorDescriptor.from_tensor(V2, [BK, BN])
+            dc1 = TensorDescriptor.from_tensor(C1t, [BM, BN])
+            dc2 = TensorDescriptor.from_tensor(C2t, [BM, BN])
+            ws_opts = (False, True) if BM >= 128 else (False,)
+            for stg in (2, 3, 4):
+                for ws in ws_opts:
+                    try:
+                        C1t.fill_(float("nan"))
+                        C2t.fill_(float("nan"))
+                        _triton_tma_fp8_dual_out[(M // BM, N // BN)](da, dv1, dv2, dc1, dc2, K, BM=BM, BN=BN, BK=BK, WS=ws, num_stages=stg, num_warps=nw)
+                        torch.cuda.synchronize()
+                        err = max((C1t[:64, :64] - ref1).abs().max().item(), (C2t[:64, :64] - ref2).abs().max().item())
+                        if not math.isfinite(err) or err > 0.1:
+                            continue
+                        ms = bench_ms(lambda: _triton_tma_fp8_dual_out[(M // BM, N // BN)](da, dv1, dv2, dc1, dc2, K, BM=BM, BN=BN, BK=BK, WS=ws, num_stages=stg, num_warps=nw))
+                        if ms < best[0]:
+                            best = (ms, f"{BM}x{BN}x{BK}_s{stg}_w{nw}_ws{int(ws)}")
+                    except Exception:
+                        continue
+        return best
+
+    return run_workload_suite(
+        "FP8 Dynamic Dual-Out (A@V1,A@V2) [R=1]", graph_by_tile, WorkloadEvaluator(_compile, _bench), _triton_tma, max_stages=4
+    )
+
+
+def eval_fp8_fa_online_v() -> dict[str, Any]:
+    B, H, S, D = 32, 64, 4096, 128
+    tile_configs = [(64, 64, 128), (64, 128, 128)]
+    torch.manual_seed(0)
+    Q = (torch.randn(B, H, D, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    K = (torch.randn(B, S, D, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    V = (torch.randn(B, S, D, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+    O = torch.empty((B, H, D), device="cuda", dtype=torch.float16)
+    ref = (torch.softmax((Q[:1].float() @ K[:1].float().transpose(-1, -2)) / math.sqrt(D), dim=-1) @ V[:1].float()).to(torch.float16)
+
+    pfs: dict[tuple, tuple[Any, Any]] = {}
+    graph_by_tile: dict[tuple, tuple[Any, list[LayoutPlan]]] = {}
+    for BM, BK, threads in tile_configs:
+        tkey = (("BK", BK), ("BM", BM), ("threads", threads))
+        pf = _make_fp8_fa_online_v_pf(B, H, S, D, BM, BK, threads)
+        g = tl_extract_graph(pf, arch=H100_SPEC)
+        _, plans = solve_graph_layouts(g, H100_SPEC)
+        pfs[tkey] = (pf, g)
+        graph_by_tile[tkey] = (g, [p for p in plans if is_all_g2s_tma_layout(g, p)][:3])
+
+    def _compile(jp: JointPlan):
+        pf, g = pfs[tuple(sorted(jp.tile.items()))]
+        art = tl_lower_and_compile(pf, jp, graph=g, arch=H100_SPEC, extract_ptx=True)
+        return art, art.ledger, art.ir_sha256
+
+    def _bench(art, jp: JointPlan):
+        O.fill_(float("nan"))
+        art.kernel(Q, K, V, O)
+        torch.cuda.synchronize()
+        err = (O[:1] - ref).abs().max().item()
+        if not math.isfinite(err) or err > 0.1:
+            return 1e9, 0.0, err, False
+        return bench_ms(lambda: art.kernel(Q, K, V, O)), 0.0, err, True
+
+    def _triton_tma():
+        best = (1e9, "none")
+        O_tr = torch.empty((B, H, D), device="cuda", dtype=torch.float16)
+        for BM, BK, threads in tile_configs:
+            dq = TensorDescriptor.from_tensor(Q, [1, BM, D])
+            dk = TensorDescriptor.from_tensor(K, [1, BK, D])
+            dv = TensorDescriptor.from_tensor(V, [1, BK, D])
+            do = TensorDescriptor.from_tensor(O_tr, [1, BM, D])
+            for stg in (2, 3):
+                # WS=True triggers Triton 3.7.1 ConvertNVGPUToLLVM assertion on dynamic FP8 V
+                try:
+                    O_tr.fill_(float("nan"))
+                    _triton_tma_fp8_fa_online_v[(B * (H // BM),)](dq, dk, dv, do, S, H=H, D=D, BM=BM, BK=BK, WS=False, num_stages=stg, num_warps=threads // 32)
+                    torch.cuda.synchronize()
+                    if (O_tr[:1] - ref).abs().max().item() > 0.1:
+                        continue
+                    ms = bench_ms(lambda: _triton_tma_fp8_fa_online_v[(B * (H // BM),)](dq, dk, dv, do, S, H=H, D=D, BM=BM, BK=BK, WS=False, num_stages=stg, num_warps=threads // 32))
+                    if ms < best[0]:
+                        best = (ms, f"{BM}x{BK}_s{stg}_w{threads//32}_ws0")
+                except Exception:
+                    continue
+        return best
+
+    return run_workload_suite(
+        "FP8 FA3 Online Dynamic V-Trans [R=1]", graph_by_tile, WorkloadEvaluator(_compile, _bench), _triton_tma, max_stages=3
+    )
+
+
+def eval_w8a16_swiglu() -> dict[str, Any]:
+    M, N, K = 1024, 4096, 4096
+    tile_configs = [(64, 64, 64, 128), (128, 128, 64, 256)]
+    torch.manual_seed(1)
+    X = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.1
+    Wgq = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    Wuq = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    Sg = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Su = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Y = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    cg_r = X[:64].float() @ (Wgq[:, :64].float() * Sg[:64].float()[None, :])
+    cu_r = X[:64].float() @ (Wuq[:, :64].float() * Su[:64].float()[None, :])
+    ref = (torch.nn.functional.silu(cg_r) * cu_r).to(torch.float16)
+
+    pfs: dict[tuple, tuple[Any, Any]] = {}
+    graph_by_tile: dict[tuple, tuple[Any, list[LayoutPlan]]] = {}
+    for BM, BN, BK, threads in tile_configs:
+        tkey = (("BK", BK), ("BM", BM), ("BN", BN), ("threads", threads))
+        pf = _make_w8a16_swiglu_pf(M, N, K, BM, BN, BK, threads)
+        g = tl_extract_graph(pf, static_weights=("Wgq_t", "Sg_t", "Wuq_t", "Su_t"), arch=H100_SPEC)
+        _, plans = solve_graph_layouts(g, H100_SPEC)
+        pfs[tkey] = (pf, g)
+        graph_by_tile[tkey] = (g, [p for p in plans if is_all_g2s_tma_layout(g, p)])
+
+    def _compile(jp: JointPlan):
+        pf, g = pfs[tuple(sorted(jp.tile.items()))]
+        art = tl_lower_and_compile(pf, jp, graph=g, static_weights=("Wgq_t", "Sg_t", "Wuq_t", "Su_t"), arch=H100_SPEC, extract_ptx=True)
+        return art, art.ledger, art.ir_sha256
+
+    def _bench(art, jp: JointPlan):
+        t_prep = 0.0
+        wg_in = Wgq
+        wu_in = Wuq
+        if "Wgq_t" in art.repack_fns:
+            t_prep += bench_ms(lambda: art.repack_fns["Wgq_t"](Wgq), warmup=5, rep=20)
+            wg_in = art.repack_fns["Wgq_t"](Wgq)
+        if "Wuq_t" in art.repack_fns:
+            t_prep += bench_ms(lambda: art.repack_fns["Wuq_t"](Wuq), warmup=5, rep=20)
+            wu_in = art.repack_fns["Wuq_t"](Wuq)
+        Y.fill_(float("nan"))
+        art.kernel(X, wg_in, Sg, wu_in, Su, Y)
+        torch.cuda.synchronize()
+        err = (Y[:64, :64] - ref).abs().max().item()
+        if not math.isfinite(err) or err > 0.1:
+            return 1e9, t_prep, err, False
+        return bench_ms(lambda: art.kernel(X, wg_in, Sg, wu_in, Su, Y)), t_prep, err, True
+
+    def _triton_tma():
+        best = (1e9, "none")
+        Y_tr = torch.empty((M, N), device="cuda", dtype=torch.float16)
+        for BM, BN, BK, threads in tile_configs:
+            nw = threads // 32
+            dx = TensorDescriptor.from_tensor(X, [BM, BK])
+            dwg = TensorDescriptor.from_tensor(Wgq, [BK, BN])
+            dwu = TensorDescriptor.from_tensor(Wuq, [BK, BN])
+            dy = TensorDescriptor.from_tensor(Y_tr, [BM, BN])
+            for stg in (2, 3, 4):
+                for ws in (False, True):
+                    try:
+                        Y_tr.fill_(float("nan"))
+                        _triton_tma_w8a16_swiglu[(M // BM, N // BN)](dx, dwg, Sg, dwu, Su, dy, K, BM=BM, BN=BN, BK=BK, WS=ws, num_stages=stg, num_warps=nw)
+                        torch.cuda.synchronize()
+                        if (Y_tr[:64, :64] - ref).abs().max().item() > 0.1:
+                            continue
+                        ms = bench_ms(lambda: _triton_tma_w8a16_swiglu[(M // BM, N // BN)](dx, dwg, Sg, dwu, Su, dy, K, BM=BM, BN=BN, BK=BK, WS=ws, num_stages=stg, num_warps=nw))
+                        if ms < best[0]:
+                            best = (ms, f"{BM}x{BN}x{BK}_s{stg}_w{nw}_ws{int(ws)}")
+                    except Exception:
+                        continue
+        return best
+
+    return run_workload_suite(
+        "W8A16 Fused SwiGLU Dual-GEMM (1024x4096x4096)", graph_by_tile, WorkloadEvaluator(_compile, _bench), _triton_tma,
+        max_stages=4, joint_budget=24,
+    )
+
+
+def _eval_deepseek_mla_variant(name: str, D: int, D_pe: int, BK: int, thread_opts: tuple[int, ...]) -> dict[str, Any]:
+    B, H, S, BM = 32, 128, 4096, 64
+    torch.manual_seed(0)
+    Q = (torch.randn(B, H, D, device="cuda", dtype=torch.float16) * 0.12).to(torch.float8_e4m3fn)
+    Qpe = (torch.randn(B, H, D_pe, device="cuda", dtype=torch.float16) * 0.12).to(torch.float8_e4m3fn)
+    K = (torch.randn(B, S, D, device="cuda", dtype=torch.float16) * 0.12).to(torch.float8_e4m3fn)
+    Kpe = (torch.randn(B, S, D_pe, device="cuda", dtype=torch.float16) * 0.12).to(torch.float8_e4m3fn)
+    VT = K.transpose(-1, -2).contiguous()
+    O = torch.empty((B, H, D), device="cuda", dtype=torch.float16)
+    ref = (torch.softmax((Q[:1].float() @ K[:1].float().transpose(-1, -2) + Qpe[:1].float() @ Kpe[:1].float().transpose(-1, -2)) / math.sqrt(D + D_pe), dim=-1) @ K[:1].float()).to(torch.float16)
+
+    pfs: dict[tuple, tuple[Any, Any]] = {}
+    graph_by_tile: dict[tuple, tuple[Any, list[LayoutPlan]]] = {}
+    for th in thread_opts:
+        tkey = (("BK", BK), ("BM", BM), ("threads", th))
+        pf = _make_fp8_mla_pf(B, H, S, D, D_pe, BM, BK, th)
+        g = tl_extract_graph(pf, static_weights=("VT_t",), arch=H100_SPEC)
+        _, plans = solve_graph_layouts(g, H100_SPEC)
+        pk = [p for p in plans if any(rw.get("kind") == "paired_contraction_k" for rw in p.rewrites) and is_all_g2s_tma_layout(g, p)][:2]
+        non = [p for p in plans if not any(rw.get("kind") == "paired_contraction_k" for rw in p.rewrites) and is_all_g2s_tma_layout(g, p)][:1]
+        pfs[tkey] = (pf, g)
+        graph_by_tile[tkey] = (g, pk + non)
+
+    def _compile(jp: JointPlan):
+        pf, g = pfs[tuple(sorted(jp.tile.items()))]
+        art = tl_lower_and_compile(pf, jp, graph=g, static_weights=("VT_t",), arch=H100_SPEC, extract_ptx=True)
+        return art, art.ledger, art.ir_sha256
+
+    def _bench(art, jp: JointPlan):
+        if "VT_t" in art.repack_fns:
+            t_prep = bench_ms(lambda: art.repack_fns["VT_t"](VT), warmup=5, rep=20)
+            vt_in = art.repack_fns["VT_t"](VT)
+        else:
+            t_prep, vt_in = 0.0, VT
+        O.fill_(float("nan"))
+        art.kernel(Q, Qpe, K, Kpe, vt_in, O)
+        torch.cuda.synchronize()
+        err = (O[:1] - ref).abs().max().item()
+        if not math.isfinite(err) or err > 0.1:
+            return 1e9, t_prep, err, False
+        return bench_ms(lambda: art.kernel(Q, Qpe, K, Kpe, vt_in, O)), t_prep, err, True
+
+    def _triton_tma():
+        best = (1e9, "OOM")
+        O_tr = torch.empty((B, H, D), device="cuda", dtype=torch.float16)
+        dq = TensorDescriptor.from_tensor(Q, [1, BM, D])
+        dqpe = TensorDescriptor.from_tensor(Qpe, [1, BM, D_pe])
+        dk = TensorDescriptor.from_tensor(K, [1, BK, D])
+        dkpe = TensorDescriptor.from_tensor(Kpe, [1, BK, D_pe])
+        dvt = TensorDescriptor.from_tensor(VT, [1, D, BK])
+        do = TensorDescriptor.from_tensor(O_tr, [1, BM, D])
+        for th in thread_opts:
+            nw = th // 32
+            for stg in (2, 3):
+                for ws in (False, True):
+                    try:
+                        O_tr.fill_(float("nan"))
+                        _triton_tma_fp8_mla[(B * (H // BM),)](dq, dqpe, dk, dkpe, dvt, do, S, H=H, D=D, D_PE=D_pe, BM=BM, BK=BK, WS=ws, num_stages=stg, num_warps=nw)
+                        torch.cuda.synchronize()
+                        if (O_tr[:1] - ref).abs().max().item() > 0.1:
+                            continue
+                        ms = bench_ms(lambda: _triton_tma_fp8_mla[(B * (H // BM),)](dq, dqpe, dk, dkpe, dvt, do, S, H=H, D=D, D_PE=D_pe, BM=BM, BK=BK, WS=ws, num_stages=stg, num_warps=nw))
+                        if ms < best[0]:
+                            best = (ms, f"w{nw}_s{stg}_ws{int(ws)}")
+                    except Exception:
+                        continue
+        return best
+
+    return run_workload_suite(name, graph_by_tile, WorkloadEvaluator(_compile, _bench), _triton_tma, max_stages=3)
+
+
+def eval_deepseek_mla() -> dict[str, Any]:
+    return _eval_deepseek_mla_variant("DeepSeek-V3 FP8 MLA (D=512, D_pe=64)", 512, 64, 64, (128, 256))
+
+
+def eval_deepseek_wide_mla() -> dict[str, Any]:
+    return _eval_deepseek_mla_variant("DeepSeek-V3 Wide FP8 MLA (D=256, BK=128)", 256, 64, 128, (128,))
+
+
+def eval_llama3_ffn() -> dict[str, Any]:
+    M, N, K = 256, 14336, 4096  # Real Llama-3 70B FFN non-pow2 N = 112 * 128!
+    tile_configs = [(64, 64, 64, 128), (128, 128, 64, 256)]
+    torch.manual_seed(0)
+    X = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.1
+    Wq = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    S = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Y = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    ref = (X[:64].float() @ (Wq[:, :64].float() * S[:64].float()[None, :])).to(torch.float16)
+
+    pfs: dict[tuple, tuple[Any, Any]] = {}
+    graph_by_tile: dict[tuple, tuple[Any, list[LayoutPlan]]] = {}
+    for BM, BN, BK, threads in tile_configs:
+        tkey = (("BK", BK), ("BM", BM), ("BN", BN), ("threads", threads))
+        pf = _make_marlin_pf(M, N, K, BM, BN, BK, threads)
+        g = tl_extract_graph(pf, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+        _, plans = solve_graph_layouts(g, H100_SPEC)
+        pfs[tkey] = (pf, g)
+        graph_by_tile[tkey] = (g, [p for p in plans if is_all_g2s_tma_layout(g, p)])
+
+    def _compile(jp: JointPlan):
+        pf, g = pfs[tuple(sorted(jp.tile.items()))]
+        art = tl_lower_and_compile(pf, jp, graph=g, static_weights=("Wq_t", "S_t"), arch=H100_SPEC, extract_ptx=True)
+        return art, art.ledger, art.ir_sha256
+
+    def _bench(art, jp: JointPlan):
+        if "Wq_t" in art.repack_fns:
+            t_prep = bench_ms(lambda: art.repack_fns["Wq_t"](Wq), warmup=5, rep=20)
+            wq_in = art.repack_fns["Wq_t"](Wq)
+        else:
+            t_prep, wq_in = 0.0, Wq
+        Y.fill_(float("nan"))
+        art.kernel(X, wq_in, S, Y)
+        torch.cuda.synchronize()
+        err = (Y[:64, :64] - ref).abs().max().item()
+        if not math.isfinite(err) or err > 5e-2:
+            return 1e9, t_prep, err, False
+        return bench_ms(lambda: art.kernel(X, wq_in, S, Y)), t_prep, err, True
+
+    def _triton_tma():
+        best = (1e9, "none")
+        Y_tr = torch.empty((M, N), device="cuda", dtype=torch.float16)
+        for BM, BN, BK, threads in tile_configs:
+            nw = threads // 32
+            dx = TensorDescriptor.from_tensor(X, [BM, BK])
+            dwq = TensorDescriptor.from_tensor(Wq, [BK, BN])
+            dy = TensorDescriptor.from_tensor(Y_tr, [BM, BN])
+            for stg in (2, 3, 4):
+                for ws in (False, True):
+                    try:
+                        Y_tr.fill_(float("nan"))
+                        _triton_tma_marlin[(M // BM, N // BN)](dx, dwq, S, dy, K, BM=BM, BN=BN, BK=BK, WS=ws, num_stages=stg, num_warps=nw)
+                        torch.cuda.synchronize()
+                        if (Y_tr[:64, :64] - ref).abs().max().item() > 5e-2:
+                            continue
+                        ms = bench_ms(lambda: _triton_tma_marlin[(M // BM, N // BN)](dx, dwq, S, dy, K, BM=BM, BN=BN, BK=BK, WS=ws, num_stages=stg, num_warps=nw))
+                        if ms < best[0]:
+                            best = (ms, f"{BM}x{BN}x{BK}_s{stg}_w{nw}_ws{int(ws)}")
+                    except Exception:
+                        continue
+        return best
+
+    return run_workload_suite(
+        "W8A16 Llama3-70B FFN (256x14336x4096)", graph_by_tile, WorkloadEvaluator(_compile, _bench), _triton_tma, max_stages=4
+    )
+
+
 # ---------------------------------------------------------------------------
 # 5. Summary Tables Printer & CLI Entry
 # ---------------------------------------------------------------------------
@@ -1174,16 +1826,16 @@ def print_final_tables(results: list[dict[str, Any]]) -> None:
             f"{acd['ms']:>8.4f}ms | {jt['ms']:>8.4f}ms | {nat['ms']/jt['ms']:>5.2f}x | {sm_s:>15}"
         )
 
-    print("\n" + "#" * 116)
-    print("TABLE 2: ALL-TMA BEST-TUNED 3-WAY COMPARISON & FINE-GRAINED PIPELINE BREAKDOWN")
-    print("#" * 116)
-    print(f"{'Workload':<38} | {'Native TL':>9} | {'Triton TMA':>10} | {'LP+SymPipe':>10} | {'LP Joint':>9} | {'vs TL':>6} | {'vs Trit':>7}")
-    print("-" * 116)
+    print("\n" + "#" * 132)
+    print("TABLE 2: ALL-TMA BEST-TUNED 3-WAY COMPARISON & LAYOUT VS PIPELINE ATTRIBUTION")
+    print("#" * 132)
+    print(f"{'Workload':<38} | {'Native TL':>9} | {'Triton TMA':>10} | {'+LayOnly':>9} | {'LP Joint':>9} | {'LayGain':>7} | {'PipeGn':>6} | {'vs TL':>6} | {'vs Trit':>7}")
+    print("-" * 132)
     for r in results:
-        nat, tr, sym, jt = r["native_tl"]["ms"], r["triton_tma"]["ms"], r["laypipe_sym"]["ms"], r["laypipe_joint"]["ms"]
+        nat, tr, pf, jt = r["native_tl"]["ms"], r["triton_tma"]["ms"], r["pipeline_first"]["ms"], r["laypipe_joint"]["ms"]
         print(
-            f"{r['name'][:38]:<38} | {nat:>8.4f}ms | {tr:>9.4f}ms | {sym:>9.4f}ms | {jt:>8.4f}ms | "
-            f"{nat/jt:>5.2f}x | {tr/jt:>6.2f}x"
+            f"{r['name'][:38]:<38} | {nat:>8.4f}ms | {tr:>9.4f}ms | {pf:>8.4f}ms | {jt:>8.4f}ms | "
+            f"{nat/pf:>6.2f}x | {pf/jt:>5.2f}x | {nat/jt:>5.2f}x | {tr/jt:>6.2f}x"
         )
 
     print("\n" + "#" * 116)
@@ -1215,11 +1867,15 @@ def print_final_tables(results: list[dict[str, Any]]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="LayPipe All-TMA Joint Ablation & Tuner Benchmark")
+    all_choices = [
+        "marlin", "fp8_vtrans", "gated", "two_gemm", "fp8_fa",
+        "fp8_dual_out", "fp8_fa_online_v", "w8a16_swiglu", "deepseek_mla", "deepseek_wide_mla", "llama3_ffn",
+    ]
     parser.add_argument(
         "--workloads",
         nargs="+",
         default=["marlin", "fp8_vtrans", "gated", "two_gemm", "fp8_fa"],
-        choices=["marlin", "fp8_vtrans", "gated", "two_gemm", "fp8_fa"],
+        choices=all_choices,
     )
     parser.add_argument("--save-json", type=str, default="")
     args = parser.parse_args()
@@ -1231,6 +1887,12 @@ def main() -> None:
         "gated": eval_gated_gemm,
         "two_gemm": eval_two_gemm,
         "fp8_fa": eval_fp8_fa,
+        "fp8_dual_out": eval_fp8_dual_out,
+        "fp8_fa_online_v": eval_fp8_fa_online_v,
+        "w8a16_swiglu": eval_w8a16_swiglu,
+        "deepseek_mla": eval_deepseek_mla,
+        "deepseek_wide_mla": eval_deepseek_wide_mla,
+        "llama3_ffn": eval_llama3_ffn,
     }
     results = [dispatch[w]() for w in args.workloads]
     print_final_tables(results)

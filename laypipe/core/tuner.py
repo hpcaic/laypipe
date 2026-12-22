@@ -122,6 +122,18 @@ def loop_weighted_score(
     prep_tiebreak = {"consumer": 0.0, "producer_unified": 0.5, "producer_split": 0.6}.get(
         plan.pipeline.prep_mode, 0.0
     )
+    # Within identical resource_key + stage, prefer layouts that eliminate in-loop transpose
+    # (`ldsm_trans` -> offline `prepack`) and prepack all eligible static weights rather than a subset.
+    # Magnitude (< 0.05) stays strictly below `stage_tiebreak` so monotonic s=2 < s=3 < s=4 order holds.
+    in_trans_ops = sum(
+        1 for c in plan.layout.contracts.values()
+        if c.loop_depth > 0 and "trans" in c.call_action
+    )
+    in_prep_ops = sum(
+        1 for c in plan.layout.contracts.values()
+        if c.loop_depth > 0 and c.prep_action is not None
+    )
+    layout_tiebreak = 0.01 * min(4, in_trans_ops) - 0.002 * min(8, in_prep_ops)
     in_cost = t_est * (
         in_shfl * 2.0
         + in_bar * 256.0
@@ -133,7 +145,7 @@ def loop_weighted_score(
     return (
         1 if plan.layout.native_equivalent else 0,
         over_2cta_cliff,
-        in_cost + out_cost + stage_tiebreak + prep_tiebreak,
+        in_cost + out_cost + stage_tiebreak + prep_tiebreak + layout_tiebreak,
         float(smem),
     )
 
@@ -222,11 +234,16 @@ def stratified_shortlist(
     for bkey, raw_items in buckets.items():
         items = sorted(raw_items, key=lambda x: x[0])
         best_sc = items[0][0]
-        chosen: list[JointPlan] = []
+        # Tier 1 inside bucket: 1 best-scoring candidate per distinct `(ws, prep_mode, num_stages, reg_profile)`
+        # so s=2, s=3 (asym), AND s=4 (asym) all get sampled before secondary symmetric variants at the same depth!
+        chosen_depth: list[JointPlan] = []
+        chosen_variant: list[JointPlan] = []
         deferred: list[JointPlan] = []
+        seen_depth_sig: set[tuple[Any, ...]] = set()
         seen_pipe_sig: set[tuple[Any, ...]] = set()
         for _, jp in items:
             p = jp.pipeline
+            dsig = (p.warp_specialize, p.prep_mode, p.num_stages, jp.reg_profile)
             psig = (
                 p.warp_specialize,
                 p.prep_mode,
@@ -237,12 +254,16 @@ def stratified_shortlist(
                 )),
                 jp.reg_profile,
             )
-            if psig not in seen_pipe_sig:
+            if dsig not in seen_depth_sig:
+                seen_depth_sig.add(dsig)
                 seen_pipe_sig.add(psig)
-                chosen.append(jp)
+                chosen_depth.append(jp)
+            elif psig not in seen_pipe_sig:
+                seen_pipe_sig.add(psig)
+                chosen_variant.append(jp)
             else:
                 deferred.append(jp)
-        chosen.extend(deferred)
+        chosen = chosen_depth + chosen_variant + deferred
         bucket_entries[bkey] = (best_sc, chosen[:per_bucket])
 
     # Sort LayPipe buckets within each tile by their best analytical score, then interleave across tiles

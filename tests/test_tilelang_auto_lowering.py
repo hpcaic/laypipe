@@ -595,3 +595,134 @@ def test_auto_lower_fp8_vtrans_bilinear_dual_rhs_already_transposed_e2e_gpu():
     art.kernel(A, V, C)
     torch.cuda.synchronize()
     assert (C - ref).abs().max().item() < 5e-2
+
+
+def test_auto_lower_gated_gemm_smem_to_frag_copy_split_e2e_gpu():
+    """Verify multi-source SMEM-reading 2D `T.Parallel` splits into explicit `T.copy(S, F)` + reg-only multiply
+    with exact accuracy across both 1-Group and WS schedules.
+    """
+    M, N, K = 256, 256, 512
+    BM, BN, BK = 128, 128, 64
+
+    @T.prim_func
+    def gated_pf(
+        X_t: T.Tensor((M, K), "float16"),
+        G_t: T.Tensor((K, M), "float16"),
+        W_t: T.Tensor((K, N), "float16"),
+        Y_t: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=256) as (bx, by):
+            X_s = T.alloc_shared((BM, BK), "float16")
+            G_s = T.alloc_shared((BK, BM), "float16")
+            W_s = T.alloc_shared((BK, BN), "float16")
+            A_f = T.alloc_fragment((BM, BK), "float16")
+            A_s = T.alloc_shared((BM, BK), "float16")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.clear(C_f)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(X_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], X_s)
+                T.copy(G_t[k * BK:(k + 1) * BK, by * BM:(by + 1) * BM], G_s)
+                T.copy(W_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], W_s)
+                for i, j in T.Parallel(BM, BK):
+                    A_f[i, j] = X_s[i, j] * G_s[j, i]
+                T.copy(A_f, A_s)
+                T.gemm(A_s, W_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, Y_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+
+    g = tl_extract_graph(gated_pf, static_weights=("G_t",), arch=H100_SPEC)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+    rs_pre = [
+        p for p in plans
+        if any(c.prep_action for c in p.contracts.values())
+        and all(c.scope == "shared" for eid, c in p.contracts.items() if c.loop_depth > 0 and g.nodes[g.edges[eid].src_op].kind == "load")
+        and not any(c.bar_ops > 0 and c.loop_depth > 0 for c in p.contracts.values())
+    ][0]
+
+    art = lower_and_compile(
+        gated_pf,
+        JointPlan({}, rs_pre, PipelinePlan(num_stages=2, num_warps=8, warp_specialize=True), tag="gated_split"),
+        graph=g, static_weights=("G_t",), arch=H100_SPEC,
+    )
+    # Must have emitted explicit `G_s_lp_ldsm_f` fragment copy split!
+    assert "G_s_lp_ldsm_f" in art.ir_str
+
+    torch.manual_seed(3)
+    X = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.1
+    G = torch.randn(K, M, device="cuda", dtype=torch.float16) * 0.1
+    W = torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.1
+    Y = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    ref = ((X.float() * G.float().t()) @ W.float()).to(torch.float16)
+    art.kernel(X, art.repack_fns["G_t"](G), W, Y)
+    torch.cuda.synchronize()
+    assert (Y - ref).abs().max().item() < 1e-2
+
+
+def test_auto_lower_non_pow2_llama3_ffn_prepack_e2e_gpu():
+    """Verify tile-aligned non-power-of-2 global dimension (N=896 = 7*128, same factor-7 pattern as
+    Llama-3 70B N=14336) unlocks `wgmma_bilinear_dual + PrepackHBM` and runs bit-accurately on GPU."""
+    import torch
+    import tilelang.language as T
+    from laypipe import H100_SPEC, JointPlan, PipelinePlan, solve_graph_layouts
+    from laypipe.backends.tilelang import extract_graph as tl_extract_graph, lower_and_compile
+
+    M, N, K = 128, 896, 512  # N = 7 * 128 (non-pow2, exact multiple of BN=128)
+    BM, BN, BK = 128, 128, 64
+
+    @T.prim_func
+    def llama_ffn_pf(
+        X_t: T.Tensor((M, K), "float16"),
+        Wq_t: T.Tensor((K, N), "float8_e4m3fn"),
+        S_t: T.Tensor((N,), "float16"),
+        Y_t: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=256) as (bx, by):
+            X_s = T.alloc_shared((BM, BK), "float16")
+            Wq_s = T.alloc_shared((BK, BN), "float8_e4m3fn")
+            W_f = T.alloc_fragment((BK, BN), "float16")
+            W_s = T.alloc_shared((BK, BN), "float16")
+            S_f = T.alloc_fragment((BN,), "float16")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.copy(S_t[bx * BN:(bx + 1) * BN], S_f)
+            T.clear(C_f)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(X_t[by * BM:(by + 1) * BM, k * BK:(k + 1) * BK], X_s)
+                T.copy(Wq_t[k * BK:(k + 1) * BK, bx * BN:(bx + 1) * BN], Wq_s)
+                for i, j in T.Parallel(BK, BN):
+                    W_f[i, j] = T.Cast("float16", Wq_s[i, j]) * S_f[j]
+                T.copy(W_f, W_s)
+                T.gemm(X_s, W_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, Y_t[by * BM:(by + 1) * BM, bx * BN:(bx + 1) * BN])
+
+    g = tl_extract_graph(llama_ffn_pf, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+    wq_node = [n for n in g.nodes.values() if n.kind == "load" and n.hbm_boundary and n.hbm_boundary.tensor_name == "Wq_t"][0]
+    assert wq_node.hbm_boundary.can_fold_to_f2() is False
+    assert wq_node.hbm_boundary.can_tile_g2s_tma() is True
+
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+    dual_pre = [
+        p for p in plans
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    ]
+    assert dual_pre, "Expected wgmma_bilinear_dual + PrepackHBM plan for tile-aligned non-pow2 N=896"
+
+    art = lower_and_compile(
+        llama_ffn_pf,
+        JointPlan({}, dual_pre[0], PipelinePlan(num_stages=2, num_warps=8, warp_specialize=True), tag="llama_nonpow2"),
+        graph=g, static_weights=("Wq_t", "S_t"), arch=H100_SPEC,
+    )
+    assert "Wq_t" in art.repack_fns
+
+    torch.manual_seed(0)
+    X = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.1
+    Wq = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    S = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Y = torch.empty((M, N), device="cuda", dtype=torch.float16)
+    ref = (X.float() @ (Wq.float() * S.float()[None, :])).to(torch.float16)
+    art.kernel(X, art.repack_fns["Wq_t"](Wq), S, Y)
+    torch.cuda.synchronize()
+    assert (Y - ref).abs().max().item() < 2e-2

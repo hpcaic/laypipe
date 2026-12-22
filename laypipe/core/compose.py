@@ -438,7 +438,7 @@ def materialize_unconflicted_edges(
             )
             if src_n.kind == "load":
                 hb = src_n.hbm_boundary
-                if hb is None or hb.can_fold_to_f2():
+                if hb is None or hb.can_tile_g2s_tma():
                     ss_c = CarrierContract(
                         edge_id=eid, scope="shared", loop_id=lid, loop_depth=depth, phase=phase,
                         smem_map=eye_f2(smem_bits), swizzle=sw, tile_bytes=tbytes,

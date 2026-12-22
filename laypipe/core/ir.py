@@ -245,6 +245,56 @@ class HbmBoundary:
         powers = [s for s in self.bit_strides if s > 0 and (s & (s - 1)) == 0]
         return len(powers) == len(self.bit_strides) and len(set(powers)) == len(powers)
 
+    def can_tile_g2s_tma(self) -> bool:
+        """Guard 1b (Tile-aligned HBM->SMEM TMA & intra-tile PrepackHBM legality).
+
+        Strict superset of `can_fold_to_f2()` that also admits real LLM non-power-of-2 global
+        dimensions (e.g., Llama-3 70B `N=14336 = 112 * 128`) whenever:
+        1. `base_bytes == 0` and every tile dimension in `valid_shape` is a positive power of 2
+           (so the on-chip SMEM tile box is an exact GF(2) space `F_2^m`);
+        2. Within each tile axis, bit strides double linearly (`s[b] == s[0] << b`);
+        3. In physical memory order (ascending axis base stride), the innermost axis has a power-of-2
+           byte stride and every outer axis has a 16-byte TMA-aligned byte stride that is an exact
+           integer multiple of the contiguous tile span below it (`N % BN == 0`, zero OOB/overlap).
+        """
+        if self.can_fold_to_f2():
+            return True
+        if self.base_bytes != 0 or not self.bit_strides or not self.valid_shape:
+            return False
+        if any(d <= 0 or (d & (d - 1)) != 0 for d in self.valid_shape):
+            return False
+        active_dims = [d for d in reversed(self.valid_shape) if d > 1]
+        if not active_dims:
+            return False
+        total_bits = sum((d - 1).bit_length() for d in active_dims)
+        if len(self.bit_strides) != total_bits:
+            return False
+
+        axes: list[tuple[int, int]] = []  # (base_byte_stride, tile_dim)
+        off = 0
+        for d in active_dims:
+            nb = (d - 1).bit_length()
+            sl = self.bit_strides[off : off + nb]
+            off += nb
+            s0 = sl[0]
+            if s0 <= 0:
+                return False
+            for b, sb in enumerate(sl):
+                if sb != s0 * (1 << b):
+                    return False
+            axes.append((s0, d))
+
+        axes.sort(key=lambda x: x[0])
+        inner_s, inner_d = axes[0]
+        if (inner_s & (inner_s - 1)) != 0:
+            return False
+        prev_span = inner_s * inner_d
+        for outer_s, outer_d in axes[1:]:
+            if outer_s < prev_span or (outer_s % 16) != 0 or (outer_s % prev_span) != 0:
+                return False
+            prev_span = outer_s * outer_d
+        return True
+
 
 def build_hbm_bit_strides(
     tile_shape: tuple[int, ...],

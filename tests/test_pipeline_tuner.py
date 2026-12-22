@@ -554,3 +554,101 @@ def test_shallow_first_monotonic_ptxas_pruning_zero_compile_skip():
     assert res.best is not None
     assert compiled_ws_stages == [2], f"Expected only s=2 compiled before monotonic kill, got {compiled_ws_stages}"
     assert res.pruned_by_ptxas >= 3
+
+
+def test_loop_weighted_score_prefers_full_prepack_and_zero_trans_over_partial():
+    """Verify tie-breaker ranks full-prepack (and zero in-loop ldsm_trans) ahead of partial-prepack
+    within the same resource_key & stage, while preserving monotonic s=2 < s=3 ordering."""
+    from laypipe.core.ir import CarrierContract, Graph, LoopInfo
+    from laypipe.core.tuner import loop_weighted_score, stratified_shortlist
+
+    g = Graph(name="t", frontend="test", nodes={}, edges={}, loops={1: LoopInfo(loop_id=1, depth=1, trip_count_est=64, is_pipelined=True)})
+    c_x = CarrierContract(edge_id=0, scope="shared", loop_id=1, loop_depth=1, tile_bytes=8192, gmem_sectors_32b=256, call_action="mech2_g2s_ldsm")
+    c_gt = CarrierContract(edge_id=1, scope="shared", loop_id=1, loop_depth=1, tile_bytes=8192, gmem_sectors_32b=256, call_action="mech2_g2s_ldsm_trans")
+    c_gp = CarrierContract(edge_id=1, scope="shared", loop_id=1, loop_depth=1, tile_bytes=8192, gmem_sectors_32b=256, prep_action="prepack_hbm", call_action="mech2_prepack_hbm_shared")
+    c_w = CarrierContract(edge_id=2, scope="shared", loop_id=1, loop_depth=1, tile_bytes=8192, gmem_sectors_32b=256, call_action="mech2_g2s_wgmma_mn_major")
+    c_wp = CarrierContract(edge_id=2, scope="shared", loop_id=1, loop_depth=1, tile_bytes=8192, gmem_sectors_32b=256, prep_action="prepack_hbm", call_action="mech2_prepack_hbm_shared")
+
+    lp_wrong_partial = LayoutPlan(tag="partial_W_only", contracts={0: c_x, 1: c_gt, 2: c_wp})
+    lp_right_partial = LayoutPlan(tag="partial_G_only", contracts={0: c_x, 1: c_gp, 2: c_w})
+    lp_full_prepack = LayoutPlan(tag="full_GW_prepack", contracts={0: c_x, 1: c_gp, 2: c_wp})
+
+    p2 = PipelinePlan(num_stages=2, num_warps=4, warp_specialize=False)
+    p3 = PipelinePlan(num_stages=3, num_warps=4, warp_specialize=False)
+    tile = {"BM": 128, "BN": 128, "BK": 64}
+    jp_w2 = JointPlan(tile=tile, layout=lp_wrong_partial, pipeline=p2, tag="w2")
+    jp_g2 = JointPlan(tile=tile, layout=lp_right_partial, pipeline=p2, tag="g2")
+    jp_f2 = JointPlan(tile=tile, layout=lp_full_prepack, pipeline=p2, tag="f2")
+    jp_f3 = JointPlan(tile=tile, layout=lp_full_prepack, pipeline=p3, tag="f3")
+
+    sc_w2 = loop_weighted_score(g, jp_w2, H100_SPEC)
+    sc_g2 = loop_weighted_score(g, jp_g2, H100_SPEC)
+    sc_f2 = loop_weighted_score(g, jp_f2, H100_SPEC)
+    sc_f3 = loop_weighted_score(g, jp_f3, H100_SPEC)
+
+    assert sc_f2 < sc_g2 < sc_w2, f"Expected full < G-only < W-only(trans), got {sc_f2}, {sc_g2}, {sc_w2}"
+    assert sc_w2 < sc_f3, f"Expected monotonic s=2 < s=3 across same tier, got {sc_w2} vs {sc_f3}"
+
+    gbt = {(("BK", 64), ("BM", 128), ("BN", 128)): (g, [lp_wrong_partial, lp_right_partial, lp_full_prepack])}
+    sl = stratified_shortlist(gbt, [jp_w2, jp_g2, jp_f2, jp_f3], H100_SPEC, per_bucket=2, max_total=4)
+    assert [jp.tag for jp in sl] == ["f2", "f3"], f"Shortlist should pick full-prepack s=2,s=3 first, got {[jp.tag for jp in sl]}"
+
+
+def test_hbm_can_tile_g2s_tma_admits_tile_aligned_non_pow2_rejects_unaligned():
+    """Verify Guard 1b (`can_tile_g2s_tma`) admits tile-aligned non-pow2 global dims (Llama-3 N=14336)
+    while keeping `can_fold_to_f2() == False` and rejecting unaligned strides (K=90) or non-pow2 tiles."""
+    from laypipe.core.ir import HbmBoundary, build_hbm_bit_strides
+
+    # 1. Llama-3 70B Wq (4096 x 14336 FP8, tile 64x128): 14336 = 112*128, 16B aligned -> TMA & intra-tile Prepack legal!
+    hb_llama_wq = HbmBoundary(
+        "Wq_t", "float8_e4m3fn", 8, 0,
+        build_hbm_bit_strides((64, 128), (14336, 1), 8), (64, 128), "static_weight",
+    )
+    assert hb_llama_wq.can_fold_to_f2() is False
+    assert hb_llama_wq.can_tile_g2s_tma() is True
+
+    # 2. Llama-3 70B Y (256 x 14336 FP16, tile 128x128): 14336*2 = 28672 = 112*256 -> legal!
+    hb_llama_y = HbmBoundary(
+        "Y_t", "float16", 16, 0,
+        build_hbm_bit_strides((128, 128), (14336, 1), 16), (128, 128), "output_abi",
+    )
+    assert hb_llama_y.can_fold_to_f2() is False
+    assert hb_llama_y.can_tile_g2s_tma() is True
+
+    # 3. Unaligned stride K=90 (tile 64x64 FP16 -> 180B not multiple of 16B or 128B) -> MUST reject!
+    hb_unaligned = HbmBoundary(
+        "X_t", "float16", 16, 0,
+        build_hbm_bit_strides((64, 64), (90, 1), 16), (64, 64), "dynamic",
+    )
+    assert hb_unaligned.can_fold_to_f2() is False
+    assert hb_unaligned.can_tile_g2s_tma() is False
+
+    # 4. Non-pow2 tile dimension (48x64) with non-pow2 outer stride (14336) -> MUST reject!
+    hb_bad_tile = HbmBoundary(
+        "Z_t", "float8_e4m3fn", 8, 0,
+        build_hbm_bit_strides((48, 64), (14336, 1), 8), (48, 64), "dynamic",
+    )
+    assert hb_bad_tile.can_fold_to_f2() is False
+    assert hb_bad_tile.can_tile_g2s_tma() is False
+
+
+def test_stratified_shortlist_depth_first_includes_s4_before_duplicate_s3():
+    """Verify `stratified_shortlist` picks 1 best plan per distinct stage depth (s=2, s=3 asym, s=4 asym)
+    before spending bucket slots on duplicate symmetric variants at the same depth."""
+    from laypipe.core.ir import CarrierContract, Graph, LoopInfo
+    from laypipe.core.tuner import stratified_shortlist
+
+    g = Graph(name="t", frontend="test", nodes={}, edges={}, loops={1: LoopInfo(loop_id=1, depth=1, trip_count_est=64, is_pipelined=True)})
+    c0 = CarrierContract(edge_id=0, scope="shared", loop_id=1, loop_depth=1, tile_bytes=8192, gmem_sectors_32b=256, can_async_copy=True, call_action="mech2_prepack_hbm_shared", prep_action="prepack_W")
+    c1 = CarrierContract(edge_id=1, scope="shared", loop_id=1, loop_depth=1, tile_bytes=8192, gmem_sectors_32b=256, can_async_copy=True, call_action="mech2_g2s_ldsm")
+    lp = LayoutPlan(tag="lp_pre", contracts={0: c0, 1: c1})
+    tile = {"BM": 128, "BN": 128, "BK": 64}
+
+    jp_s2 = JointPlan(tile, lp, PipelinePlan(num_stages=2, num_warps=8, warp_specialize=True, versions={0: 2, 1: 2}, sync_edges=({"buf_name": "A", "depth": 2, "early_release": False},)), tag="s2")
+    jp_s3_asym = JointPlan(tile, lp, PipelinePlan(num_stages=3, num_warps=8, warp_specialize=True, versions={0: 2, 1: 3}, sync_edges=({"buf_name": "A", "depth": 2, "early_release": True},)), tag="s3_asym")
+    jp_s3_sym = JointPlan(tile, lp, PipelinePlan(num_stages=3, num_warps=8, warp_specialize=True, versions={0: 3, 1: 3}, sync_edges=({"buf_name": "A", "depth": 3, "early_release": False},)), tag="s3_sym")
+    jp_s4_asym = JointPlan(tile, lp, PipelinePlan(num_stages=4, num_warps=8, warp_specialize=True, versions={0: 3, 1: 4}, sync_edges=({"buf_name": "A", "depth": 3, "early_release": True},)), tag="s4_asym")
+
+    gbt = {(("BK", 64), ("BM", 128), ("BN", 128)): (g, [lp])}
+    sl = stratified_shortlist(gbt, [jp_s2, jp_s3_asym, jp_s3_sym, jp_s4_asym], H100_SPEC, per_bucket=3, max_total=3)
+    assert [jp.tag for jp in sl] == ["s2", "s3_asym", "s4_asym"], f"Expected s2, s3_asym, s4_asym first, got {[jp.tag for jp in sl]}"
