@@ -81,7 +81,7 @@ def _emit_tma_producer_step(ctx: _LowerContext, lb: _LoadBufPlan, ind: str) -> l
         f"{ind}if _ki >= {v}:",
         f"{ind}    mbarrier.wait(_empty_{lb.node_id}.index({s_e}), {ph_e} ^ 1)",
         f"{ind}mbarrier.expect(_full_{lb.node_id}.index({s_e}), {lb.tile_bytes})",
-        f"{ind}tma.async_copy_global_to_shared({lb.param_name}, [{coords_s}], "
+        f"{ind}tma.async_load({lb.param_name}, [{coords_s}], "
         f"_full_{lb.node_id}.index({s_e}), _smem_{lb.node_id}.index({s_e}))",
     ]
     lines.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v, ind))
@@ -222,7 +222,7 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
             coords_s = ", ".join(_subst_ivar(c, ctx.loop_ivar, _k_expr(ctx, "_p")) for c in lb.phys_coords)
             b_arr = ("_bars_e" if lb.early_release else "_bars_s") if use_asym_1g else "_bars"
             lines.append(
-                f"{ind}        tma.async_copy_global_to_shared({lb.param_name}, [{coords_s}], {b_arr}.index(_p), _smem_{lb.node_id}.index(_p))"
+                f"{ind}        tma.async_load({lb.param_name}, [{coords_s}], {b_arr}.index(_p), _smem_{lb.node_id}.index(_p))"
             )
 
     lines.extend(_emit_phi_inits(ctx, pro_vars, ind))
@@ -246,7 +246,7 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
             for lb in loads:
                 coords_s = ", ".join(_subst_ivar(c, ctx.loop_ivar, _k_expr(ctx, "_ki")) for c in lb.phys_coords)
                 lines.append(
-                    f"{bi}tma.async_copy_global_to_shared({lb.param_name}, [{coords_s}], _bars.index(0), _smem_{lb.node_id}.index(0))"
+                    f"{bi}tma.async_load({lb.param_name}, [{coords_s}], _bars.index(0), _smem_{lb.node_id}.index(0))"
                 )
         lines.append(f"{bi}mbarrier.wait(_bars.index(0), _ki & 1)")
         for lb in loads:
@@ -290,14 +290,14 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
                 b_slot = "_bars_e.index(_cs_e)" if lb.early_release else "_bars_s.index(_ns_s)"
                 s_idx = "_cs_e" if lb.early_release else "_ns_s"
                 lines.append(
-                    f"{bi}    tma.async_copy_global_to_shared({lb.param_name}, [{coords_s}], {b_slot}, _smem_{lb.node_id}.index({s_idx}))"
+                    f"{bi}    tma.async_load({lb.param_name}, [{coords_s}], {b_slot}, _smem_{lb.node_id}.index({s_idx}))"
                 )
         else:
             lines.append(f"{bi}    mbarrier.expect(_bars.index(_ns), _tot_bytes)")
             for lb in loads:
                 coords_s = ", ".join(_subst_ivar(c, ctx.loop_ivar, _k_expr(ctx, "_nxt")) for c in lb.phys_coords)
                 lines.append(
-                    f"{bi}    tma.async_copy_global_to_shared({lb.param_name}, [{coords_s}], _bars.index(_ns), _smem_{lb.node_id}.index(_ns))"
+                    f"{bi}    tma.async_load({lb.param_name}, [{coords_s}], _bars.index(_ns), _smem_{lb.node_id}.index(_ns))"
                 )
 
     if S >= 2:
@@ -602,7 +602,7 @@ def emit_ws_prep_offload_kernel(ctx: _LowerContext, func_name: str) -> str:
             coords_s = ", ".join(_subst_ivar(c, ctx.loop_ivar, _k_expr(ctx, "_ki")) for c in lb.phys_coords)
             lines.append(f"{pbi}mbarrier.expect(_full_{lb.node_id}.index(0), {lb.tile_bytes})")
             lines.append(
-                f"{pbi}tma.async_copy_global_to_shared({lb.param_name}, [{coords_s}], "
+                f"{pbi}tma.async_load({lb.param_name}, [{coords_s}], "
                 f"_full_{lb.node_id}.index(0), _smem_{lb.node_id}.index(0))"
             )
             raw_slots[lb.node_id] = f"_smem_{lb.node_id}.index(0)"

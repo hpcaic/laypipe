@@ -46,8 +46,12 @@ _RE_TENSORDESC_ELEM = re.compile(r"!tt\.tensordesc<tensor<((?:\d+x)*)([^>]+)>>")
 _RE_DENSE_INT = re.compile(r"arith\.constant\s+dense<(-?\d+)>\s*:\s*tensor<")
 _RE_SCALAR_INT = re.compile(r"arith\.constant\s+(-?\d+)\s*:\s*i\d+")
 _RE_DENSE_FLOAT = re.compile(r"arith\.constant\s+dense<([^>\[\]]+)>\s*:\s*tensor<[^>]*f\d+>")
-_RE_SCALAR_FLOAT = re.compile(r"arith\.constant\s+([-\d.eE+]+|0x[0-9a-fA-F]+)\s*:\s*f\d+")
-_RE_ZERO_FLOAT = re.compile(r"arith\.constant\s+dense<0(?:\.0+)?(?:e[+-]\d+)?>\s*:\s*tensor<")
+_RE_SCALAR_FLOAT = re.compile(
+    r"arith\.constant\s+([-+]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?|0[xX][0-9a-fA-F]+))\s*:\s*f\d+"
+)
+_RE_ZERO_FLOAT = re.compile(r"arith\.constant\s+dense<[+-]?0(?:\.0+)?(?:e[+-]?\d+)?>\s*:\s*tensor<")
+_RE_DENSE_BOOL = re.compile(r"arith\.constant\s+dense<(true|false)>\s*:\s*tensor<[^>]*i1>")
+_RE_SCALAR_BOOL = re.compile(r"arith\.constant\s+(true|false)\s*:\s*i1")
 _RE_ASSIGN = re.compile(r"^(%[\w$]+(?::\d+)?)\s*=\s*(.+)$")
 _RE_ORDER = re.compile(r"order\s*=\s*array<i32:\s*([^>]+)>")
 _RE_AXIS = re.compile(r"axis\s*=\s*(\d+)")
@@ -96,6 +100,49 @@ def _parse_tensor_type(tstr: str) -> tuple[tuple[int, ...], str, int, bool] | No
         return shape, dt, bits, True
     dt, bits = _dtype_bits(elem_raw)
     return shape, dt, bits, False
+
+
+def _parse_last_tensor_type(tstr: str) -> tuple[tuple[int, ...], str, int, bool] | None:
+    """Parse the last tensor<...> type in a multi-type MLIR annotation (e.g. arith.select result type)."""
+    matches = list(_RE_TENSOR_TYPE.finditer(tstr))
+    if not matches:
+        return None
+    m = matches[-1]
+    dims_raw, elem_raw = m.group(1), m.group(2).strip()
+    shape = tuple(int(x) for x in dims_raw.rstrip("x").split("x") if x)
+    pm = _RE_PTR_ELEM.match(elem_raw)
+    if pm:
+        dt, bits = _dtype_bits(pm.group(1))
+        return shape, dt, bits, True
+    dt, bits = _dtype_bits(elem_raw)
+    return shape, dt, bits, False
+
+
+def _block_is_simple_early_return(lines: list[str], start_idx: int, target_label: str) -> bool:
+    """Return True if `target_label` is a plain top-level block that terminates in `tt.return` without branching."""
+    see_target = False
+    body: list[str] = []
+    for j in range(start_idx, len(lines)):
+        line = _strip_loc(lines[j])
+        if not line:
+            continue
+        if line.startswith(target_label + "("):
+            # Target block has block arguments (merge/CFG join shape): do not silently skip it.
+            return False
+        lm = re.match(r"^\^[\w$]+:", line)
+        if lm:
+            if see_target:
+                break
+            if lm.group(0)[:-1] == target_label:
+                see_target = True
+            continue
+        if see_target:
+            body.append(line)
+    if not see_target or not body:
+        return False
+    if any(b.startswith(("cf.br", "cf.cond_br")) for b in body):
+        return False
+    return any(b == "tt.return" or b.startswith(("tt.return ", "tt.return(")) for b in body)
 
 
 def _is_pointer_or_index_type(tstr: str) -> bool:
@@ -248,13 +295,15 @@ def _trace_ptr_and_strides(
 
 def _parse_mlir_float(tok: str) -> float | None:
     t = tok.strip()
-    if t.startswith("0x") or t.startswith("0X"):
+    body = t[1:] if t.startswith(("+", "-")) else t
+    sign = -1.0 if t.startswith("-") else 1.0
+    if body.startswith("0x") or body.startswith("0X"):
         import struct
         try:
-            u = int(t, 16)
-            if len(t) <= 10:
-                return struct.unpack("!f", struct.pack("!I", u & 0xFFFFFFFF))[0]
-            return struct.unpack("!d", struct.pack("!Q", u & 0xFFFFFFFFFFFFFFFF))[0]
+            u = int(body, 16)
+            if len(body) <= 10:
+                return sign * struct.unpack("!f", struct.pack("!I", u & 0xFFFFFFFF))[0]
+            return sign * struct.unpack("!d", struct.pack("!Q", u & 0xFFFFFFFFFFFFFFFF))[0]
         except Exception:
             return None
     try:
@@ -283,13 +332,14 @@ def _trace_scalar_expr(
     d = raw_defs.get(ssa)
     if d is None:
         return ssa.lstrip("%")
-    if d.op == "tt.get_program_id":
+    if d.op in ("tt.get_program_id", "tt.get_num_programs"):
         ax = 0
         if " y " in f" {d.rhs} " or " y:" in d.rhs:
             ax = 1
         elif " z " in f" {d.rhs} " or " z:" in d.rhs:
             ax = 2
-        return f"gl.program_id({ax})"
+        fn = "gl.program_id" if d.op == "tt.get_program_id" else "gl.num_programs"
+        return f"{fn}({ax})"
     if d.op in ("arith.extsi", "arith.extui", "arith.trunci", "tt.splat") and d.operands:
         return _trace_scalar_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
     if len(d.operands) >= 2:
@@ -305,6 +355,10 @@ def _trace_scalar_expr(
             return f"({a} // {b})"
         if d.op in ("arith.remsi", "arith.remui"):
             return f"({a} % {b})"
+        if d.op in ("arith.minsi", "arith.minui"):
+            return f"gl.minimum({a}, {b})"
+        if d.op in ("arith.maxsi", "arith.maxui"):
+            return f"gl.maximum({a}, {b})"
     return ssa.lstrip("%")
 
 
@@ -358,6 +412,319 @@ def _trace_1d_ptr_base_offset(
             return a
         return f"({a} + {b})"
     return "0"
+
+
+def _expr_add(a: str, b: str) -> str:
+    if a == "0":
+        return b
+    if b == "0":
+        return a
+    return f"({a} + {b})"
+
+
+def _expr_mul(a: str, b: str) -> str:
+    if a == "0" or b == "0":
+        return "0"
+    if a == "1":
+        return b
+    if b == "1":
+        return a
+    return f"({a} * {b})"
+
+
+def _scalar_op_expr(op_name: str, args: list[str]) -> str | None:
+    """Build a Python/Gluon expression for a scalar op over traced scalar operands."""
+    if op_name in ("arith.mulf", "arith.muli") and len(args) >= 2:
+        return _expr_mul(args[0], args[1])
+    if op_name in ("arith.addf", "arith.addi") and len(args) >= 2:
+        return _expr_add(args[0], args[1])
+    if op_name in ("arith.subf", "arith.subi") and len(args) >= 2:
+        return f"({args[0]} - {args[1]})"
+    if op_name in ("arith.divf", "arith.divsi", "arith.divui") and len(args) >= 2:
+        return f"({args[0]} / {args[1]})" if op_name == "arith.divf" else f"({args[0]} // {args[1]})"
+    if op_name in ("arith.remsi", "arith.remui") and len(args) >= 2:
+        return f"({args[0]} % {args[1]})"
+    if op_name == "arith.negf" and len(args) >= 1:
+        return f"(-{args[0]})"
+    if op_name in ("arith.maximumf", "arith.maxnumf") and len(args) >= 2:
+        return f"gl.maximum({args[0]}, {args[1]})"
+    if op_name in ("arith.minimumf", "arith.minnumf") and len(args) >= 2:
+        return f"gl.minimum({args[0]}, {args[1]})"
+    if op_name == "tt.clampf" and len(args) >= 3:
+        return f"gl.minimum(gl.maximum({args[0]}, {args[1]}), {args[2]})"
+    unary_map = {
+        "math.exp": "gl.exp", "math.exp2": "gl.exp2",
+        "math.log": "gl.log", "math.log2": "gl.log2",
+        "math.sqrt": "gl.sqrt", "math.rsqrt": "gl.rsqrt",
+        "math.absf": "gl.abs", "arith.absf": "gl.abs",
+    }
+    if op_name in unary_map and len(args) >= 1:
+        return f"{unary_map[op_name]}({args[0]})"
+    if op_name == "math.tanh" and len(args) >= 1:
+        return f"((gl.exp(2.0 * {args[0]}) - 1.0) / (gl.exp(2.0 * {args[0]}) + 1.0))"
+    return None
+
+
+_CMP_PREDICATE_OP = {
+    "eq": "==", "ne": "!=",
+    "slt": "<", "sle": "<=", "sgt": ">", "sge": ">=",
+    "ult": "<", "ule": "<=", "ugt": ">", "uge": ">=",
+    "olt": "<", "ole": "<=", "ogt": ">", "oge": ">=",
+    "oeq": "==", "one": "!=", "ueq": "==", "une": "!=",
+}
+
+
+def _scalar_cmp_expr(predicate: str, args: list[str]) -> str | None:
+    op = _CMP_PREDICATE_OP.get(predicate)
+    if op is None or len(args) < 2:
+        return None
+    return f"(({args[0]}) {op} ({args[1]}))"
+
+
+_NUMERIC_LITERAL_RE = re.compile(
+    r"^[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|0[xX][0-9a-fA-F]+)$"
+)
+_GL_SCALAR_DTYPE_NAMES = {
+    "float64": "gl.float64",
+    "float32": "gl.float32",
+    "float16": "gl.float16",
+    "bfloat16": "gl.bfloat16",
+    "int64": "gl.int64",
+    "uint64": "gl.uint64",
+    "int32": "gl.int32",
+    "uint32": "gl.uint32",
+    "int16": "gl.int16",
+    "uint16": "gl.uint16",
+    "int8": "gl.int8",
+    "uint8": "gl.uint8",
+    "float8_e4m3fn": "gl.float8e4nv",
+    "float8_e5m2": "gl.float8e5",
+}
+
+
+def _scalar_cast_expr(op_name: str, in_expr: str, out_dtype: str) -> str:
+    """Format a scalar cast expression for Gluon-safe runtime values or plain Python literals."""
+    s = in_expr.strip()
+    if _NUMERIC_LITERAL_RE.match(s):
+        try:
+            if re.match(r"^[+-]?0[xX]", s):
+                val: int | float = int(s, 0)
+            elif any(c in s for c in ".eE"):
+                val = float(s)
+            else:
+                val = int(s)
+        except Exception:
+            val = None
+        if val is not None:
+            if op_name in ("arith.sitofp", "arith.uitofp", "arith.extf", "arith.truncf", "tt.fp_to_fp"):
+                return repr(float(val)) if out_dtype.startswith("float") else str(int(val))
+            if op_name in ("arith.fptosi", "arith.trunci", "arith.extsi", "arith.extui"):
+                return str(int(val))
+            return repr(val)
+    gl_dtype = _GL_SCALAR_DTYPE_NAMES.get(out_dtype)
+    if gl_dtype is None:
+        if out_dtype.startswith("float"):
+            gl_dtype = "gl.float32"
+        elif out_dtype.startswith(("int", "uint")) or out_dtype == "bool":
+            gl_dtype = "gl.int32"
+        else:
+            return in_expr
+    return f"(({in_expr}).to({gl_dtype}))"
+
+
+_EXTERN_ELEM_OP_MAP = {
+    "__nv_rsqrtf": "math.rsqrt",
+    "__nv_sqrtf": "math.sqrt",
+    "__nv_expf": "math.exp",
+    "__nv_exp2f": "math.exp2",
+    "__nv_logf": "math.log",
+    "__nv_log2f": "math.log2",
+    "__nv_tanhf": "math.tanh",
+    "__nv_absf": "math.absf",
+}
+
+
+def _trace_iter_delta(
+    ssa: str,
+    iter_ssa: str,
+    raw_defs: dict[str, _RawDef],
+    int_consts: dict[str, int],
+    params: dict[str, str],
+    loop_ivars: dict[str, str],
+    depth: int = 0,
+) -> str | None:
+    """Trace how a loop-carried scalar iter_arg is updated by the loop yield value."""
+    if ssa == iter_ssa:
+        return "0"
+    if depth > 24:
+        return None
+    d = raw_defs.get(ssa)
+    if d is None:
+        return None
+    if d.op in ("tt.splat", "arith.extsi", "arith.extui", "arith.trunci") and d.operands:
+        return _trace_iter_delta(d.operands[0], iter_ssa, raw_defs, int_consts, params, loop_ivars, depth + 1)
+    if d.op in ("arith.addi", "tt.addptr") and len(d.operands) >= 2:
+        da = _trace_iter_delta(d.operands[0], iter_ssa, raw_defs, int_consts, params, loop_ivars, depth + 1)
+        if da is not None:
+            other = _trace_scalar_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+            return _expr_add(da, other)
+        db = _trace_iter_delta(d.operands[1], iter_ssa, raw_defs, int_consts, params, loop_ivars, depth + 1)
+        if db is not None:
+            other = _trace_scalar_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+            return _expr_add(db, other)
+    if d.op == "arith.subi" and len(d.operands) >= 2:
+        da = _trace_iter_delta(d.operands[0], iter_ssa, raw_defs, int_consts, params, loop_ivars, depth + 1)
+        if da is not None:
+            other = _trace_scalar_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+            return f"({da} - {other})"
+    return None
+
+
+def _ssa_is_pointer(ssa: str, raw_defs: dict[str, _RawDef], params: dict[str, str]) -> bool:
+    if ssa in params:
+        return "!tt.ptr<" in params[ssa] or "!tt.tensordesc<" in params[ssa]
+    d = raw_defs.get(ssa)
+    return bool(d is not None and ("!tt.ptr<" in d.type_str or "!tt.tensordesc<" in d.type_str))
+
+
+def _absorb_affine_scalar(
+    scalar: str,
+    axes: dict[int, tuple[str, str]],
+) -> tuple[str, dict[int, tuple[str, str]]]:
+    if scalar == "0" or len(axes) != 1:
+        return scalar, axes
+    ax, (start, stride) = next(iter(axes.items()))
+    if stride == "1":
+        new_axes = dict(axes)
+        new_axes[ax] = (_expr_add(start, scalar), stride)
+        return "0", new_axes
+    return scalar, axes
+
+
+def _decompose_affine_ptr(
+    ssa: str,
+    raw_defs: dict[str, _RawDef],
+    int_consts: dict[str, int],
+    params: dict[str, str],
+    loop_ivars: dict[str, str],
+    depth: int = 0,
+) -> tuple[str | None, str, dict[int, tuple[str, str]]]:
+    """Decompose a pointer/index SSA into (base_param, scalar_offset, {axis: (start_expr, stride_expr)})."""
+    if depth > 32:
+        return None, "0", {}
+    if ssa in loop_ivars:
+        return None, loop_ivars[ssa], {}
+    if ssa in int_consts:
+        return None, str(int_consts[ssa]), {}
+    if ssa in params:
+        if "!tt.ptr<" in params[ssa]:
+            return ssa.lstrip("%"), "0", {}
+        return None, ssa.lstrip("%"), {}
+    d = raw_defs.get(ssa)
+    if d is None:
+        return None, ssa.lstrip("%"), {}
+    is_tensor = "tensor<" in d.type_str or "tensor<" in d.rhs
+    if not is_tensor:
+        if d.op == "tt.addptr" and len(d.operands) >= 2:
+            base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+            off = _trace_scalar_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars)
+            return base, _expr_add(sc, off), axes
+        return None, _trace_scalar_expr(ssa, raw_defs, int_consts, params, loop_ivars), {}
+
+    op = d.op
+    if op == "tt.make_range":
+        start = "0"
+        sm = re.search(r"start\s*=\s*(-?\d+)", d.rhs)
+        if sm:
+            start = sm.group(1)
+        return None, "0", {0: (start, "1")}
+    if op == "tt.splat" and d.operands:
+        op0 = d.operands[0]
+        if _ssa_is_pointer(op0, raw_defs, params):
+            return _decompose_affine_ptr(op0, raw_defs, int_consts, params, loop_ivars, depth + 1)
+        val = _trace_scalar_expr(op0, raw_defs, int_consts, params, loop_ivars)
+        return None, val, {}
+    if op == "tt.expand_dims" and d.operands:
+        base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        am = _RE_AXIS.search(d.rhs)
+        ins_ax = int(am.group(1)) if am else 0
+        return base, sc, {
+            (ax + 1 if ax >= ins_ax else ax): (st, sd) for ax, (st, sd) in axes.items()
+        }
+    if op == "tt.broadcast" and d.operands:
+        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+    if op == "tt.trans" and d.operands:
+        base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        om = _RE_ORDER.search(d.rhs)
+        if om:
+            perm = [int(x.strip()) for x in om.group(1).split(",")]
+            inv = {src_ax: out_ax for out_ax, src_ax in enumerate(perm)}
+            axes = {inv[ax]: (st, sd) for ax, (st, sd) in axes.items() if ax in inv}
+        return base, sc, axes
+    if op == "tt.reshape" and d.operands:
+        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+    if op in ("arith.addi", "tt.addptr") and len(d.operands) >= 2:
+        b1, s1, a1 = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        b2, s2, a2 = _decompose_affine_ptr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        base = b1 or b2
+        sc = _expr_add(s1, s2)
+        axes = dict(a1)
+        for ax, (st, sd) in a2.items():
+            if ax in axes:
+                old_st, old_sd = axes[ax]
+                axes[ax] = (old_st if old_st != "0" else st, _expr_add(old_sd, sd))
+            else:
+                axes[ax] = (st, sd)
+        sc, axes = _absorb_affine_scalar(sc, axes)
+        return base, sc, axes
+    if op == "arith.muli" and len(d.operands) >= 2:
+        b1, s1, a1 = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        b2, s2, a2 = _decompose_affine_ptr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        if a1 and not a2:
+            axes = {ax: (st, _expr_mul(sd, s2)) for ax, (st, sd) in a1.items()}
+            sc = _expr_mul(s1, s2)
+            sc, axes = _absorb_affine_scalar(sc, axes)
+            return b1, sc, axes
+        if a2 and not a1:
+            axes = {ax: (st, _expr_mul(sd, s1)) for ax, (st, sd) in a2.items()}
+            sc = _expr_mul(s1, s2)
+            sc, axes = _absorb_affine_scalar(sc, axes)
+            return b2, sc, axes
+        if not a1 and not a2:
+            return b1 or b2, _expr_mul(s1, s2), {}
+    if op in ("arith.extsi", "arith.extui", "arith.trunci", "arith.bitcast") and d.operands:
+        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+    return None, _trace_scalar_expr(ssa, raw_defs, int_consts, params, loop_ivars), {}
+
+
+def _trace_ptr_components(
+    ptr_ssa: str,
+    raw_defs: dict[str, _RawDef],
+    int_consts: dict[str, int],
+    params: dict[str, str],
+    loop_ivars: dict[str, str],
+    tile_shape: tuple[int, ...],
+    fallback_base: str,
+    fallback_strides: tuple[int, ...],
+) -> tuple[str, str, tuple[str, ...], tuple[str, ...]]:
+    """Return (ptr_param, scalar_offset, axis_start_exprs, axis_stride_exprs) for a raw pointer."""
+    ndim = len(tile_shape)
+    base, scalar, axes = _decompose_affine_ptr(ptr_ssa, raw_defs, int_consts, params, loop_ivars)
+    starts: list[str] = []
+    strides: list[str] = []
+    default_st = [1] * ndim
+    for i in range(ndim - 2, -1, -1):
+        default_st[i] = default_st[i + 1] * max(1, tile_shape[i + 1])
+    for ax in range(ndim):
+        if ax in axes:
+            st, sd = axes[ax]
+            starts.append(st or "0")
+            strides.append(sd or "1")
+        else:
+            starts.append("0")
+            fb = fallback_strides[ax] if ax < len(fallback_strides) else default_st[ax]
+            strides.append(str(fb if fb > 0 else default_st[ax]))
+    return (base or fallback_base), (scalar or "0"), tuple(starts), tuple(strides)
 
 
 def _fuse_pure_elem_chains(
@@ -553,6 +920,9 @@ def extract_ttir_graph(
     raw_defs: dict[str, _RawDef] = {}
     int_consts: dict[str, int] = {}
     float_consts: dict[str, float] = {}
+    bool_consts: dict[str, bool] = {}
+    # Pure scalar expressions (runtime scalar params / constants / scalar arith chains with no dataflow node)
+    scalar_exprs: dict[str, str] = {}
     const_data_ssas: set[str] = set()
     zero_float_consts: set[str] = set()
     # Maps SSA name -> (node_id, shape, dtype, elem_bits)
@@ -561,6 +931,12 @@ def extract_ttir_graph(
     view_aliases: dict[str, _ViewAlias] = {}
     # Pending expand_dims on data tensors (collapsed with following tt.broadcast)
     pending_expand: dict[str, tuple[str, int]] = {}
+    # Lazy range nodes: only materialize a graph node if a dataflow consumer actually uses the range
+    make_range_defs: dict[str, dict[str, Any]] = {}
+    # Lazy tensor index arithmetic nodes (e.g. offsets = arange + splat(i)) consumed by cmp/select/cast
+    lazy_elem_defs: dict[str, dict[str, Any]] = {}
+    lazy_expand_defs: dict[str, dict[str, Any]] = {}
+    lazy_broadcast_defs: dict[str, dict[str, Any]] = {}
 
     next_nid = 0
     next_eid = 0
@@ -579,6 +955,77 @@ def extract_ttir_graph(
         if loop_stack:
             return "in_loop"
         return "epilogue" if seen_loop else "prologue"
+
+    def begin_ssa_def(lhs: str) -> None:
+        """Clear active bindings for a newly defined SSA name (handles sibling-loop SSA reuse)."""
+        ssa_to_node.pop(lhs, None)
+        scalar_exprs.pop(lhs, None)
+        view_aliases.pop(lhs, None)
+        pending_expand.pop(lhs, None)
+        make_range_defs.pop(lhs, None)
+        lazy_elem_defs.pop(lhs, None)
+        lazy_expand_defs.pop(lhs, None)
+        lazy_broadcast_defs.pop(lhs, None)
+        int_consts.pop(lhs, None)
+        float_consts.pop(lhs, None)
+        bool_consts.pop(lhs, None)
+        const_data_ssas.discard(lhs)
+        zero_float_consts.discard(lhs)
+
+    def snapshot_loop_scope() -> dict[str, Any]:
+        return {
+            "raw_defs": dict(raw_defs),
+            "int_consts": dict(int_consts),
+            "float_consts": dict(float_consts),
+            "bool_consts": dict(bool_consts),
+            "scalar_exprs": dict(scalar_exprs),
+            "const_data_ssas": set(const_data_ssas),
+            "zero_float_consts": set(zero_float_consts),
+            "ssa_to_node": dict(ssa_to_node),
+            "view_aliases": dict(view_aliases),
+            "pending_expand": dict(pending_expand),
+            "make_range_defs": dict(make_range_defs),
+            "lazy_elem_defs": dict(lazy_elem_defs),
+            "lazy_expand_defs": dict(lazy_expand_defs),
+            "lazy_broadcast_defs": dict(lazy_broadcast_defs),
+            "loop_ivars": dict(loop_ivars),
+            "exported": {},
+        }
+
+    def restore_loop_scope(frame: dict[str, Any]) -> None:
+        for name in (
+            "raw_defs", "int_consts", "float_consts", "bool_consts", "scalar_exprs",
+            "ssa_to_node", "view_aliases", "pending_expand", "make_range_defs",
+            "lazy_elem_defs", "lazy_expand_defs", "lazy_broadcast_defs", "loop_ivars",
+        ):
+            target = {
+                "raw_defs": raw_defs, "int_consts": int_consts, "float_consts": float_consts,
+                "bool_consts": bool_consts, "scalar_exprs": scalar_exprs, "ssa_to_node": ssa_to_node,
+                "view_aliases": view_aliases, "pending_expand": pending_expand,
+                "make_range_defs": make_range_defs, "lazy_elem_defs": lazy_elem_defs,
+                "lazy_expand_defs": lazy_expand_defs, "lazy_broadcast_defs": lazy_broadcast_defs,
+                "loop_ivars": loop_ivars,
+            }[name]
+            target.clear()
+            target.update(frame[name])
+        for name, target in (("const_data_ssas", const_data_ssas), ("zero_float_consts", zero_float_consts)):
+            target.clear()
+            target.update(frame[name])
+        # Loop result aliases escape the loop region even though body-local SSA bindings do not.
+        for key, value in frame["exported"].items():
+            scalar_exprs.pop(key, None)
+            view_aliases.pop(key, None)
+            pending_expand.pop(key, None)
+            make_range_defs.pop(key, None)
+            lazy_elem_defs.pop(key, None)
+            lazy_expand_defs.pop(key, None)
+            lazy_broadcast_defs.pop(key, None)
+            int_consts.pop(key, None)
+            float_consts.pop(key, None)
+            bool_consts.pop(key, None)
+            ssa_to_node[key] = value
+
+    loop_scope_stack: list[dict[str, Any]] = []
 
     def add_node(
         kind: str,
@@ -644,8 +1091,178 @@ def extract_ttir_graph(
         edges[eid] = e
         return e
 
+    def ensure_range_node(ssa: str) -> None:
+        """Materialize a lazy `tt.make_range` node when consumed by a dataflow op."""
+        if ssa not in make_range_defs:
+            return
+        info = make_range_defs[ssa]
+        existing = ssa_to_node.get(ssa)
+        if existing is not None:
+            en = nodes.get(existing[0])
+            if en is not None and en.loop_id == info["loop_id"] and en.phase == info["phase"]:
+                return
+            ssa_to_node.pop(ssa, None)
+        nonlocal next_nid
+        nid = next_nid
+        next_nid += 1
+        shape = info["shape"]
+        n = Node(
+            id=nid,
+            kind="elem",
+            name=f"range_{ssa.lstrip('%')}",
+            loop_id=info["loop_id"],
+            phase=info["phase"],
+            shape=shape,
+            dtype="int32",
+            elem_bits=32,
+            free_axes=tuple(range(len(shape))),
+            attrs={
+                "op": "tt.make_range",
+                "start": info["start"],
+                "end": info["end"],
+                "ssa": ssa,
+            },
+        )
+        nodes[nid] = n
+        ssa_to_node[ssa] = (nid, shape, "int32", 32)
+
+    def ensure_lazy_elem_node(ssa: str) -> None:
+        """Materialize a skipped tensor index arith op on demand for mask/cast dataflow completeness."""
+        if ssa not in lazy_elem_defs:
+            return
+        info = lazy_elem_defs[ssa]
+        existing = ssa_to_node.get(ssa)
+        if existing is not None:
+            en = nodes.get(existing[0])
+            if en is not None and en.loop_id == info["loop_id"] and en.phase == info["phase"]:
+                return
+            ssa_to_node.pop(ssa, None)
+        nonlocal next_nid
+        rd_l = info["def"]
+        resolved_l: list[Any] = []
+        expr_l: list[tuple[str, Any]] = []
+        for op_ssa in rd_l.operands:
+            spec = resolve_elem_operand(op_ssa, resolved_l)
+            if spec is None:
+                return
+            expr_l.append(spec)
+        nid = next_nid
+        next_nid += 1
+        shape_l = info["shape"]
+        n = Node(
+            id=nid,
+            kind="elem",
+            name=f"{rd_l.op.split('.')[-1]}_{ssa.lstrip('%')}",
+            loop_id=info["loop_id"],
+            phase=info["phase"],
+            shape=shape_l,
+            dtype=info["dt"],
+            elem_bits=info["bits"],
+            free_axes=tuple(range(len(shape_l))),
+            attrs={"op": rd_l.op, "ssa": ssa, "expr_operands": expr_l},
+        )
+        nodes[nid] = n
+        for src in resolved_l:
+            add_edge(src[0], nid, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                     view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+        ssa_to_node[ssa] = (nid, shape_l, info["dt"], info["bits"])
+
+    def ensure_expand_node(ssa: str) -> None:
+        """Materialize an explicit broadcast node for a direct resolve of a lazy expand_dims."""
+        if ssa not in lazy_expand_defs:
+            return
+        info = lazy_expand_defs[ssa]
+        existing = ssa_to_node.get(ssa)
+        if existing is not None:
+            en = nodes.get(existing[0])
+            if en is not None and en.loop_id == info["loop_id"] and en.phase == info["phase"]:
+                return
+            ssa_to_node.pop(ssa, None)
+        src = resolve_source(info["src_ssa"])
+        if src is None:
+            return
+        nonlocal next_nid
+        nid = next_nid
+        next_nid += 1
+        axis = int(info["axis"])
+        shape_e = info["shape"]
+        dt_e = info.get("dt", src[2])
+        bits_e = info.get("bits", src[3])
+        n = Node(
+            id=nid,
+            kind="broadcast",
+            name=f"bcast_{ssa.lstrip('%')}",
+            loop_id=info["loop_id"],
+            phase=info["phase"],
+            shape=shape_e,
+            dtype=dt_e,
+            elem_bits=bits_e,
+            free_axes=tuple(ax for ax in range(len(shape_e)) if ax != axis),
+            attrs={"src_shape": src[1], "expanded_axis": axis, "ssa": ssa},
+        )
+        nodes[nid] = n
+        add_edge(src[0], nid, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                 view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+        ssa_to_node[ssa] = (nid, shape_e, dt_e, bits_e)
+        pending_expand.pop(ssa, None)
+
+    def ensure_broadcast_node(ssa: str) -> None:
+        """Materialize a deferred broadcast node once its source becomes resolvable."""
+        if ssa not in lazy_broadcast_defs:
+            return
+        info = lazy_broadcast_defs[ssa]
+        existing = ssa_to_node.get(ssa)
+        if existing is not None:
+            en = nodes.get(existing[0])
+            if en is not None and en.loop_id == info["loop_id"] and en.phase == info["phase"]:
+                return
+            ssa_to_node.pop(ssa, None)
+        src = resolve_source(info["src_ssa"])
+        if src is None:
+            return
+        nonlocal next_nid
+        out_shape = info["shape"]
+        exp_axis = info.get("axis_hint")
+        if exp_axis is None:
+            if len(src[1]) == len(out_shape):
+                exp_axis = None
+            elif len(out_shape) == len(src[1]) + 1:
+                for ax in range(len(out_shape)):
+                    if out_shape[:ax] + out_shape[ax + 1 :] == src[1]:
+                        exp_axis = ax
+                        break
+            else:
+                exp_axis = None
+        kept = tuple(ax for ax in range(len(out_shape)) if ax != exp_axis) if exp_axis is not None else ()
+        nid = next_nid
+        next_nid += 1
+        n = Node(
+            id=nid,
+            kind="broadcast",
+            name=f"bcast_{ssa.lstrip('%')}",
+            loop_id=info["loop_id"],
+            phase=info["phase"],
+            shape=out_shape,
+            dtype=info["dt"],
+            elem_bits=info["bits"],
+            free_axes=kept,
+            attrs={"src_shape": src[1], "expanded_axis": exp_axis, "ssa": ssa},
+        )
+        nodes[nid] = n
+        add_edge(src[0], nid, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                 view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+        ssa_to_node[ssa] = (nid, out_shape, info["dt"], info["bits"])
+
     def resolve_source(ssa: str) -> tuple[int, tuple[int, ...], str, int, F2Matrix | None, tuple[int, ...] | None, str] | None:
         """Resolve an operand SSA (unwrapping folded zero-copy views) to its producer Node & view."""
+        if ssa in make_range_defs:
+            ensure_range_node(ssa)
+        if ssa in lazy_elem_defs:
+            ensure_lazy_elem_node(ssa)
+        if ssa in lazy_expand_defs:
+            ensure_expand_node(ssa)
+        if ssa in lazy_broadcast_defs:
+            ensure_broadcast_node(ssa)
         if ssa in view_aliases:
             va = view_aliases[ssa]
             base = ssa_to_node.get(va.root_ssa)
@@ -653,14 +1270,85 @@ def extract_ttir_graph(
                 return None
             nid, shape, dt, bits = base
             return nid, shape, dt, bits, va.view_matrix, va.view_perm, va.root_ssa
+        base = ssa_to_node.get(ssa)
+        if base is not None:
+            nid, shape, dt, bits = base
+            return nid, shape, dt, bits, None, None, ssa
         if ssa in pending_expand:
             src_ssa, _ = pending_expand[ssa]
             return resolve_source(src_ssa)
-        base = ssa_to_node.get(ssa)
-        if base is None:
-            return None
-        nid, shape, dt, bits = base
-        return nid, shape, dt, bits, None, None, ssa
+        return None
+
+    def scalar_value_expr(ssa: str) -> str | None:
+        """Resolve a scalar SSA to a symbolic Python expression string (for const operands)."""
+        if ssa in scalar_exprs:
+            return scalar_exprs[ssa]
+        if ssa in bool_consts:
+            return "True" if bool_consts[ssa] else "False"
+        if ssa in float_consts:
+            return repr(float_consts[ssa])
+        if ssa in int_consts:
+            return str(int_consts[ssa])
+        if ssa in params:
+            return ssa.lstrip("%")
+        expr = _trace_scalar_expr(ssa, raw_defs, int_consts, params, loop_ivars)
+        if expr != ssa.lstrip("%"):
+            return expr
+        return None
+
+    def const_numeric_value(ssa: str) -> int | float | None:
+        if ssa in float_consts:
+            return float_consts[ssa]
+        if ssa in int_consts:
+            return int_consts[ssa]
+        return None
+
+    def attach_raw_mask_attrs(
+        attrs: dict[str, Any],
+        operands: tuple[str, ...],
+        *,
+        mask_idx: int,
+        with_other: bool = False,
+    ) -> None:
+        """Wire raw load/store mask node (or scalar mask expr) and optional `other` constant."""
+        if len(operands) <= mask_idx:
+            return
+        mask_ssa = operands[mask_idx]
+        mask_src = resolve_source(mask_ssa)
+        if mask_src is not None:
+            attrs["mask_node"] = mask_src[0]
+        else:
+            mask_expr = scalar_value_expr(mask_ssa)
+            if mask_expr is not None:
+                attrs["mask_expr"] = mask_expr
+        if with_other and len(operands) > mask_idx + 1:
+            other_ssa = operands[mask_idx + 1]
+            if other_ssa in bool_consts:
+                attrs["mask_other"] = bool_consts[other_ssa]
+            elif other_ssa in float_consts:
+                attrs["mask_other"] = float_consts[other_ssa]
+            elif other_ssa in int_consts:
+                attrs["mask_other"] = int_consts[other_ssa]
+
+    def resolve_elem_operand(op_ssa: str, resolved_in: list[Any]) -> tuple[str, Any] | None:
+        """Resolve one elementwise operand to ('in', idx) or ('const', value)."""
+        r = resolve_source(op_ssa)
+        if r is not None:
+            idx = len(resolved_in)
+            resolved_in.append(r)
+            return ("in", idx)
+        if op_ssa in bool_consts:
+            return ("const", bool_consts[op_ssa])
+        if op_ssa in float_consts:
+            return ("const", float_consts[op_ssa])
+        if op_ssa in int_consts:
+            return ("const", float(int_consts[op_ssa]))
+        if op_ssa in scalar_exprs:
+            return ("const", scalar_exprs[op_ssa])
+        expr = scalar_value_expr(op_ssa)
+        if expr is not None:
+            return ("const", expr)
+        return None
 
     def _record_raw(lhs: str, rhs: str) -> _RawDef:
         op_token = rhs.split()[0].strip('"')
@@ -674,11 +1362,38 @@ def extract_ttir_graph(
         raw_defs[lhs] = rd
         return rd
 
+    current_block: str | None = None
+    skipped_block_labels: set[str] = set()
+    skipped_conditional_blocks: list[str] = []
+    active_skipped_block = False
+
     i = 0
     n_lines = len(lines)
     while i < n_lines:
         raw = _strip_loc(lines[i])
         i += 1
+        if raw.startswith("^"):
+            lm_label = re.match(r"^(\^[\w$]+):", raw)
+            if lm_label:
+                current_block = lm_label.group(1)
+                active_skipped_block = current_block in skipped_block_labels
+            continue
+        if active_skipped_block:
+            continue
+        if raw.startswith("cf.cond_br"):
+            cm = re.match(
+                r"^cf\.cond_br\s+%[\w$]+(?:#\d+)?\s*,\s*(\^[\w$]+)\s*(?:\([^)]*\))?\s*,\s*(\^[\w$]+)\s*(?:\([^)]*\))?(?=\s|:|$)",
+                raw,
+            )
+            if cm and not re.search(r"\^[\w$]+\s*\(", raw):
+                t_bb, _f_bb = cm.group(1), cm.group(2)
+                if _block_is_simple_early_return(lines, i, t_bb):
+                    if t_bb not in skipped_block_labels:
+                        skipped_block_labels.add(t_bb)
+                        skipped_conditional_blocks.append(t_bb)
+            continue
+        if raw.startswith("cf.br"):
+            continue
         if not raw or raw.startswith(("#", "//", "module", "tt.func", "tt.return", "^bb")):
             continue
 
@@ -690,6 +1405,8 @@ def extract_ttir_graph(
             kind_closed, _ = brace_stack.pop() if brace_stack else ("other", None)
             if kind_closed == "for" and loop_stack:
                 loop_stack.pop()
+                if loop_scope_stack:
+                    restore_loop_scope(loop_scope_stack.pop())
                 if not loop_stack:
                     seen_loop = True
             continue
@@ -708,19 +1425,26 @@ def extract_ttir_graph(
             yield_vals = _RE_SSA_NAMES.findall(yield_part)
             if brace_stack and brace_stack[-1][0] == "for" and loop_stack:
                 lid, res_prefix, phi_entries = loop_stack[-1]
-                for idx, (y_ssa, (_, phi_id, shape, dt, bits)) in enumerate(zip(yield_vals, phi_entries)):
+                scope_frame = loop_scope_stack[-1] if loop_scope_stack else None
+                for idx, (y_ssa, entry) in enumerate(zip(yield_vals, phi_entries)):
+                    if entry is None:
+                        continue
+                    _, phi_id, shape, dt, bits = entry
                     src = resolve_source(y_ssa)
                     if src is not None:
                         src_nid, s_shape, s_dt, s_bits, vm, vp, buf_n = src
+                        edge_shape = s_shape if s_shape else (shape if shape else (1,))
                         add_edge(
                             src_nid, phi_id, "back",
-                            shape=s_shape, dtype=s_dt, elem_bits=s_bits,
+                            shape=edge_shape, dtype=s_dt, elem_bits=s_bits,
                             view_matrix=vm, view_perm=vp,
                             is_loop_carried=True, buffer_name=buf_n,
                         )
                         if res_prefix is not None:
                             out_key = f"{res_prefix}#{idx}" if len(phi_entries) > 1 else res_prefix
                             ssa_to_node[out_key] = (src_nid, shape, dt, bits)
+                            if scope_frame is not None:
+                                scope_frame["exported"][out_key] = (src_nid, shape, dt, bits)
             elif brace_stack and brace_stack[-1][0] == "if" and brace_stack[-1][1] is not None:
                 if_res = brace_stack[-1][1]
                 for idx, y_ssa in enumerate(yield_vals):
@@ -734,6 +1458,7 @@ def extract_ttir_graph(
         fm = _RE_SCF_FOR.match(raw)
         if fm:
             brace_stack.append(("for", None))
+            loop_scope_stack.append(snapshot_loop_scope())
             res_raw, ivar, lb_ssa, ub_ssa, step_ssa, rest = fm.groups()
             res_prefix = res_raw.split(":")[0] if res_raw else None
             lid = next_lid
@@ -763,18 +1488,122 @@ def extract_ttir_graph(
             im = _RE_ITER_ARGS.search(rest)
             ret_types_part = rest.split("->")[-1] if "->" in rest else ""
             ret_types = re.findall(r"tensor<[^>]+>|i\d+|f\d+", ret_types_part)
+            pairs = [p.strip() for p in im.group(1).split(",") if "=" in p] if im else []
+
+            # Look ahead inside this loop body for scalar iter_arg updates (before they are parsed in the main pass).
+            probe_defs: dict[str, _RawDef] | None = None
+            body_yield_vals: list[str] = []
+            if im and pairs:
+                probe_defs = dict(raw_defs)
+                depth = 1
+                j = i
+                while j < n_lines:
+                    bline = _strip_loc(lines[j])
+                    j += 1
+                    if not bline:
+                        continue
+                    if bline.startswith("}"):
+                        if bline.endswith("{"):
+                            continue
+                        depth -= 1
+                        if depth <= 0:
+                            break
+                        continue
+                    if depth == 1 and bline.startswith("scf.yield"):
+                        colon_b = bline.rfind(" : ")
+                        yp_b = bline[:colon_b] if colon_b != -1 else bline
+                        body_yield_vals = _RE_SSA_NAMES.findall(yp_b)
+                        break
+                    am_b = _RE_ASSIGN.match(bline)
+                    if am_b and not bline.startswith(("tt.store", "tt.descriptor_store")):
+                        l2, r2 = am_b.group(1), am_b.group(2)
+                        op_tok2 = r2.split()[0].strip('"')
+                        if not op_tok2.startswith("scf."):
+                            cidx2 = r2.rfind(" : ")
+                            op_part2 = r2[:cidx2] if cidx2 != -1 else r2
+                            typ2 = r2[cidx2 + 3 :] if cidx2 != -1 else ""
+                            clean2 = re.sub(r"<?\{[^}]*\}>?", " ", op_part2)
+                            ops2 = tuple(_RE_SSA_NAMES.findall(clean2))
+                            probe_defs[l2] = _RawDef(lhs=l2, op=op_tok2, rhs=r2, operands=ops2, type_str=typ2)
+                    if bline.endswith("{"):
+                        depth += 1
 
             loop_stack.append((lid, res_prefix, phi_entries))
             if im:
-                pairs = [p.strip() for p in im.group(1).split(",") if "=" in p]
                 for idx, pair in enumerate(pairs):
                     iter_ssa, init_ssa = [x.strip() for x in pair.split("=", 1)]
+                    begin_ssa_def(iter_ssa)
                     tstr = ret_types[idx] if idx < len(ret_types) else ""
                     parsed = _parse_tensor_type(tstr)
                     if parsed is None:
+                        if not tstr:
+                            phi_entries.append(None)
+                            continue
+                        dt_s, bits_s = _dtype_bits(tstr.strip().split()[0])
+                        init_expr = _trace_scalar_expr(init_ssa, raw_defs, int_consts, params, loop_ivars)
+                        if init_ssa in float_consts:
+                            init_val_s: Any = float_consts[init_ssa]
+                            is_const_init_s = True
+                        elif init_ssa in int_consts:
+                            init_val_s = int_consts[init_ssa]
+                            is_const_init_s = True
+                        else:
+                            init_val_s = float_consts.get(init_ssa, 0.0 if init_ssa in zero_float_consts else None)
+                            is_const_init_s = init_ssa in const_data_ssas
+                        delta_expr = None
+                        y_ssa = body_yield_vals[idx] if idx < len(body_yield_vals) else None
+                        if y_ssa is not None and probe_defs is not None:
+                            delta_expr = _trace_iter_delta(
+                                y_ssa, iter_ssa, probe_defs, int_consts, params, loop_ivars
+                            )
+                        is_float_scalar = dt_s.startswith(("float", "bfloat"))
+                        if not is_float_scalar and delta_expr is not None:
+                            # Keep simple linear integer coordinate/offset recurrences as closed-form scalar exprs.
+                            k_expr = loop_ivars.get(ivar, f"k_{lid}")
+                            lb_expr = loop_bounds[lid]["lb_expr"]
+                            if delta_expr == "0":
+                                scalar_loop_expr = init_expr
+                            elif delta_expr == str(int(st or 1)):
+                                step_delta = k_expr if lb_expr == "0" else f"({k_expr} - {lb_expr})"
+                                scalar_loop_expr = _expr_add(init_expr, step_delta)
+                            else:
+                                iters_expr = (
+                                    f"({k_expr} // {int(st or 1)})" if lb_expr == "0"
+                                    else f"(({k_expr} - {lb_expr}) // {int(st or 1)})"
+                                )
+                                scalar_loop_expr = _expr_add(init_expr, _expr_mul(iters_expr, delta_expr))
+                            loop_ivars[iter_ssa] = scalar_loop_expr
+                            phi_entries.append(None)
+                            continue
+                        phi_s = add_node(
+                            "phi",
+                            f"phi_{iter_ssa.lstrip('%')}_L{lid}",
+                            shape=(), dtype=dt_s, elem_bits=bits_s,
+                            free_axes=(),
+                            attrs={
+                                "iter_ssa": iter_ssa,
+                                "loop_id": lid,
+                                "const_init": is_const_init_s,
+                                "init_val": init_val_s,
+                                "init_expr": init_expr,
+                            },
+                        )
+                        if not is_const_init_s:
+                            src_init = resolve_source(init_ssa)
+                            if src_init is not None:
+                                src_nid, s_shape, s_dt, s_bits, vm, vp, buf_n = src_init
+                                add_edge(
+                                    src_nid, phi_s.id, "init",
+                                    shape=s_shape if s_shape else (1,),
+                                    dtype=s_dt, elem_bits=s_bits,
+                                    view_matrix=vm, view_perm=vp, buffer_name=buf_n,
+                                )
+                        ssa_to_node[iter_ssa] = (phi_s.id, (), dt_s, bits_s)
+                        phi_entries.append((iter_ssa, phi_s.id, (), dt_s, bits_s))
                         continue
                     shape, dt, bits, is_ptr = parsed
                     if is_ptr:
+                        phi_entries.append(None)
                         continue
                     is_const_init = init_ssa in const_data_ssas
                     init_val = float_consts.get(init_ssa, 0.0 if init_ssa in zero_float_consts else None)
@@ -842,17 +1671,73 @@ def extract_ttir_graph(
                 if parsed is not None:
                     shape, dt, bits, _ = parsed
                     bname, strides = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, shape)
+                    p_param, p_scalar, p_starts, p_strides = _trace_ptr_components(
+                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, shape, bname, strides
+                    )
                     hb = HbmBoundary(
                         tensor_name=bname, dtype=dt, elem_bits=bits,
                         base_bytes=0, bit_strides=build_hbm_bit_strides(shape, strides, bits),
                         valid_shape=shape, mutability="output_abi", has_mask=has_mask,
                     )
+                    src = resolve_source(val_ssa)
+                    store_attrs = {
+                        "elem_strides": strides,
+                        "ptr_param": p_param,
+                        "ptr_scalar_offset": p_scalar,
+                        "axis_start_exprs": p_starts,
+                        "axis_stride_exprs": p_strides,
+                    }
+                    if src is None:
+                        sc_val = const_numeric_value(val_ssa)
+                        if sc_val is not None:
+                            store_attrs["store_const"] = sc_val
+                    if has_mask:
+                        attach_raw_mask_attrs(store_attrs, operands, mask_idx=2, with_other=False)
                     sn = add_node("store", f"store_{bname}", shape=shape, dtype=dt, elem_bits=bits,
                                   free_axes=tuple(range(len(shape))), hbm_boundary=hb,
-                                  attrs={"elem_strides": strides})
-                    src = resolve_source(val_ssa)
+                                  attrs=store_attrs)
                     if src:
                         add_edge(src[0], sn.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                                 view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+                elif not is_desc and "!tt.ptr<" in type_str and "tensor<" not in type_str:
+                    src = resolve_source(val_ssa)
+                    if src is not None:
+                        dt_s, bits_s = src[2], src[3]
+                    else:
+                        pm_s = _RE_PTR_ELEM.search(type_str)
+                        dt_s, bits_s = _dtype_bits(pm_s.group(1)) if pm_s else ("float32", 32)
+                    bname_s, _ = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, ())
+                    p_param_s, p_scalar_s, _, _ = _trace_ptr_components(
+                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, (), bname_s, ()
+                    )
+                    hb_s = HbmBoundary(
+                        tensor_name=bname_s, dtype=dt_s, elem_bits=bits_s,
+                        base_bytes=0, bit_strides=(), valid_shape=(),
+                        mutability="output_abi", has_mask=has_mask,
+                    )
+                    s_store_attrs = {
+                        "elem_strides": (),
+                        "ptr_param": p_param_s,
+                        "ptr_scalar_offset": p_scalar_s,
+                        "axis_start_exprs": (),
+                        "axis_stride_exprs": (),
+                        "is_scalar_store": True,
+                    }
+                    if src is None:
+                        sc_val_s = const_numeric_value(val_ssa)
+                        if sc_val_s is not None:
+                            s_store_attrs["store_const"] = sc_val_s
+                    if has_mask:
+                        attach_raw_mask_attrs(s_store_attrs, operands, mask_idx=2, with_other=False)
+                    sn = add_node(
+                        "store", f"store_{bname_s}",
+                        shape=(), dtype=dt_s, elem_bits=bits_s,
+                        free_axes=(), hbm_boundary=hb_s,
+                        attrs=s_store_attrs,
+                    )
+                    if src is not None:
+                        # Scalar edges carry a 1-element shape to keep generic layout solvers safe.
+                        add_edge(src[0], sn.id, "in", shape=(1,), dtype=src[2], elem_bits=src[3],
                                  view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
             continue
 
@@ -861,6 +1746,7 @@ def extract_ttir_graph(
         if not am:
             continue
         lhs, rhs = am.group(1), am.group(2)
+        begin_ssa_def(lhs)
 
         if rhs.startswith('"tt.reduce"') or rhs.startswith("tt.reduce"):
             block_lines = [rhs]
@@ -868,14 +1754,18 @@ def extract_ttir_graph(
                 block_lines.append(_strip_loc(lines[i]))
                 i += 1
             full_text = " ".join(block_lines)
-            in_ssa_m = re.search(r'"?tt\.reduce"?\((%[\w$]+)\)', full_text)
+            in_ssa_m = re.search(r'"?tt\.reduce"?\((%[\w$]+(?:#\d+)?)\)', full_text)
             ax_m = _RE_AXIS.search(full_text)
             tail_m = re.search(r"\}\)\s*:\s*\(([^)]+)\)\s*->\s*(.+)$", full_text)
             if in_ssa_m and tail_m:
                 in_ssa = in_ssa_m.group(1)
                 axis = int(ax_m.group(1)) if ax_m else 0
-                out_parsed = _parse_tensor_type(tail_m.group(2))
+                out_raw = tail_m.group(2).strip()
+                out_parsed = _parse_tensor_type(out_raw)
                 in_parsed = _parse_tensor_type(tail_m.group(1))
+                if out_parsed is None and out_raw and "tensor<" not in out_raw:
+                    sdt, sbits = _dtype_bits(out_raw.split()[0])
+                    out_parsed = ((), sdt, sbits, False)
                 if out_parsed and in_parsed:
                     out_shape, dt, bits, _ = out_parsed
                     in_shape = in_parsed[0]
@@ -905,6 +1795,10 @@ def extract_ttir_graph(
 
         # --- Constants: omit uniform splat constants (0 cost under any layout), keep non-uniform `dense<[...]` tables ---
         if rd.op == "arith.constant":
+            if m := _RE_DENSE_BOOL.search(rhs) or _RE_SCALAR_BOOL.search(rhs):
+                bool_consts[lhs] = m.group(1) == "true"
+                const_data_ssas.add(lhs)
+                continue
             if m := _RE_SCALAR_INT.search(rhs):
                 int_consts[lhs] = int(m.group(1))
                 continue
@@ -941,18 +1835,71 @@ def extract_ttir_graph(
                 ssa_to_node[lhs] = (cn.id, shape, dt, bits)
             continue
 
-        if rd.op == "tt.splat" and rd.operands and rd.operands[0] in float_consts:
-            float_consts[lhs] = float_consts[rd.operands[0]]
-            const_data_ssas.add(lhs)
-            if float_consts[lhs] == 0.0:
-                zero_float_consts.add(lhs)
-            continue
+        if rd.op == "tt.splat" and rd.operands:
+            op0 = rd.operands[0]
+            if op0 in bool_consts:
+                bool_consts[lhs] = bool_consts[op0]
+                const_data_ssas.add(lhs)
+                continue
+            if op0 in float_consts:
+                float_consts[lhs] = float_consts[op0]
+                const_data_ssas.add(lhs)
+                if float_consts[lhs] == 0.0:
+                    zero_float_consts.add(lhs)
+                continue
+            if op0 in scalar_exprs:
+                scalar_exprs[lhs] = scalar_exprs[op0]
+                continue
+            src = resolve_source(op0)
+            if src is not None and len(src[1]) == 0:
+                # Scalar dataflow node (e.g. scalar reduce) splatted to tensor: alias it as a scalar edge source.
+                ssa_to_node[lhs] = (src[0], (), src[2], src[3])
+                continue
+            if not _ssa_is_pointer(op0, raw_defs, params):
+                expr = scalar_value_expr(op0)
+                if expr is not None:
+                    scalar_exprs[lhs] = expr
+                    continue
 
         # --- Global Loads (tt.load & tt.descriptor_load) ---
         if rd.op in ("tt.load", "tt.descriptor_load"):
             is_desc = rd.op == "tt.descriptor_load"
             parsed = _parse_tensor_type(rd.type_str)
             if parsed is None:
+                if not is_desc and "!tt.ptr<" in rd.type_str and "tensor<" not in rd.type_str:
+                    ptr_ssa = rd.operands[0]
+                    has_mask_s = len(rd.operands) >= 2
+                    pm_l = _RE_PTR_ELEM.search(rd.type_str)
+                    dt_l, bits_l = _dtype_bits(pm_l.group(1)) if pm_l else ("float32", 32)
+                    bname_l, _ = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, ())
+                    p_param_l, p_scalar_l, _, _ = _trace_ptr_components(
+                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, (), bname_l, ()
+                    )
+                    mut_l = "static_weight" if bname_l in static_set else "dynamic"
+                    hb_l = HbmBoundary(
+                        tensor_name=bname_l, dtype=dt_l, elem_bits=bits_l,
+                        base_bytes=0, bit_strides=(), valid_shape=(),
+                        mutability=mut_l, has_mask=has_mask_s,
+                    )
+                    scalar_load_attrs = {
+                        "ssa": lhs,
+                        "is_descriptor": False,
+                        "ptr_param": p_param_l,
+                        "ptr_scalar_offset": p_scalar_l,
+                        "axis_start_exprs": (),
+                        "axis_stride_exprs": (),
+                        "is_scalar_load": True,
+                        "elem_strides": (),
+                    }
+                    if has_mask_s:
+                        attach_raw_mask_attrs(scalar_load_attrs, rd.operands, mask_idx=1, with_other=True)
+                    ln_s = add_node(
+                        "load", f"load_{bname_l}_{lhs.lstrip('%')}",
+                        shape=(), dtype=dt_l, elem_bits=bits_l,
+                        free_axes=(), hbm_boundary=hb_l,
+                        attrs=scalar_load_attrs,
+                    )
+                    ssa_to_node[lhs] = (ln_s.id, (), dt_l, bits_l)
                 continue
             shape, dt, bits, _ = parsed
             extra_load_attrs: dict[str, Any] = {"ssa": lhs, "is_descriptor": is_desc}
@@ -974,11 +1921,19 @@ def extract_ttir_graph(
                 ptr_ssa = rd.operands[0]
                 has_mask = len(rd.operands) >= 2
                 bname, strides = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, shape)
+                p_param, p_scalar, p_starts, p_strides = _trace_ptr_components(
+                    ptr_ssa, raw_defs, int_consts, params, loop_ivars, shape, bname, strides
+                )
+                extra_load_attrs["ptr_param"] = p_param
+                extra_load_attrs["ptr_scalar_offset"] = p_scalar
+                extra_load_attrs["axis_start_exprs"] = p_starts
+                extra_load_attrs["axis_stride_exprs"] = p_strides
                 if len(shape) == 1:
-                    extra_load_attrs["ptr_param"] = bname
                     extra_load_attrs["ptr_base_expr"] = _trace_1d_ptr_base_offset(
                         ptr_ssa, raw_defs, int_consts, params, loop_ivars
                     )
+                if has_mask:
+                    attach_raw_mask_attrs(extra_load_attrs, rd.operands, mask_idx=1, with_other=True)
             extra_load_attrs["elem_strides"] = strides
             mut = "static_weight" if bname in static_set else "dynamic"
             hb = HbmBoundary(
@@ -996,8 +1951,278 @@ def extract_ttir_graph(
             ssa_to_node[lhs] = (ln.id, shape, dt, bits)
             continue
 
+        # --- Atomic read-modify-write (lowered as an HBM store with atomic op) ---
+        if rd.op == "tt.atomic_rmw" and len(rd.operands) >= 2:
+            ptr_ssa_a, val_ssa_a = rd.operands[0], rd.operands[1]
+            has_mask_a = len(rd.operands) >= 3
+            arrow_a = rd.type_str.split("->")
+            result_str_a = arrow_a[-1].strip() if len(arrow_a) >= 2 else ""
+            out_p_a = _parse_tensor_type(result_str_a) if result_str_a else _parse_tensor_type(rd.type_str)
+            if out_p_a is not None:
+                shape_a, dt_a, bits_a, _ = out_p_a
+            else:
+                if result_str_a and "tensor<" not in result_str_a and "!tt." not in result_str_a:
+                    dt_a, bits_a = _dtype_bits(result_str_a.split()[0])
+                else:
+                    pm_a = _RE_PTR_ELEM.search(rd.type_str)
+                    dt_a, bits_a = _dtype_bits(pm_a.group(1)) if pm_a else ("float32", 32)
+                shape_a = ()
+            op_m_a = re.search(r"tt\.atomic_rmw\s+([a-zA-Z0-9_]+)", rhs)
+            raw_atom = op_m_a.group(1) if op_m_a else ""
+            atomic_map = {
+                "fadd": "add", "add": "add", "addf": "add",
+                "fmax": "max", "max": "max", "maxnumf": "max",
+                "fmin": "min", "min": "min", "minnumf": "min",
+            }
+            atomic_op = atomic_map.get(raw_atom, raw_atom)
+            bname_a, strides_a = _trace_ptr_and_strides(ptr_ssa_a, raw_defs, int_consts, params, shape_a)
+            p_param_a, p_scalar_a, p_starts_a, p_strides_a = _trace_ptr_components(
+                ptr_ssa_a, raw_defs, int_consts, params, loop_ivars, shape_a, bname_a, strides_a
+            )
+            hb_a = HbmBoundary(
+                tensor_name=bname_a, dtype=dt_a, elem_bits=bits_a,
+                base_bytes=0, bit_strides=build_hbm_bit_strides(shape_a, strides_a, bits_a),
+                valid_shape=shape_a, mutability="output_abi", has_mask=has_mask_a,
+            )
+            atomic_attrs: dict[str, Any] = {
+                "atomic_op": atomic_op,
+                "ptr_param": p_param_a,
+                "ptr_scalar_offset": p_scalar_a,
+                "axis_start_exprs": p_starts_a,
+                "axis_stride_exprs": p_strides_a,
+                "elem_strides": strides_a,
+                "ssa": lhs,
+            }
+            if has_mask_a:
+                attach_raw_mask_attrs(atomic_attrs, rd.operands, mask_idx=2, with_other=False)
+            val_src_a = resolve_source(val_ssa_a)
+            sn_a = add_node(
+                "store", f"store_atomic_{bname_a}",
+                shape=shape_a, dtype=dt_a, elem_bits=bits_a,
+                free_axes=tuple(range(len(shape_a))), hbm_boundary=hb_a,
+                attrs=atomic_attrs,
+            )
+            if val_src_a is not None:
+                edge_shape_a = val_src_a[1] if val_src_a[1] else shape_a
+                add_edge(val_src_a[0], sn_a.id, "in", shape=edge_shape_a, dtype=val_src_a[2], elem_bits=val_src_a[3],
+                         view_matrix=val_src_a[4], view_perm=val_src_a[5], buffer_name=val_src_a[6])
+            ssa_to_node[lhs] = (sn_a.id, shape_a, dt_a, bits_a)
+            continue
+
+        # --- expand_dims + broadcast on non-pointer tensors (including mask/index chains) ---
+        if rd.op == "tt.expand_dims" and rd.operands and "!tt.ptr<" not in rd.type_str:
+            src_ssa = rd.operands[0]
+            src = resolve_source(src_ssa)
+            if src is None:
+                continue
+            am_ax = _RE_AXIS.search(rhs)
+            axis = int(am_ax.group(1)) if am_ax else 0
+            out_p_e = _parse_last_tensor_type(rd.type_str)
+            if out_p_e is not None:
+                out_shape_e, dt_e, bits_e, _ = out_p_e
+            else:
+                out_shape_e = src[1][:axis] + (1,) + src[1][axis:]
+                dt_e, bits_e = src[2], src[3]
+            pending_expand[lhs] = (src_ssa, axis)
+            lazy_expand_defs[lhs] = {
+                "src_ssa": src_ssa,
+                "axis": axis,
+                "shape": out_shape_e,
+                "dt": dt_e,
+                "bits": bits_e,
+                "loop_id": cur_loop_id(),
+                "phase": cur_phase(),
+            }
+            continue
+
+        if rd.op == "tt.broadcast" and rd.operands and "!tt.ptr<" not in rd.type_str:
+            src_ssa = rd.operands[0]
+            arrow_b = rd.type_str.split("->")
+            out_p_b = _parse_tensor_type(arrow_b[-1])
+            if out_p_b is None:
+                continue
+            out_shape_b, dt_b, bits_b, _ = out_p_b
+            ins_ax: int | None = None
+            if src_ssa in pending_expand:
+                src_ssa, ins_ax = pending_expand[src_ssa]
+            src = resolve_source(src_ssa)
+            if src is not None:
+                if ins_ax is not None:
+                    exp_axis = ins_ax
+                elif len(src[1]) == len(out_shape_b):
+                    exp_axis = None
+                elif len(out_shape_b) == len(src[1]) + 1:
+                    exp_axis = None
+                    for ax in range(len(out_shape_b)):
+                        if out_shape_b[:ax] + out_shape_b[ax + 1 :] == src[1]:
+                            exp_axis = ax
+                            break
+                else:
+                    exp_axis = None
+                kept = tuple(ax for ax in range(len(out_shape_b)) if ax != exp_axis) if exp_axis is not None else ()
+                bn = add_node(
+                    "broadcast", f"bcast_{lhs.lstrip('%')}",
+                    shape=out_shape_b, dtype=dt_b, elem_bits=bits_b,
+                    free_axes=kept,
+                    attrs={"src_shape": src[1], "expanded_axis": exp_axis, "ssa": lhs},
+                )
+                add_edge(src[0], bn.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                         view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+                ssa_to_node[lhs] = (bn.id, out_shape_b, dt_b, bits_b)
+            else:
+                lazy_broadcast_defs[lhs] = {
+                    "src_ssa": src_ssa,
+                    "shape": out_shape_b,
+                    "dt": dt_b,
+                    "bits": bits_b,
+                    "axis_hint": ins_ax,
+                    "loop_id": cur_loop_id(),
+                    "phase": cur_phase(),
+                }
+            continue
+
+        # --- Tensor range / comparisons / select (mask dataflow) ---
+        if rd.op == "tt.make_range":
+            parsed_r = _parse_tensor_type(rd.type_str)
+            if parsed_r is not None:
+                shape_r = parsed_r[0]
+                sm = re.search(r"start\s*=\s*(-?\d+)", rhs)
+                em = re.search(r"end\s*=\s*(-?\d+)", rhs)
+                make_range_defs[lhs] = {
+                    "shape": shape_r,
+                    "start": int(sm.group(1)) if sm else 0,
+                    "end": int(em.group(1)) if em else (shape_r[0] if shape_r else 0),
+                    "loop_id": cur_loop_id(),
+                    "phase": cur_phase(),
+                }
+            continue
+
+        if rd.op in ("arith.cmpi", "arith.cmpf"):
+            is_tensor_cmp = "tensor<" in rd.type_str
+            shape_c: tuple[int, ...] = ()
+            shape_ok = True
+            if is_tensor_cmp:
+                parsed_c = _parse_tensor_type(rd.type_str)
+                if parsed_c is None:
+                    shape_ok = False
+                else:
+                    shape_c = parsed_c[0]
+            if shape_ok:
+                pred_m = re.search(r"arith\.cmp[if]\s+([a-z]+)", rhs)
+                predicate = pred_m.group(1) if pred_m else ""
+                resolved_c: list[Any] = []
+                expr_c: list[tuple[str, Any]] = []
+                for op_ssa in rd.operands:
+                    spec = resolve_elem_operand(op_ssa, resolved_c)
+                    if spec is not None:
+                        expr_c.append(spec)
+                if len(expr_c) == len(rd.operands) and resolved_c:
+                    en = add_node(
+                        "elem", f"{rd.op.split('.')[-1]}_{lhs.lstrip('%')}",
+                        shape=shape_c, dtype="bool", elem_bits=1,
+                        free_axes=tuple(range(len(shape_c))),
+                        attrs={
+                            "op": rd.op,
+                            "predicate": predicate,
+                            "ssa": lhs,
+                            "expr_operands": expr_c,
+                        },
+                    )
+                    for src in resolved_c:
+                        add_edge(src[0], en.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                                 view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+                    ssa_to_node[lhs] = (en.id, shape_c, "bool", 1)
+                elif not is_tensor_cmp and len(expr_c) == len(rd.operands):
+                    arg_exprs: list[str] = []
+                    ok_cmp = True
+                    for op_ssa in rd.operands:
+                        ex = scalar_value_expr(op_ssa)
+                        if ex is None:
+                            ok_cmp = False
+                            break
+                        arg_exprs.append(ex)
+                    if ok_cmp:
+                        expr_cmp = _scalar_cmp_expr(predicate, arg_exprs)
+                        if expr_cmp is not None:
+                            scalar_exprs[lhs] = expr_cmp
+            continue
+
+        if rd.op == "arith.select":
+            out_shape_s: tuple[int, ...] = ()
+            if "tensor<" in rd.type_str:
+                out_p = _parse_last_tensor_type(rd.type_str)
+                if out_p is None:
+                    continue
+                out_shape_s, dt_s, bits_s, _ = out_p
+            else:
+                raw_out_s = rd.type_str.strip()
+                if not raw_out_s or "!tt." in raw_out_s or "tensor<" in raw_out_s:
+                    continue
+                dt_s, bits_s = _dtype_bits(raw_out_s.split(",")[-1].strip().split()[0])
+            has_nonuniform_table = any(
+                (dd := raw_defs.get(o)) is not None
+                and dd.op == "arith.constant"
+                and "dense<[" in dd.rhs
+                for o in rd.operands
+            )
+            if not has_nonuniform_table:
+                resolved_s: list[Any] = []
+                expr_s: list[tuple[str, Any]] = []
+                for op_ssa in rd.operands:
+                    spec = resolve_elem_operand(op_ssa, resolved_s)
+                    if spec is not None:
+                        expr_s.append(spec)
+                if len(expr_s) == len(rd.operands) and resolved_s:
+                    en = add_node(
+                        "elem", f"select_{lhs.lstrip('%')}",
+                        shape=out_shape_s, dtype=dt_s, elem_bits=bits_s,
+                        free_axes=tuple(range(len(out_shape_s))),
+                        attrs={"op": "arith.select", "ssa": lhs, "expr_operands": expr_s},
+                    )
+                    for src in resolved_s:
+                        add_edge(src[0], en.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                                 view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+                    ssa_to_node[lhs] = (en.id, out_shape_s, dt_s, bits_s)
+            continue
+
+        if rd.op in (
+            "arith.extsi", "arith.extui", "arith.trunci", "arith.truncf", "arith.extf",
+            "tt.fp_to_fp", "arith.sitofp", "arith.uitofp", "arith.fptosi",
+        ) and "tensor<" in rd.type_str:
+            arrow_c = re.split(r"\s*(?:->|\bto\b)\s*", rd.type_str)
+            out_p_c = _parse_tensor_type(arrow_c[-1])
+            src_c = resolve_source(rd.operands[0]) if rd.operands else None
+            if src_c is not None and out_p_c is not None:
+                out_shape_c, dt_c, bits_c, _ = out_p_c
+                cn_c = add_node(
+                    "cast", f"cast_{lhs.lstrip('%')}",
+                    shape=out_shape_c, dtype=dt_c, elem_bits=bits_c,
+                    free_axes=tuple(range(len(out_shape_c))),
+                    attrs={"op": rd.op, "ssa": lhs},
+                )
+                add_edge(src_c[0], cn_c.id, "in", shape=src_c[1], dtype=src_c[2], elem_bits=src_c[3],
+                         view_matrix=src_c[4], view_perm=src_c[5], buffer_name=src_c[6])
+                ssa_to_node[lhs] = (cn_c.id, out_shape_c, dt_c, bits_c)
+            continue
+
         # --- Skip pure pointer / scalar / index arithmetic ---
         if _is_pointer_or_index_type(rd.type_str):
+            if (
+                rd.op.startswith(("arith.", "math."))
+                and "tensor<" in rd.type_str
+                and "!tt.ptr<" not in rd.type_str
+                and "!tt.tensordesc<" not in rd.type_str
+            ):
+                parsed_l = _parse_tensor_type(rd.type_str)
+                if parsed_l is not None and not parsed_l[3]:
+                    lazy_elem_defs[lhs] = {
+                        "def": rd,
+                        "shape": parsed_l[0],
+                        "dt": parsed_l[1],
+                        "bits": parsed_l[2],
+                        "loop_id": cur_loop_id(),
+                        "phase": cur_phase(),
+                    }
             continue
 
         # --- Zero-copy views folded into Edge.view_matrix (tt.trans & tt.reshape) ---
@@ -1070,36 +2295,6 @@ def extract_ttir_graph(
                     )
                 continue
 
-        # --- expand_dims + broadcast on data tensors ---
-        if rd.op == "tt.expand_dims" and rd.operands:
-            src_ssa = rd.operands[0]
-            if src_ssa in ssa_to_node or src_ssa in view_aliases:
-                am_ax = _RE_AXIS.search(rhs)
-                pending_expand[lhs] = (src_ssa, int(am_ax.group(1)) if am_ax else 0)
-            continue
-
-        if rd.op == "tt.broadcast" and rd.operands:
-            src_ssa = rd.operands[0]
-            arrow = rd.type_str.split("->")
-            out_p = _parse_tensor_type(arrow[-1])
-            ins_ax: int | None = None
-            if src_ssa in pending_expand:
-                src_ssa, ins_ax = pending_expand[src_ssa]
-            src = resolve_source(src_ssa)
-            if src and out_p:
-                out_shape, dt, bits, _ = out_p
-                kept = tuple(ax for ax in range(len(out_shape)) if ax != ins_ax) if ins_ax is not None else ()
-                bn = add_node(
-                    "broadcast", f"bcast_{lhs.lstrip('%')}",
-                    shape=out_shape, dtype=dt, elem_bits=bits,
-                    free_axes=kept,
-                    attrs={"src_shape": src[1], "expanded_axis": ins_ax, "ssa": lhs},
-                )
-                add_edge(src[0], bn.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
-                         view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
-                ssa_to_node[lhs] = (bn.id, out_shape, dt, bits)
-            continue
-
         # --- Matrix multiplication (tt.dot) ---
         if rd.op == "tt.dot" and len(rd.operands) >= 2:
             arrow = rd.type_str.split("->")
@@ -1133,7 +2328,10 @@ def extract_ttir_graph(
             continue
 
         # --- Cast ops ---
-        if rd.op in ("arith.truncf", "arith.extf", "tt.fp_to_fp", "arith.sitofp", "arith.uitofp", "arith.fptosi"):
+        if rd.op in (
+            "arith.truncf", "arith.extf", "tt.fp_to_fp", "arith.sitofp", "arith.uitofp", "arith.fptosi",
+            "arith.extsi", "arith.extui", "arith.trunci",
+        ):
             arrow = re.split(r"\s*(?:->|\bto\b)\s*", rd.type_str)
             out_p = _parse_tensor_type(arrow[-1])
             src = resolve_source(rd.operands[0]) if rd.operands else None
@@ -1148,22 +2346,80 @@ def extract_ttir_graph(
                 add_edge(src[0], cn.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
                          view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
                 ssa_to_node[lhs] = (cn.id, out_shape, dt, bits)
+            elif out_p is None:
+                out_raw_c = arrow[-1].strip()
+                if out_raw_c and "tensor<" not in out_raw_c and "!tt." not in out_raw_c:
+                    dt, bits = _dtype_bits(out_raw_c)
+                    if src is not None and len(src[1]) == 0:
+                        cn = add_node(
+                            "cast", f"cast_{lhs.lstrip('%')}",
+                            shape=(), dtype=dt, elem_bits=bits,
+                            attrs={"op": rd.op, "ssa": lhs},
+                        )
+                        add_edge(src[0], cn.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                                 view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+                        ssa_to_node[lhs] = (cn.id, (), dt, bits)
+                    else:
+                        in_expr = scalar_value_expr(rd.operands[0]) if rd.operands else None
+                        if in_expr is not None:
+                            scalar_exprs[lhs] = _scalar_cast_expr(rd.op, in_expr, dt)
             continue
 
-        # --- Data elementwise ops (arith.* / math.*) ---
-        if rd.op.startswith(("arith.", "math.")):
+        # --- Scalar extern_elementwise (e.g. libdevice __nv_rsqrtf) ---
+        if rd.op == "tt.extern_elementwise" and rd.operands:
+            sym_m = re.search(r'symbol\s*=\s*"([^"]+)"', rhs)
+            mapped_op = _EXTERN_ELEM_OP_MAP.get(sym_m.group(1)) if sym_m else None
+            if mapped_op is not None:
+                resolved_in: list[Any] = []
+                expr_operands: list[tuple[str, Any]] = []
+                for op_ssa in rd.operands:
+                    spec = resolve_elem_operand(op_ssa, resolved_in)
+                    if spec is not None:
+                        expr_operands.append(spec)
+                out_p = _parse_tensor_type(rd.type_str)
+                if out_p is not None and resolved_in:
+                    out_shape, dt, bits, _ = out_p
+                    en = add_node(
+                        "elem", f"{mapped_op.split('.')[-1]}_{lhs.lstrip('%')}",
+                        shape=out_shape, dtype=dt, elem_bits=bits,
+                        free_axes=tuple(range(len(out_shape))),
+                        attrs={"op": mapped_op, "original_op": rd.op, "ssa": lhs, "expr_operands": expr_operands},
+                    )
+                    for src in resolved_in:
+                        add_edge(src[0], en.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                                 view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+                    ssa_to_node[lhs] = (en.id, out_shape, dt, bits)
+                elif out_p is None:
+                    raw_out = rd.type_str.split("->")[-1].strip()
+                    if raw_out and "tensor<" not in raw_out:
+                        dt, bits = _dtype_bits(raw_out)
+                        if resolved_in:
+                            en = add_node(
+                                "elem", f"{mapped_op.split('.')[-1]}_{lhs.lstrip('%')}",
+                                shape=(), dtype=dt, elem_bits=bits,
+                                attrs={"op": mapped_op, "original_op": rd.op, "ssa": lhs, "expr_operands": expr_operands},
+                            )
+                            for src in resolved_in:
+                                add_edge(src[0], en.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                                         view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+                            ssa_to_node[lhs] = (en.id, (), dt, bits)
+                        else:
+                            arg_exprs = [scalar_value_expr(op_ssa) for op_ssa in rd.operands]
+                            if all(x is not None for x in arg_exprs):
+                                expr = _scalar_op_expr(mapped_op, [str(x) for x in arg_exprs])
+                                if expr is not None:
+                                    scalar_exprs[lhs] = expr
+            continue
+
+        # --- Data elementwise ops (arith.* / math.* / tt.clampf) ---
+        if rd.op.startswith(("arith.", "math.")) or rd.op == "tt.clampf":
             out_p = _parse_tensor_type(rd.type_str)
             resolved_in: list[Any] = []
             expr_operands: list[tuple[str, Any]] = []
             for op_ssa in rd.operands:
-                r = resolve_source(op_ssa)
-                if r is not None:
-                    expr_operands.append(("in", len(resolved_in)))
-                    resolved_in.append(r)
-                elif op_ssa in float_consts:
-                    expr_operands.append(("const", float_consts[op_ssa]))
-                elif op_ssa in int_consts:
-                    expr_operands.append(("const", float(int_consts[op_ssa])))
+                spec = resolve_elem_operand(op_ssa, resolved_in)
+                if spec is not None:
+                    expr_operands.append(spec)
             # Filter out constant-only inputs unless paired with live dataflow ops
             if out_p and resolved_in:
                 out_shape, dt, bits, _ = out_p
@@ -1177,6 +2433,39 @@ def extract_ttir_graph(
                     add_edge(src[0], en.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
                              view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
                 ssa_to_node[lhs] = (en.id, out_shape, dt, bits)
+            elif out_p is None:
+                raw_out = rd.type_str.strip()
+                if raw_out and "tensor<" not in raw_out and "!tt." not in raw_out:
+                    if "->" in raw_out:
+                        raw_dt = raw_out.split("->")[-1].strip()
+                    elif " to " in raw_out:
+                        raw_dt = raw_out.split(" to ")[-1].strip()
+                    else:
+                        raw_dt = raw_out.split()[0].split(",")[0]
+                    dt, bits = _dtype_bits(raw_dt)
+                    if resolved_in:
+                        en = add_node(
+                            "elem", f"{rd.op.split('.')[-1]}_{lhs.lstrip('%')}",
+                            shape=(), dtype=dt, elem_bits=bits,
+                            attrs={"op": rd.op, "ssa": lhs, "expr_operands": expr_operands},
+                        )
+                        for src in resolved_in:
+                            add_edge(src[0], en.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
+                                     view_matrix=src[4], view_perm=src[5], buffer_name=src[6])
+                        ssa_to_node[lhs] = (en.id, (), dt, bits)
+                    else:
+                        arg_exprs = []
+                        ok = True
+                        for op_ssa in rd.operands:
+                            e = scalar_value_expr(op_ssa)
+                            if e is None:
+                                ok = False
+                                break
+                            arg_exprs.append(e)
+                        if ok:
+                            expr = _scalar_op_expr(rd.op, arg_exprs)
+                            if expr is not None:
+                                scalar_exprs[lhs] = expr
 
     if fuse_elem_chains:
         nodes, edges = _fuse_pure_elem_chains(nodes, edges)
@@ -1195,6 +2484,7 @@ def extract_ttir_graph(
             "params": params,
             "param_order": param_order,
             "loop_bounds": loop_bounds,
+            "skipped_conditional_blocks": list(skipped_conditional_blocks),
         },
     )
 

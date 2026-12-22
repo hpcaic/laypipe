@@ -489,11 +489,26 @@ def infer_conflicts(
 
     topo = graph.topo_order()
 
+    # Zero-dimensional scalar nodes (scalar loads/reduces/phis/elementwise) carry no distributed
+    # layout; exclude edges touching them from geometric/scope layout inference so they do not
+    # create spurious conflicts or require rank-0 layouts.
+    def _in_edges(nid: int) -> list[Edge]:
+        return [
+            e for e in graph.in_edges(nid)
+            if len(graph.nodes[e.src_op].shape) > 0 and len(graph.nodes[e.dst_op].shape) > 0
+        ]
+
+    def _out_edges(nid: int) -> list[Edge]:
+        return [
+            e for e in graph.out_edges(nid)
+            if len(graph.nodes[e.src_op].shape) > 0 and len(graph.nodes[e.dst_op].shape) > 0
+        ]
+
     def _merge_fwd_inputs(node: Node) -> tuple[Layout | None, list[tuple[int, Layout]]]:
         """Merge incoming fwd layouts at elem/cast/phi (respecting broadcast kept_axes)."""
         full_mapped: list[tuple[int, Layout]] = []
         bcast_mapped: list[tuple[int, Layout, tuple[int, ...]]] = []
-        for e in graph.in_edges(node.id):
+        for e in _in_edges(node.id):
             if e.id in bcast_fwd_info:
                 src_l, kept = bcast_fwd_info[e.id]
                 bcast_mapped.append((e.id, src_l, kept))
@@ -521,20 +536,20 @@ def infer_conflicts(
             if only_in_loop and node.loop_id is None:
                 continue
             if node.kind == "load":
-                if not only_in_loop:
+                if not only_in_loop and len(node.shape) > 0:
                     contig = _contiguous_axis_from_node(node)
                     seed = make_128b_coalesced_layout(
                         node.shape, node.elem_bits, n_warp, contiguous_axis=contig
                     )
-                    for e in graph.out_edges(node.id):
+                    for e in _out_edges(node.id):
                         fwd[e.id] = seed
             elif node.kind in ("wgmma", "mma"):
                 if not only_in_loop:
                     seed = get_hardware_port_layout(node, "acc", node.shape, node.elem_bits, arch, n_warp)
-                    for e in graph.out_edges(node.id):
+                    for e in _out_edges(node.id):
                         fwd[e.id] = seed
             elif node.kind == "reduce":
-                in_es = graph.in_edges(node.id)
+                in_es = _in_edges(node.id)
                 if in_es and in_es[0].id in fwd:
                     in_e = in_es[0]
                     in_lay = apply_view_forward(fwd[in_e.id], in_e.view_matrix)
@@ -542,19 +557,19 @@ def infer_conflicts(
                     proj = project_rows_layout(
                         in_lay, in_shape, node.free_axes, dst_elem_bits=node.elem_bits
                     )
-                    for e in graph.out_edges(node.id):
+                    for e in _out_edges(node.id):
                         fwd[e.id] = proj
             elif node.kind == "broadcast":
-                in_es = graph.in_edges(node.id)
+                in_es = _in_edges(node.id)
                 if in_es and in_es[0].id in fwd:
                     in_e = in_es[0]
                     src_l = apply_view_forward(fwd[in_e.id], in_e.view_matrix)
-                    for e in graph.out_edges(node.id):
+                    for e in _out_edges(node.id):
                         bcast_fwd_info[e.id] = (src_l, node.free_axes)
             elif node.kind in ("elem", "cast", "phi"):
                 merged, mapped = _merge_fwd_inputs(node)
                 if merged is not None:
-                    for e in graph.out_edges(node.id):
+                    for e in _out_edges(node.id):
                         fwd[e.id] = merged
                 elif len(mapped) >= 2:
                     join_stops[node.id] = mapped
@@ -571,7 +586,7 @@ def infer_conflicts(
             if only_in_loop and (node.loop_id is None or node.kind in ("wgmma", "mma", "store")):
                 continue
             if node.kind in ("wgmma", "mma", "store"):
-                for e in graph.in_edges(node.id):
+                for e in _in_edges(node.id):
                     eff_shape = _edge_logical_out_shape(e)
                     req = get_hardware_port_layout(node, e.dst_port, eff_shape, e.elem_bits, arch, n_warp)
                     bwd[e.id] = req
@@ -583,12 +598,12 @@ def infer_conflicts(
                 continue
 
             mapped: list[tuple[int, Layout]] = []
-            for e in graph.out_edges(node.id):
+            for e in _out_edges(node.id):
                 if e.id not in bwd:
                     continue
                 pulled = apply_view_backward(bwd[e.id], e.view_matrix)
                 if node.kind == "cast":
-                    in_es = graph.in_edges(node.id)
+                    in_es = _in_edges(node.id)
                     if in_es:
                         pulled = repack_cast_layout(pulled, in_es[0].elem_bits)
                 mapped.append((e.id, pulled))
@@ -598,7 +613,7 @@ def infer_conflicts(
                 fork_stops[node.id] = mapped
             elif len(uniq) == 1 and node.kind in ("elem", "cast", "phi"):
                 lay = next(iter(uniq))
-                for e in graph.in_edges(node.id):
+                for e in _in_edges(node.id):
                     if only_in_loop:
                         bwd.setdefault(e.id, lay)
                     else:
@@ -617,7 +632,7 @@ def infer_conflicts(
     # 3.1 bwd_bwd (Fork conflicts): geometry fork_stops OR multi-consumer scope total intersection == empty
     fork_candidates: set[int] = set(fork_stops.keys())
     for nid, node in graph.nodes.items():
-        oe = graph.out_edges(nid)
+        oe = _out_edges(nid)
         if len(oe) >= 2:
             total_sc = _port_scopes(arch, node.kind, "out")
             for e in oe:
@@ -627,7 +642,7 @@ def infer_conflicts(
 
     for nid in sorted(fork_candidates):
         node = graph.nodes[nid]
-        oe = graph.out_edges(nid)
+        oe = _out_edges(nid)
         src_sc = _port_scopes(arch, node.kind, "out")
         total_sc = src_sc
         cons_entries: list[tuple[int, Layout | None, frozenset[str]]] = []
@@ -659,14 +674,14 @@ def infer_conflicts(
     #     Only apply join scope checks to true join ops (`elem`, `phi`), NOT multi-port ops (`wgmma`, `mma`)!
     join_candidates: set[int] = set()
     for nid in join_stops:
-        oe = graph.out_edges(nid)
+        oe = _out_edges(nid)
         has_unique_bwd = bool(oe) and any(e.id in bwd for e in oe) and (nid not in fork_stops)
         if not has_unique_bwd:
             join_candidates.add(nid)
     for nid, node in graph.nodes.items():
         if node.kind not in ("elem", "phi"):
             continue
-        ie = graph.in_edges(nid)
+        ie = _in_edges(nid)
         if len(ie) >= 2:
             total_sc = _port_scopes(arch, node.kind, "in")
             for e in ie:
@@ -676,7 +691,7 @@ def infer_conflicts(
 
     for nid in sorted(join_candidates):
         node = graph.nodes[nid]
-        ie = graph.in_edges(nid)
+        ie = _in_edges(nid)
         dst_sc = _port_scopes(arch, node.kind, "in")
         total_sc = dst_sc
         prod_entries: list[tuple[int, Layout | None, frozenset[str]]] = []
@@ -765,7 +780,7 @@ def infer_conflicts(
             for adj_nid in (ce.src_op, ce.dst_op):
                 if not _is_transparent(adj_nid):
                     continue
-                for nb in graph.in_edges(adj_nid) + graph.out_edges(adj_nid):
+                for nb in _in_edges(adj_nid) + _out_edges(adj_nid):
                     if nb.id in geom_edges and nb.id not in visited_e:
                         visited_e.add(nb.id)
                         queue.append(nb.id)
@@ -775,11 +790,11 @@ def infer_conflicts(
         # Sink edges in this component: edges whose dst_op has no outgoing edge inside the component
         sinks = [
             e_i for e_i in comp_sorted
-            if not any(oe.id in comp_set for oe in graph.out_edges(graph.edges[e_i].dst_op))
+            if not any(oe.id in comp_set for oe in _out_edges(graph.edges[e_i].dst_op))
         ]
         sources = [
             e_i for e_i in comp_sorted
-            if not any(ie.id in comp_set for ie in graph.in_edges(graph.edges[e_i].src_op))
+            if not any(ie.id in comp_set for ie in _in_edges(graph.edges[e_i].src_op))
         ]
         if len(sinks) == 1:
             reps = [sinks[0]]
