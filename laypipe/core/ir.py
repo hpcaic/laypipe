@@ -104,6 +104,79 @@ def axis_perm_view_matrix(in_shape: tuple[int, ...], perm: tuple[int, ...]) -> F
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class MmaAtomSpec:
+    """Data-driven hardware MMA atom geometry for GF(2) thread/register layout & 2D warp/wave tiling.
+
+    Covers NVIDIA Hopper WGMMA (`m64nNk16/32`), Ampere/Ada `mma.sync` (`m16n8k16/32`),
+    and AMD CDNA `mfma` (`16x16x16` fp16 / `16x16x32` fp8/int8, wave64) without arch-specific branches.
+    """
+
+    name: str
+    m_atom: int
+    n_atom: int
+    k_bits_atom: int = 256
+    lane_bits: int = 5
+    acc_lane_map: tuple[tuple[str, int], ...] = (("col", 1), ("col", 2), ("row", 0), ("row", 1), ("row", 2))
+    a16_lane_map: tuple[tuple[str, int], ...] = (("col", 1), ("col", 2), ("row", 0), ("row", 1), ("row", 2))
+    a8_lane_map: tuple[tuple[str, int], ...] = (("col", 2), ("col", 3), ("row", 0), ("row", 1), ("row", 2))
+    acc_f0_prefix: tuple[tuple[str, int], ...] = (("col", 0), ("col", 3), ("row", 3))
+    a16_f0_prefix: tuple[tuple[str, int], ...] = (("col", 0), ("col", 3), ("row", 3))
+    a8_f0_prefix: tuple[tuple[str, int], ...] = (("col", 0), ("col", 1), ("row", 3))
+    warp_row_start: int = 4
+    warp_col_start: int = 3
+
+
+NVIDIA_WGMMA_M64N8 = MmaAtomSpec(
+    name="nvidia_wgmma_m64n8",
+    m_atom=16,
+    n_atom=8,
+    k_bits_atom=256,
+    lane_bits=5,
+)
+
+NVIDIA_MMA_M16N8 = MmaAtomSpec(
+    name="nvidia_mma_m16n8",
+    m_atom=16,
+    n_atom=8,
+    k_bits_atom=256,
+    lane_bits=5,
+)
+
+AMD_MFMA_CDNA2_16X16 = MmaAtomSpec(
+    name="amd_mfma_cdna2_16x16",
+    m_atom=16,
+    n_atom=16,
+    k_bits_atom=256,
+    lane_bits=6,
+    acc_lane_map=(("col", 0), ("col", 1), ("col", 2), ("col", 3), ("row", 2), ("row", 3)),
+    a16_lane_map=(("row", 0), ("row", 1), ("row", 2), ("row", 3), ("col", 2), ("col", 3)),
+    # CDNA2 (MI250, gfx90a) INT8 MFMA is 16x16x16 (`v_mfma_i32_16x16x16i8`): 4 int8/lane (col[0..1]), lane[4..5]=col[2..3]
+    a8_lane_map=(("row", 0), ("row", 1), ("row", 2), ("row", 3), ("col", 2), ("col", 3)),
+    acc_f0_prefix=(("row", 0), ("row", 1)),
+    a16_f0_prefix=(("col", 0), ("col", 1)),
+    a8_f0_prefix=(("col", 0), ("col", 1)),
+    warp_row_start=4,
+    warp_col_start=4,
+)
+
+AMD_MFMA_16X16 = MmaAtomSpec(
+    name="amd_mfma_16x16",
+    m_atom=16,
+    n_atom=16,
+    k_bits_atom=256,
+    lane_bits=6,
+    acc_lane_map=(("col", 0), ("col", 1), ("col", 2), ("col", 3), ("row", 2), ("row", 3)),
+    a16_lane_map=(("row", 0), ("row", 1), ("row", 2), ("row", 3), ("col", 2), ("col", 3)),
+    a8_lane_map=(("row", 0), ("row", 1), ("row", 2), ("row", 3), ("col", 3), ("col", 4)),
+    acc_f0_prefix=(("row", 0), ("row", 1)),
+    a16_f0_prefix=(("col", 0), ("col", 1)),
+    a8_f0_prefix=(("col", 0), ("col", 1), ("col", 2)),
+    warp_row_start=4,
+    warp_col_start=4,
+)
+
+
+@dataclass(frozen=True)
 class ArchSpec:
     """Single source of truth for GPU hardware capabilities (no scattered arch if-else)."""
 
@@ -121,6 +194,17 @@ class ArchSpec:
     max_tolerable_spill_bytes: int = 64
     wgmma_mn_major_bits: frozenset[int] = frozenset({16})   # H100 WGMMA supports MN-major SMEM for fp16/bf16, NOT fp8!
     ws_reg_profiles: tuple[tuple[int, int], ...] = ((40, 232), (40, 160), (24, 240))
+    lane_bits: int = 5                                      # log2(warp/wavefront size): 5 (32) NVIDIA, 6 (64) AMD CDNA
+    smem_banks: int = 32                                    # 32 banks x 4B on both NVIDIA SMEM and AMD CDNA LDS
+    supports_ldmatrix: bool = True                          # True on SM80/SM90, False on AMD CDNA (ds_read_b128)
+    supports_2d_warp_grid: bool = False                     # False for Hopper 1D warpgroup; True for Ampere mma.sync / AMD mfma
+    mma_atom: MmaAtomSpec = NVIDIA_MMA_M16N8
+    backend_target: str = "cuda"                            # Compiler backend target ("cuda" | "hip")
+    isa_target: str = "sm_90a"                              # Target ISA flag ("sm_90a" | "sm_80" | "gfx90a" | "gfx942")
+
+    @property
+    def warp_size(self) -> int:
+        return 1 << self.lane_bits
 
 
 def _make_port_scopes(mma_isa: str) -> dict[tuple[str, str], frozenset[str]]:
@@ -183,6 +267,13 @@ H100_SPEC = ArchSpec(
     ldsm_trans_bits=frozenset({16}),
     smem_cap_bytes=227 * 1024,
     smem_2cta_cliff_bytes=116_224,
+    lane_bits=5,
+    smem_banks=32,
+    supports_ldmatrix=True,
+    supports_2d_warp_grid=False,
+    mma_atom=NVIDIA_WGMMA_M64N8,
+    backend_target="cuda",
+    isa_target="sm_90a",
 )
 
 A100_SPEC = ArchSpec(
@@ -195,21 +286,80 @@ A100_SPEC = ArchSpec(
     smem_cap_bytes=163 * 1024,
     smem_2cta_cliff_bytes=83_456,
     ws_reg_profiles=(),
+    lane_bits=5,
+    smem_banks=32,
+    supports_ldmatrix=True,
+    supports_2d_warp_grid=True,
+    mma_atom=NVIDIA_MMA_M16N8,
+    backend_target="cuda",
+    isa_target="sm_80",
+)
+
+MI250_SPEC = ArchSpec(
+    name="MI250_gfx90a",
+    mma_isa="mfma",
+    port_allowed_scopes=_make_port_scopes("mfma"),
+    supports_tma=False,
+    supports_ws=False,
+    ldsm_trans_bits=frozenset(),
+    smem_cap_bytes=64 * 1024,
+    smem_2cta_cliff_bytes=32 * 1024,
+    reg_file_per_sm=512 * 64 * 4,
+    wgmma_mn_major_bits=frozenset(),
+    ws_reg_profiles=(),
+    lane_bits=6,
+    smem_banks=32,
+    supports_ldmatrix=False,
+    supports_2d_warp_grid=True,
+    mma_atom=AMD_MFMA_CDNA2_16X16,
+    backend_target="hip",
+    isa_target="gfx90a",
+)
+
+MI300_SPEC = ArchSpec(
+    name="MI300X_gfx942",
+    mma_isa="mfma",
+    port_allowed_scopes=_make_port_scopes("mfma"),
+    supports_tma=False,
+    supports_ws=False,
+    ldsm_trans_bits=frozenset(),
+    smem_cap_bytes=64 * 1024,
+    smem_2cta_cliff_bytes=32 * 1024,
+    reg_file_per_sm=512 * 64 * 4,
+    wgmma_mn_major_bits=frozenset(),
+    ws_reg_profiles=(),
+    lane_bits=6,
+    smem_banks=32,
+    supports_ldmatrix=False,
+    supports_2d_warp_grid=True,
+    mma_atom=AMD_MFMA_16X16,
+    backend_target="hip",
+    isa_target="gfx942",
 )
 
 
 def detect_arch_spec(arch: str = "auto") -> ArchSpec:
     """Detect active GPU ArchSpec (defaults to H100_SPEC if sm_90+ or unavailable)."""
     a = arch.lower().strip()
-    if a in ("", "auto", "cuda"):
+    if a in ("", "auto", "cuda", "rocm", "hip"):
         try:
             import torch
+            if getattr(torch.version, "hip", None):
+                if torch.cuda.is_available():
+                    gcn = str(getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")).lower()
+                    if "gfx90a" in gcn or "mi250" in gcn:
+                        return MI250_SPEC
+                return MI300_SPEC
             if torch.cuda.is_available():
                 major, _ = torch.cuda.get_device_capability(0)
                 return H100_SPEC if major >= 9 else A100_SPEC
         except Exception:
             pass
-        return H100_SPEC
+        return MI250_SPEC if a in ("rocm", "hip") else H100_SPEC
+    if any(k in a for k in ("mi250", "gfx90a", "cdna2")):
+        return MI250_SPEC
+    if any(k in a for k in ("mi300", "gfx942", "cdna3", "cdna", "amd", "gfx9", "rocm", "hip")):
+        return MI300_SPEC
     if "80" in a or "a100" in a or "ampere" in a:
         return A100_SPEC
     return H100_SPEC
@@ -613,6 +763,7 @@ class LayoutPlan:
     node_pis: dict[int, tuple[F2Matrix, int]] = field(default_factory=dict)
     repacks: tuple[dict[str, Any], ...] = ()
     rewrites: tuple[dict[str, Any], ...] = ()
+    warp_policies: dict[int, tuple[int, int, int]] = field(default_factory=dict)  # gemm_node_id -> (policy_id, m_warp, n_warp)
     native_equivalent: bool = False
 
 

@@ -474,21 +474,25 @@ def eval_bank_conflict_way(
     elem_bits: int,
     *,
     access_bytes: int = 4,
+    smem_banks: int = 32,
 ) -> int:
-    """Exact 32-bank SMEM bank-conflict way (properly ignoring same-word broadcasts).
+    """Exact N-bank SMEM/LDS bank-conflict way (properly ignoring same-word broadcasts).
 
-    - `access_bytes=4` (default): 32-lane single-wavefront 32-bit transaction (`ld.shared.b32`).
-    - `access_bytes=16`: 128-bit vector transaction (`ld.shared.v4` / `ldmatrix`), issued in
-      4 sub-wavefronts of 8 lanes where each lane fetches 4 consecutive 32-bit banks.
+    Supports both 32-lane NVIDIA warps (`n_lane=5`) and 64-lane AMD CDNA wavefronts (`n_lane=6`):
+    - `access_bytes=4` (default): `smem_banks`-lane single-phase 32-bit transaction (`ld.shared.b32` / `ds_read_b32`).
+    - `access_bytes=16`: 128-bit vector transaction (`ld.shared.v4` / `ldmatrix` / `ds_read_b128`), issued in
+      sub-wavefront phases of `smem_banks // 4` lanes (8 lanes for 32 banks) where each lane fetches 4 banks.
     """
     n_slot, n_reg, n_lane, _ = dims
     n_f0 = n_slot + n_reg
     if n_lane == 0:
         return 1
     ebits = max(1, elem_bits)
-    n_lanes = 1 << min(n_lane, 5)
+    banks = max(1, int(smem_banks))
+    bank_mask = banks - 1
+    n_lanes = 1 << n_lane
     words_per_lane = max(1, access_bytes // 4)
-    lanes_per_wave = max(1, min(n_lanes, 32 // words_per_lane))
+    lanes_per_wave = max(1, min(n_lanes, banks // words_per_lane))
 
     worst_way = 1
     for wave_start in range(0, n_lanes, lanes_per_wave):
@@ -499,7 +503,7 @@ def eval_bank_conflict_way(
             base_word = (elem_idx * ebits) >> 5
             for w in range(words_per_lane):
                 word_addr = base_word + w
-                bank = word_addr & 31
+                bank = (word_addr & bank_mask) if (banks & bank_mask) == 0 else (word_addr % banks)
                 words_per_bank.setdefault(bank, set()).add(word_addr)
         way = max((len(ws) for ws in words_per_bank.values()), default=1)
         if way > worst_way:
@@ -516,6 +520,7 @@ def factorize_filtration(
     direction: str = "load",
     smem_addr_mat: F2Matrix | None = None,
     access_bytes: int = 16,
+    smem_banks: int = 32,
 ) -> FiltrationResult | None:
     """Core Function 3 (Law 2): unified HBM<->Reg and SMEM<->Reg 128-bit coalesced load/store + min Warp-SHFL.
 
@@ -599,7 +604,8 @@ def factorize_filtration(
 
     bc_way = (
         eval_bank_conflict_way(
-            matmul_f2(smem_addr_mat, L_mid.M), L_reg.dims, elem_bits, access_bytes=access_bytes
+            matmul_f2(smem_addr_mat, L_mid.M), L_reg.dims, elem_bits,
+            access_bytes=access_bytes, smem_banks=smem_banks,
         )
         if smem_addr_mat is not None
         else 1
@@ -652,6 +658,7 @@ def synthesize_swizzle(
     *,
     tma_restricted: bool = False,
     access_bytes: int = 16,
+    smem_banks: int = 32,
 ) -> tuple[tuple[int, int, int], int]:
     """Core Function 4 (Law 1): jointly choose XOR Swizzle (B, M, S) minimizing total bank conflicts across all read ports."""
     if not read_ports:
@@ -663,7 +670,10 @@ def synthesize_swizzle(
     for sw in candidates:
         S = make_xor_swizzle_f2(num_bits, *sw)
         total_bc = sum(
-            eval_bank_conflict_way(matmul_f2(S, port_phi), port_dims, elem_bits, access_bytes=access_bytes)
+            eval_bank_conflict_way(
+                matmul_f2(S, port_phi), port_dims, elem_bits,
+                access_bytes=access_bytes, smem_banks=smem_banks,
+            )
             for port_phi, port_dims in read_ports
         )
         if total_bc < best_bc:
@@ -699,6 +709,26 @@ def ptx_mma_f0_sort_key(
     ax_bit = (lb - col_nb) if is_row else lb
     n_kvec = max(1, (max(1, 32 // max(1, mma_elem_bits))).bit_length() - 1)
     n_katom = (max(8, 256 // max(1, mma_elem_bits))).bit_length() - 1
+    if role == "mma_b_k_major":
+        # Triton/Gluon DotOperandLayout(1, version=2) in spatial-reduction (N, K) coords:
+        # all K-axis register bits contiguous before N-axis atom/warp bits -> pure 128b ld.shared.v4 + 1-way bank!
+        if not is_row and ax_bit < n_kvec:
+            return (0, ax_bit)
+        if not is_row:
+            return (1, ax_bit)
+        return (2, ax_bit)
+    if role == "mma_b":
+        # Ampere mma.sync B-operand in spatial-reduction (N, K) coords:
+        # [k_vec col bits, remaining k_atom col bits, row_3 (n8->n16), high rows (warp N), high cols (warp K)]
+        if not is_row and ax_bit < n_kvec:
+            return (0, ax_bit)
+        if not is_row and ax_bit < n_katom:
+            return (1, ax_bit)
+        if is_row and ax_bit == 3:
+            return (2, 0)
+        if is_row:
+            return (3, ax_bit)
+        return (4, ax_bit)
     if not is_row and ax_bit < n_kvec:
         return (0, ax_bit)
     if is_row and ax_bit == 3:
@@ -713,6 +743,40 @@ def ptx_mma_f0_sort_key(
     if not is_row:
         return (2, ax_bit)
     return (3, ax_bit)
+
+
+def mma_f0_sort_key(
+    vec: int,
+    col_nb: int,
+    orig_c: int,
+    mma_elem_bits: int,
+    role: str = "wgmma_a",
+    *,
+    mma_isa: str = "wgmma",
+) -> tuple[int, int]:
+    """Cross-architecture intra-thread `F0` register ordering (NVIDIA `wgmma`/`mma.sync` & AMD CDNA `mfma`)."""
+    if mma_isa != "mfma":
+        return ptx_mma_f0_sort_key(vec, col_nb, orig_c, mma_elem_bits, role=role)
+    if vec == 0 or (vec & (vec - 1)) != 0:
+        return (9, orig_c)
+    lb = vec.bit_length() - 1
+    is_row = lb >= col_nb
+    ax_bit = (lb - col_nb) if is_row else lb
+    # AMD CDNA MFMA 16x16 (wave64):
+    # - A / B operands in (spatial, K) coords: contiguous K-block per thread (`k_vec` = 64/eb bits), then high K, then high spatial.
+    # - C accumulator in (M, N) coords: 4 contiguous rows (`row[0..1]`) per thread, then high cols, then high rows.
+    if role in ("wgmma_c", "mma_c"):
+        if is_row and ax_bit < 2:
+            return (0, ax_bit)
+        if not is_row:
+            return (1, ax_bit)
+        return (2, ax_bit)
+    n_kvec = max(1, (max(1, 64 // max(1, mma_elem_bits))).bit_length() - 1)
+    if not is_row and ax_bit < n_kvec:
+        return (0, ax_bit)
+    if not is_row:
+        return (1, ax_bit)
+    return (2, ax_bit)
 
 
 @dataclass(frozen=True)
@@ -735,6 +799,7 @@ def derive_intra_tile_pack_matrix(
     *,
     mma_elem_bits: int | None = None,
     role: str = "wgmma_a",
+    mma_isa: str = "wgmma",
     min_lane_bits: int = 128,
     prefer_lane_bits: int = 256,
 ) -> IntraTilePackSpec | None:
@@ -769,7 +834,9 @@ def derive_intra_tile_pack_matrix(
     if mma_elem_bits is not None:
         strip_f0_cols = sorted(
             strip_f0_cols,
-            key=lambda c: ptx_mma_f0_sort_key(L_target.M.col(c), bw, c, mma_elem_bits, role=role),
+            key=lambda c: mma_f0_sort_key(
+                L_target.M.col(c), bw, c, mma_elem_bits, role=role, mma_isa=mma_isa
+            ),
         )
     strip_f0_vecs = [L_target.M.col(c) for c in strip_f0_cols]
 
@@ -777,6 +844,9 @@ def derive_intra_tile_pack_matrix(
     req_min = max(1, (max(1, min_lane_bits // eb)).bit_length() - 1)
     req_pref = max(req_min, (max(1, prefer_lane_bits // eb)).bit_length() - 1)
     k_cands = [req_pref] if req_pref == req_min else [req_pref, req_min]
+    # Compact tiles (e.g. wave64 256-thread 64x64 uint4 = 64b/thread) fall back to max contiguous >= 32b per thread
+    if len(strip_f0_vecs) < req_min and (1 << len(strip_f0_vecs)) * eb >= 32:
+        k_cands.append(len(strip_f0_vecs))
 
     col_all_mask = (1 << bw) - 1
     for k in k_cands:

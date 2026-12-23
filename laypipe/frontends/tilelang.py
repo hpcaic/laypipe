@@ -628,6 +628,7 @@ def extract_tilelang_graph(
         m_dim = _as_int(args[5], cb.shape[0] if len(cb.shape) >= 2 else -1) or -1
         n_dim = _as_int(args[6], cb.shape[1] if len(cb.shape) >= 2 else -1) or -1
         k_dim = _as_int(args[7], -1) or -1
+        policy = _as_int(args[8], 0) if len(args) > 8 else 0
         clear_accum = bool(_as_int(args[9], 0)) if len(args) > 9 else False
 
         gemm_kind = "wgmma" if arch.mma_isa == "wgmma" else "mma"
@@ -642,6 +643,7 @@ def extract_tilelang_graph(
             attrs={
                 "M": m_dim, "N": n_dim, "K": k_dim,
                 "trans_A": trans_a, "trans_B": trans_b,
+                "policy": policy,
                 "clear_accum": clear_accum,
                 "dst_buffer": cb.name,
             },
@@ -964,7 +966,7 @@ def extract_tilelang_graph(
         attrs={
             "arch": arch.name,
             "num_buffers": len(buffers),
-            "num_warps": max(1, launch_threads // 32),
+            "num_warps": max(1, launch_threads // arch.warp_size),
             "folded_copies": tuple(folded_copies),
         },
     )

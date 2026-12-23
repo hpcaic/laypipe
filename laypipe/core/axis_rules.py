@@ -412,7 +412,8 @@ def apply_axis_equivariance(
                 else:
                     n_warp_chk = _cta_warp_bits(graph, arch)
                     ct_acc = _mma_rowcol_layout(
-                        (op.shape[1], op.shape[0]), op.elem_bits, n_warp_chk, is_fp8_wgmma_a=False
+                        (op.shape[1], op.shape[0]), op.elem_bits, n_warp_chk,
+                        is_fp8_wgmma_a=False, arch=arch, port="acc",
                     )
                     ct_in_orig = apply_view_backward(ct_acc, V_c_t)
                     ld_op_chk = apply_view_backward(L_d, edge.view_matrix) if edge is not None else L_d

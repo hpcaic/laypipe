@@ -23,16 +23,6 @@ from laypipe.runtime.repack import (
 build_f2_shared_linear_bases = f2_matrix_to_shared_linear_bases
 
 
-def make_w8a16_128b_repacker(*, transpose: bool = True) -> Callable[[Any], Any]:
-    """Backward-compatible wrapper delegating directly to general GF(2) `derive_intra_tile_pack_matrix`."""
-    L = _mma_rowcol_layout((16, 64), 16, 2, is_fp8_wgmma_a=False)
-    spec = derive_intra_tile_pack_matrix(L, (16, 64), src_elem_bits=8, mma_elem_bits=16)
-    assert spec is not None
-    return make_f2_2d_repacker(
-        spec.P_strip.rows, 0, tile_shape=spec.strip_shape, pre_transpose=transpose, elem_bits=8,
-    )
-
-
 def build_w8a16_128b_shared_linear_bases(n_tile: int, k_tile: int) -> list[list[int]]:
     """Backward-compatible wrapper delegating directly to general GF(2) `derive_intra_tile_pack_matrix`."""
     if n_tile < 16 or k_tile < 64 or (n_tile & (n_tile - 1)) != 0 or (k_tile & (k_tile - 1)) != 0:
@@ -125,5 +115,4 @@ __all__ = [
     "make_f2_2d_repacker",
     "make_f2_axis_repacker",
     "make_transpose_repacker",
-    "make_w8a16_128b_repacker",
 ]

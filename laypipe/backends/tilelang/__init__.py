@@ -5,6 +5,7 @@ from laypipe.backends.tilelang.driver import (
     TileLangOptimizedKernel,
     extract_graph,
     lower_and_compile,
+    tune_tilelang_kernel,
 )
 from laypipe.backends.tilelang.lower import (
     f2_perm_2d_to_tir_expr,
@@ -15,7 +16,6 @@ from laypipe.backends.tilelang.lower import (
     lower_tilelang_layout_plan,
     make_f2_2d_repacker,
     make_f2_axis_repacker,
-    make_intra_tile_128b_w8a16_repacker,
 )
 
 from laypipe.backends.tilelang.pipeline_lower import lower_tilelang_pipeline_plan
@@ -34,5 +34,5 @@ __all__ = [
     "lower_tilelang_pipeline_plan",
     "make_f2_2d_repacker",
     "make_f2_axis_repacker",
-    "make_intra_tile_128b_w8a16_repacker",
+    "tune_tilelang_kernel",
 ]

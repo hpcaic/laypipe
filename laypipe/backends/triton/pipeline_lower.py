@@ -769,8 +769,184 @@ def emit_ws_prep_offload_kernel(ctx: _LowerContext, func_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# 4. Ampere SM80 1-Group Emitter (`cp.async` + `mma_v2` + `SwizzledSharedLayout`)
+# ---------------------------------------------------------------------------
+
+_AMPERE_GLUON_HEADER: tuple[str, ...] = (
+    "import triton.experimental.gluon as gluon",
+    "import triton.experimental.gluon.language as gl",
+    "from triton.experimental.gluon.language.nvidia import ampere",
+    "from triton.experimental.gluon.language.nvidia.ampere import async_copy",
+    "",
+)
+
+
+def _emit_ampere_cp_async_issue(
+    ctx: _LowerContext,
+    lb: _LoadBufPlan,
+    slot_expr: str,
+    iter_idx_expr: str | None,
+    ind: str,
+) -> list[str]:
+    from laypipe.backends.triton.lower import _subst_ivar
+
+    if iter_idx_expr is not None:
+        k_e = _k_expr(ctx, iter_idx_expr)
+        c0 = _subst_ivar(lb.phys_coords[0], ctx.loop_ivar, k_e)
+        c1 = _subst_ivar(lb.phys_coords[1], ctx.loop_ivar, k_e)
+        b_off = _subst_ivar(lb.batch_offset, ctx.loop_ivar, k_e)
+    else:
+        c0, c1, b_off = lb.phys_coords[0], lb.phys_coords[1], lb.batch_offset
+
+    base_ptr = f"({lb.param_name} + ({b_off}))" if b_off != "0" else lb.param_name
+    r_e = f"(({c0}) + _ld_r_{lb.node_id})" if c0 != "0" else f"_ld_r_{lb.node_id}"
+    c_e = f"(({c1}) + _ld_c_{lb.node_id})" if c1 != "0" else f"_ld_c_{lb.node_id}"
+    ptrs = f"{base_ptr} + {r_e}[:, None] * _lp_s0_{lb.param_name} + {c_e}[None, :] * _lp_s1_{lb.param_name}"
+    if lb.has_mask:
+        mask = f"({r_e}[:, None] < _lp_d0_{lb.param_name}) & ({c_e}[None, :] < _lp_d1_{lb.param_name})"
+        return [f"{ind}async_copy.async_copy_global_to_shared({slot_expr}, {ptrs}, mask={mask})"]
+    return [f"{ind}async_copy.async_copy_global_to_shared({slot_expr}, {ptrs})"]
+
+
+def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
+    """Emit Ampere SM80 1-Group `@gluon.jit` kernel using `ampere.async_copy` + `ampere.mma_v2` (zero TMA/Hopper)."""
+    from laypipe.backends.triton.lower import (
+        _ampere_blocked_layout_expr,
+        _emit_epilogue,
+        _emit_inloop_compute_body,
+        _emit_phi_inits,
+        _emit_prologue_1d,
+        _emit_scratch_allocs,
+        _gl_dtype,
+    )
+
+    S = max(1, int(ctx.pipeline_plan.num_stages))
+    loads = sorted(ctx.inloop_loads.values(), key=lambda lb: lb.first_use_rank)
+    pro_loads = list(ctx.prologue_2d_loads.values())
+
+    extra_ptr_params = [
+        f"_lp_{field}_{p}"
+        for p in ctx.pointer_params
+        for field in ("s0", "s1", "d0", "d1")
+    ]
+    all_params = list(ctx.runtime_params) + extra_ptr_params
+
+    lines: list[str] = list(_AMPERE_GLUON_HEADER)
+    lines.append("@gluon.jit")
+    lines.append(f"def {func_name}({', '.join(all_params)}):")
+    ind = "    "
+    for lname, lexpr in ctx.layout_defs:
+        lines.append(f"{ind}{lname}: gl.constexpr = {lexpr}")
+
+    pro_lines, pro_vars = _emit_prologue_1d(ctx, ind)
+    lines.extend(pro_lines)
+
+    # Pre-declare coalesced BlockedLayout & tile index ranges for every 2D pointer load
+    for lb in pro_loads + loads:
+        bh, bw = int(lb.phys_shape[0]), int(lb.phys_shape[1])
+        blk_v = f"_ld_blk_{lb.node_id}"
+        lines.append(f"{ind}{blk_v}: gl.constexpr = {_ampere_blocked_layout_expr((bh, bw), lb.elem_bits, ctx.num_warps)}")
+        lines.append(f"{ind}_ld_r_{lb.node_id} = gl.arange(0, {bh}, layout=gl.SliceLayout(1, {blk_v}))")
+        lines.append(f"{ind}_ld_c_{lb.node_id} = gl.arange(0, {bw}, layout=gl.SliceLayout(0, {blk_v}))")
+
+    # 2D prologue cp.async loads (e.g. `Q` in FlashAttention)
+    pro2d_slots: dict[int, str] = {}
+    if pro_loads:
+        for lb in pro_loads:
+            lines.append(f"{ind}_pro_sl_{lb.node_id}: gl.constexpr = {lb.smem_layout_expr}")
+            lines.append(
+                f"{ind}_pro_smem_{lb.node_id} = gl.allocate_shared_memory("
+                f"{_gl_dtype(lb.dtype)}, [{lb.phys_shape[0]}, {lb.phys_shape[1]}], _pro_sl_{lb.node_id})"
+            )
+            lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_pro_smem_{lb.node_id}", None, ind))
+            pro2d_slots[lb.node_id] = f"_pro_smem_{lb.node_id}"
+        lines.append(f"{ind}async_copy.commit_group()")
+        lines.append(f"{ind}async_copy.wait_group(0)")
+        lines.append(f"{ind}gl.barrier()")
+
+    # In-loop SMEM ring buffers
+    for lb in loads:
+        lines.append(f"{ind}_sl_{lb.node_id}: gl.constexpr = {lb.smem_layout_expr}")
+        lines.append(
+            f"{ind}_smem_{lb.node_id} = gl.allocate_shared_memory("
+            f"{_gl_dtype(lb.dtype)}, [{S}, {lb.phys_shape[0]}, {lb.phys_shape[1]}], _sl_{lb.node_id})"
+        )
+    lines.extend(_emit_scratch_allocs(ctx, ind))
+    lines.append(_emit_num_iters(ctx, ind))
+
+    # Prologue prefetch `S - 1` stages; wait for slot 0 + CTA barrier so slot 0 is visible to all warps
+    if S >= 2 and loads:
+        lines.append(f"{ind}for _p in gl.static_range({S - 1}):")
+        lines.append(f"{ind}    if _p < _num_iters:")
+        for lb in loads:
+            lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(_p)", "_p", ind + "        "))
+        lines.append(f"{ind}    async_copy.commit_group()")
+        lines.append(f"{ind}async_copy.wait_group({S - 2})")
+        lines.append(f"{ind}gl.barrier()")
+
+    lines.extend(_emit_phi_inits(ctx, pro_vars, ind))
+
+    if S >= 2:
+        lines.append(f"{ind}_cs = 0")
+        lines.append(f"{ind}_ns = {S - 1}")
+
+    lines.append(f"{ind}for _ki in range(_num_iters):")
+    bi = ind + "    "
+    slot_map: dict[int, str] = dict(pro2d_slots)
+    if S == 1:
+        if loads:
+            for lb in loads:
+                lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(0)", "_ki", bi))
+            lines.append(f"{bi}async_copy.commit_group()")
+            lines.append(f"{bi}async_copy.wait_group(0)")
+            lines.append(f"{bi}gl.barrier()")
+        for lb in loads:
+            slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(0)"
+    else:
+        if loads:
+            lines.append(f"{bi}_nxt = _ki + {S - 1}")
+            lines.append(f"{bi}if _nxt < _num_iters:")
+            for lb in loads:
+                lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(_ns)", "_nxt", bi + "    "))
+            lines.append(f"{bi}    async_copy.commit_group()")
+        for lb in loads:
+            slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
+
+    body_lines, val_of = _emit_inloop_compute_body(
+        ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=slot_map, is_async_wgmma=False,
+    )
+    lines.extend(body_lines)
+
+    for p in ctx.phis.values():
+        if p.back_edge is not None:
+            lines.append(f"{bi}{p.var_name} = {val_of[p.back_edge.src_op]}")
+
+    if loads:
+        if S >= 2:
+            lines.append(f"{bi}if _nxt < _num_iters:")
+            lines.append(f"{bi}    async_copy.wait_group({S - 2})")
+            lines.append(f"{bi}else:")
+            lines.append(f"{bi}    async_copy.wait_group(0)")
+        lines.append(f"{bi}gl.barrier()")
+    if S >= 2:
+        lines.extend([
+            f"{bi}_cs = _cs + 1",
+            f"{bi}if _cs == {S}:",
+            f"{bi}    _cs = 0",
+            f"{bi}_ns = _ns + 1",
+            f"{bi}if _ns == {S}:",
+            f"{bi}    _ns = 0",
+        ])
+
+    phi_vars = {pid: p.var_name for pid, p in ctx.phis.items()}
+    lines.extend(_emit_epilogue(ctx, phi_vars, pro_vars, ind))
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
     "emit_1group_kernel",
+    "emit_ampere_1group_kernel",
     "emit_ws_consumer_kernel",
     "emit_ws_prep_offload_kernel",
 ]

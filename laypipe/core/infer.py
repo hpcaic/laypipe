@@ -21,12 +21,14 @@ from laypipe.core.f2_core import (
     from_cols_f2,
 )
 from laypipe.core.ir import (
+    A100_SPEC,
     ArchSpec,
     Edge,
     F2Matrix,
     Graph,
     H100_SPEC,
     Layout,
+    NVIDIA_WGMMA_M64N8,
     Node,
 )
 
@@ -150,9 +152,245 @@ def _build_layout_from_bit_assignment(
 
 
 def _cta_warp_bits(graph: Graph, arch: ArchSpec) -> int:
-    """Consistent CTA warp bit width (2 bits = 4 warps = 1 Hopper WG by default)."""
+    """Consistent CTA warp/wavefront bit width (default 4 warps = 1 Hopper WG)."""
     nw = int(graph.attrs.get("num_warps", 4 if arch.mma_isa == "wgmma" else 4))
     return max(1, (max(1, nw) - 1).bit_length())
+
+
+# ---------------------------------------------------------------------------
+# 2b. Cross-Architecture 2D Warp/Wavefront Grid Partition & Fan-Out Model
+# ---------------------------------------------------------------------------
+
+_POLICY_NAME_TO_ID = {"square": 0, "full_row": 1, "fullrow": 1, "full_col": 2, "fullcol": 2}
+_POLICY_ID_TO_NAME = {0: "Square", 1: "FullRow", 2: "FullCol"}
+
+
+def compute_warp_partition(
+    m_dim: int,
+    n_dim: int,
+    num_warps: int,
+    arch: ArchSpec = A100_SPEC,
+    *,
+    policy: int | str = 0,
+) -> tuple[int, int] | None:
+    """Compute exact 2D `(m_warp, n_warp)` CTA warp/wavefront partition for any `ArchSpec`.
+
+    - On 1D warpgroup architectures (`supports_2d_warp_grid=False`, e.g. Hopper WGMMA): returns `(num_warps, 1)`.
+    - On 2D warp/wave architectures (Ampere `mma.sync` 16x8, AMD CDNA `mfma` 16x16): matches
+      Square (`0`), FullRow (`1`), and FullCol (`2`) partition rules using `arch.mma_atom.(m_atom, n_atom)`.
+    """
+    if num_warps <= 0:
+        return None
+    k_m = max(1, int(arch.mma_atom.m_atom))
+    k_n = max(1, int(arch.mma_atom.n_atom))
+    if not arch.supports_2d_warp_grid:
+        return (num_warps, 1) if (m_dim % (num_warps * k_m) == 0 and n_dim % k_n == 0) else None
+    if m_dim % k_m != 0 or n_dim % k_n != 0:
+        return None
+    pol_id = _POLICY_NAME_TO_ID.get(policy.lower(), 0) if isinstance(policy, str) else int(policy)
+
+    def _valid(mw: int, nw: int) -> bool:
+        return mw * nw == num_warps and m_dim % (mw * k_m) == 0 and n_dim % (nw * k_n) == 0
+
+    if pol_id == 1:  # FullRow
+        for mw in range(num_warps, 0, -1):
+            if num_warps % mw == 0 and _valid(mw, num_warps // mw):
+                return mw, num_warps // mw
+        return None
+    if pol_id == 2:  # FullCol
+        for nw in range(num_warps, 0, -1):
+            if num_warps % nw == 0 and _valid(num_warps // nw, nw):
+                return num_warps // nw, nw
+        return None
+    # Square (pol_id == 0)
+    ideal = float(m_dim) / float(n_dim) if n_dim > 0 else 1.0
+    best: tuple[int, int] | None = None
+    best_bal = float("inf")
+    for mw in range(1, num_warps + 1):
+        if num_warps % mw != 0:
+            continue
+        nw = num_warps // mw
+        if not _valid(mw, nw):
+            continue
+        m_pw = float(m_dim) / float(mw * k_m)
+        n_pw = float(n_dim) / float(nw * k_n)
+        bal = abs(m_pw / n_pw - ideal)
+        if bal < best_bal:
+            best_bal = bal
+            best = (mw, nw)
+    return best
+
+
+def enumerate_warp_grid_policies(
+    m_dim: int,
+    n_dim: int,
+    num_warps: int,
+    arch: ArchSpec = A100_SPEC,
+) -> list[tuple[int, str, int, int]]:
+    """Return distinct valid `(policy_id, policy_name, m_warp, n_warp)` choices for a GEMM tile."""
+    if not arch.supports_2d_warp_grid:
+        part = compute_warp_partition(m_dim, n_dim, num_warps, arch, policy=1)
+        return [(1, "FullRow", part[0], part[1])] if part is not None else []
+    out: list[tuple[int, str, int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for pid in (0, 1, 2):
+        part = compute_warp_partition(m_dim, n_dim, num_warps, arch, policy=pid)
+        if part is not None and part not in seen:
+            seen.add(part)
+            out.append((pid, _POLICY_ID_TO_NAME[pid], part[0], part[1]))
+    return out
+
+
+def warp_grid_smem_fanout(m_warp: int, n_warp: int, port: str) -> int:
+    """Exact cross-warp SMEM/LDS read fan-out multiplier (`lhs` replicated `n_warp`x, `rhs` replicated `m_warp`x)."""
+    if port == "lhs":
+        return max(1, int(n_warp))
+    if port == "rhs":
+        return max(1, int(m_warp))
+    return 1
+
+
+def select_graph_warp_policies(
+    graph: Graph,
+    contracts: dict[int, Any],
+    arch: ArchSpec,
+    *,
+    rewrites: tuple[dict[str, Any], ...] = (),
+    repacks: tuple[dict[str, Any], ...] = (),
+) -> dict[int, tuple[int, int, int]]:
+    """Analytically select 2D `(policy_id, m_warp, n_warp)` per GEMM node on `supports_2d_warp_grid` arches.
+
+    Returns `{}` when `not arch.supports_2d_warp_grid` (leaving H100 WGMMA 100% invariant).
+    Rules (purely from graph topology & fan-out):
+      1. `paired_contraction_k` or row-wise `reduce(dim=1)` consumer -> `FullRow (1)` (`n_warp == 1`, zero cross-warp reduce).
+      2. Register-side `mma.rhs` dequant (`elem`/`cast` or `PrepackHBM` feeding `mma.rhs` in reg) -> `FullCol (2)` (`m_warp == 1`, 1x weight dequant).
+      3. Sibling GEMMs sharing a downstream `elem` fusion (e.g. partial-prepack SwiGLU) inherit matching `FullCol`/`FullRow`.
+      4. Otherwise preserve explicit node `policy` attr (`Square (0)` by default).
+    """
+    if not arch.supports_2d_warp_grid:
+        return {}
+    num_warps = int(graph.attrs.get("num_warps", 4))
+    pk_ops = {int(rw["op_id"]) for rw in rewrites if rw.get("kind") == "paired_contraction_k" and "op_id" in rw}
+    repack_loads = {int(rp["load_node"]) for rp in repacks if rp.get("load_node") is not None}
+
+    def _has_row_reduce_consumer(gemm_id: int) -> bool:
+        stack = [gemm_id]
+        seen: set[int] = set()
+        while stack:
+            u = stack.pop()
+            if u in seen:
+                continue
+            seen.add(u)
+            for oe in graph.out_edges(u):
+                dn = graph.nodes[oe.dst_op]
+                if dn.kind == "reduce" and dn.attrs.get("dim", 1) == 1:
+                    return True
+                if dn.kind in ("elem", "cast"):
+                    stack.append(dn.id)
+        return False
+
+    def _downstream_reg_mma_lhs_targets(gemm_id: int) -> set[int]:
+        """Return downstream `mma`/`wgmma` IDs whose `lhs` consumes `gemm_id` in registers."""
+        targets: set[int] = set()
+        stack = [gemm_id]
+        seen: set[int] = set()
+        while stack:
+            u = stack.pop()
+            if u in seen:
+                continue
+            seen.add(u)
+            for oe in graph.out_edges(u):
+                c = contracts.get(oe.id)
+                if c is not None and c.scope != "reg":
+                    continue
+                dn = graph.nodes[oe.dst_op]
+                if dn.kind in ("mma", "wgmma") and oe.dst_port == "lhs":
+                    targets.add(dn.id)
+                elif dn.kind in ("elem", "cast"):
+                    stack.append(dn.id)
+        return targets
+
+    def _has_reg_rhs_dequant(gemm_id: int) -> bool:
+        rhs_es = [e for e in graph.in_edges(gemm_id) if e.dst_port == "rhs"]
+        if not rhs_es:
+            return False
+        re = rhs_es[0]
+        c = contracts.get(re.id)
+        if c is not None and c.scope != "reg":
+            return False
+        src = graph.nodes[re.src_op]
+        if src.kind not in ("elem", "cast"):
+            return False
+        # Trace upward through elem/cast to check for sub-16-bit weight load or PrepackHBM
+        stack = [src.id]
+        seen: set[int] = set()
+        while stack:
+            u = stack.pop()
+            if u in seen:
+                continue
+            seen.add(u)
+            for ie in graph.in_edges(u):
+                sn = graph.nodes[ie.src_op]
+                if sn.kind == "load" and (sn.id in repack_loads or sn.elem_bits < re.elem_bits):
+                    return True
+                if sn.kind in ("elem", "cast"):
+                    stack.append(sn.id)
+        return False
+
+    raw_pol: dict[int, int] = {}
+    gemm_nodes = [n for n in graph.nodes.values() if n.kind in ("mma", "wgmma") and len(n.shape) == 2]
+    chained_fullrow_ops: set[int] = set()
+    for gn in gemm_nodes:
+        tgts = _downstream_reg_mma_lhs_targets(gn.id)
+        if tgts:
+            chained_fullrow_ops.add(gn.id)
+            chained_fullrow_ops.update(tgts)
+    for gn in gemm_nodes:
+        if gn.id in pk_ops or gn.id in chained_fullrow_ops or _has_row_reduce_consumer(gn.id):
+            raw_pol[gn.id] = 1  # FullRow
+        elif _has_reg_rhs_dequant(gn.id):
+            raw_pol[gn.id] = 2  # FullCol
+        else:
+            raw_pol[gn.id] = int(gn.attrs.get("policy", 0))
+
+    # Propagate FullCol / FullRow across sibling GEMMs whose outputs fuse in a shared downstream `elem`
+    # (e.g. partial-prepack SwiGLU `silu(Cg_f) * Cu_f`) so accumulator warp layouts remain identical!
+    gemm_consumers: dict[int, set[int]] = {}
+    for gn in gemm_nodes:
+        stack = [gn.id]
+        seen: set[int] = set()
+        while stack:
+            u = stack.pop()
+            if u in seen:
+                continue
+            seen.add(u)
+            for oe in graph.out_edges(u):
+                dn = graph.nodes[oe.dst_op]
+                if dn.kind in ("elem", "cast"):
+                    gemm_consumers.setdefault(dn.id, set()).add(gn.id)
+                    stack.append(dn.id)
+    for gset in gemm_consumers.values():
+        if len(gset) < 2:
+            continue
+        if any(raw_pol.get(gid) == 2 for gid in gset):
+            for gid in gset:
+                if raw_pol.get(gid, 0) == 0:
+                    raw_pol[gid] = 2
+        elif any(raw_pol.get(gid) == 1 for gid in gset):
+            for gid in gset:
+                if raw_pol.get(gid, 0) == 0:
+                    raw_pol[gid] = 1
+
+    policies: dict[int, tuple[int, int, int]] = {}
+    for gn in gemm_nodes:
+        pid = raw_pol[gn.id]
+        part = compute_warp_partition(int(gn.shape[0]), int(gn.shape[1]), num_warps, arch, policy=pid)
+        if part is None and pid != 0:
+            pid = 0
+            part = compute_warp_partition(int(gn.shape[0]), int(gn.shape[1]), num_warps, arch, policy=0)
+        if part is not None:
+            policies[gn.id] = (pid, part[0], part[1])
+    return policies
 
 
 def make_128b_coalesced_layout(
@@ -161,12 +399,13 @@ def make_128b_coalesced_layout(
     n_warp: int = 2,
     *,
     contiguous_axis: int | None = None,
+    n_lane: int = 5,
 ) -> Layout:
     """Soft seed for Load / hard anchor for Store: 128-bit coalesced full-bandwidth geometric layout."""
     atom_shape, repeat = factor_shape_pow2(shape)
     slices = _axis_bit_slices(atom_shape)
     total_log = sum(nb for _, nb in slices)
-    n_lane = 5
+    n_lane = max(1, int(n_lane))
     n_slot_target = min(_slot_bits_for_dtype(elem_bits), total_log)
 
     # Order logical bits starting from physically contiguous axis (default innermost dim = ndim - 1)
@@ -187,13 +426,11 @@ def make_128b_coalesced_layout(
     for _ in range(n_slot_target):
         slot_bits.append(avail.pop(0) if avail else -1)
 
-    # 2. Reserve low V_reg for rest of 128-bit vector word
+    # 2. Reserve low V_reg for rest of 128-bit vector word without starving V_lane or V_warp
     low_reg_count = max(0, vec_bits - len(slot_bits))
     low_reg_bits: list[int] = []
     for _ in range(low_reg_count):
         if len(avail) > n_lane + n_warp:
-            low_reg_bits.append(avail.pop(0))
-        elif avail and len(avail) > n_lane:
             low_reg_bits.append(avail.pop(0))
 
     # 3. Assign 5 V_lane bits (32 threads coalesce along contiguous dimension!)
@@ -219,26 +456,21 @@ def _mma_rowcol_layout(
     n_warp: int,
     *,
     is_fp8_wgmma_a: bool = False,
+    arch: ArchSpec | None = None,
+    port: str = "lhs",
+    warp_split: tuple[int, int] | None = None,
 ) -> Layout:
-    """Real NVIDIA WGMMA / mma.sync 2D fragment thread layout (M rows x N/K cols).
+    """Data-driven hardware MMA 2D fragment thread layout across NVIDIA WGMMA, Ampere `mma.sync`, and AMD `mfma`.
 
-    Acc (fp32) & FP16 WGMMA-RS A-operand (m64nNk16):
-      - col bit 0 -> F0[0] (V_reg[0] in fp32, packed into V_slot[0] in fp16)
-      - col bits 1, 2 -> V_lane[0, 1] (lane % 4)
-      - row bits 0, 1, 2 -> V_lane[2, 3, 4] (lane // 4)
-      - col bit 3 -> F0[1] (next 8-col half; in fp8 cast this lands in V_slot[1]!)
-      - row bit 3 -> next V_reg (second 8 rows of 16-row tile)
-      - row bits 4.. -> V_warp (4 warps x 16 rows = 64 rows per WG)
-      - remaining col/row bits -> remaining V_reg
-    FP8 WGMMA-RS A-operand (m64nNk32):
-      - col bits 0, 1 -> V_slot[0, 1] (4 contiguous FP8 tokens per 32-bit reg!)
-      - col bits 2, 3 -> V_lane[0, 1] (lane % 4 x 4 tokens = 16 tokens)
-      - row bits 0, 1, 2 -> V_lane[2, 3, 4]
-      - row bit 3 -> V_reg[0]
-      - row bits 4.. -> V_warp
+    Driven by `arch.mma_atom` (`NVIDIA_WGMMA_M64N8`, `NVIDIA_MMA_M16N8`, `AMD_MFMA_16X16`):
+    - When `warp_split is None` (Hopper 1D warpgroup & default inference): assigns all `n_warp` bits
+      to spatial row bits starting at `atom.warp_row_start` (bit-for-bit identical to original H100 behavior).
+    - When `warp_split = (mw_bits, nw_bits)` (2D warp/wavefront grid): places `block_i` in low `mw_bits`
+      and `block_j` in high `nw_bits` of `V_warp`, with orthogonal replication bits in `ker(M)` (`-1`).
     """
+    atom = arch.mma_atom if arch is not None else NVIDIA_WGMMA_M64N8
     if len(shape) != 2:
-        return make_128b_coalesced_layout(shape, elem_bits, n_warp)
+        return make_128b_coalesced_layout(shape, elem_bits, n_warp, n_lane=atom.lane_bits)
 
     atom_shape, repeat = factor_shape_pow2(shape)
     slices = _axis_bit_slices(atom_shape)
@@ -256,43 +488,54 @@ def _mma_rowcol_layout(
             return pool[idx]
         return -1
 
+    def take_spec(ax_name: str, idx: int) -> int:
+        return take(row_all if ax_name == "row" else col_all, idx)
+
     n_slot = min(_slot_bits_for_dtype(elem_bits), total_log)
     f0_ordered: list[int] = []
     lane_bits: list[int] = []
     warp_bits: list[int] = []
 
-    if is_fp8_wgmma_a and elem_bits == 8 and col_nb >= 4 and row_nb >= 3:
-        # Hopper FP8 WGMMA-RS A-operand (m64nNk32): 4 contiguous tokens in V_slot[0,1], lane%4 on bits 2,3
-        f0_ordered.append(take(col_all, 0))
-        f0_ordered.append(take(col_all, 1))
-        lane_bits = [
-            take(col_all, 2), take(col_all, 3),
-            take(row_all, 0), take(row_all, 1), take(row_all, 2),
-        ]
-        # row bit 3 in V_reg[0]
-        r3 = take(row_all, 3)
-        if r3 != -1:
-            f0_ordered.append(r3)
-        for w in range(n_warp):
-            warp_bits.append(take(row_all, 4 + w))
+    if port == "acc":
+        lane_recipe = atom.acc_lane_map
+        f0_recipe = atom.acc_f0_prefix
+    elif is_fp8_wgmma_a and elem_bits == 8 and col_nb >= 4 and row_nb >= 3:
+        lane_recipe = atom.a8_lane_map
+        f0_recipe = atom.a8_f0_prefix
     else:
-        # Standard NVIDIA MMA Acc (fp32) & FP16/BF16 WGMMA-RS A-operand (m64nNk16)
-        c0 = take(col_all, 0)
-        if c0 != -1:
-            f0_ordered.append(c0)
-        lane_bits = [
-            take(col_all, 1), take(col_all, 2),
-            take(row_all, 0), take(row_all, 1), take(row_all, 2),
-        ]
-        # col bit 3 sits at F0[1] (identical for fp32 acc, fp16 A, and fp32->fp8 cast output!)
-        c3 = take(col_all, 3)
-        if c3 != -1:
-            f0_ordered.append(c3)
-        r3 = take(row_all, 3)
-        if r3 != -1:
-            f0_ordered.append(r3)
+        lane_recipe = atom.a16_lane_map
+        f0_recipe = atom.a16_f0_prefix
+
+    for ax_name, idx in f0_recipe:
+        b = take_spec(ax_name, idx)
+        if b != -1:
+            f0_ordered.append(b)
+    for ax_name, idx in lane_recipe:
+        lane_bits.append(take_spec(ax_name, idx))
+
+    if warp_split is None:
         for w in range(n_warp):
-            warp_bits.append(take(row_all, 4 + w))
+            warp_bits.append(take(row_all, atom.warp_row_start + w))
+    else:
+        mw_bits, nw_bits = int(warp_split[0]), int(warp_split[1])
+        if port == "acc":
+            m_base = max(atom.warp_row_start, row_nb - mw_bits)
+            n_base = max(atom.warp_col_start, col_nb - nw_bits)
+            m_w = [take(row_all, m_base + i) for i in range(mw_bits)]
+            n_w = [take(col_all, n_base + j) for j in range(nw_bits)]
+            warp_bits = m_w + n_w
+        elif port == "rhs":
+            # Spatial-reduction `(N, K)` coordinates: row = N (distributed across `nw_bits`), col = K, replicated `mw_bits`x
+            n_base = max(atom.warp_col_start, row_nb - nw_bits)
+            m_w = [-1] * mw_bits
+            n_w = [take(row_all, n_base + j) for j in range(nw_bits)]
+            warp_bits = m_w + n_w
+        else:
+            # `lhs` `(M, K)`: row = M (distributed across `mw_bits`), col = K, replicated `nw_bits`x
+            m_base = max(atom.warp_row_start, row_nb - mw_bits)
+            m_w = [take(row_all, m_base + i) for i in range(mw_bits)]
+            n_w = [-1] * nw_bits
+            warp_bits = m_w + n_w
 
     # Append any remaining unassigned col then row bits into V_reg
     for b in col_all + row_all:
@@ -310,6 +553,39 @@ def _mma_rowcol_layout(
     )
 
 
+def get_mma_operand_reg_layout(
+    shape: tuple[int, int],
+    elem_bits: int,
+    arch: ArchSpec,
+    *,
+    role: str = "mma_a",
+    m_warp: int | None = None,
+    n_warp: int | None = None,
+) -> Layout:
+    """Return exact 2D-warp/wavefront GF(2) register `Layout` for `mma_a`/`mma_b`/`mma_c` on any `ArchSpec`.
+
+    For `mma_b`, `shape` is in spatial-reduction `(N, K)` coordinates (matching `derive_intra_tile_pack_matrix`).
+    """
+    mw = max(1, int(m_warp)) if m_warp is not None else 4
+    nw = max(1, int(n_warp)) if n_warp is not None else 1
+    mw_bits = (mw - 1).bit_length()
+    nw_bits = (nw - 1).bit_length()
+    total_w = mw_bits + nw_bits
+    if role in ("mma_c", "wgmma_c", "acc"):
+        port = "acc"
+        is_8b = False
+    elif role in ("mma_b", "rhs"):
+        port = "rhs"
+        is_8b = (elem_bits == 8 and arch.mma_isa in ("wgmma", "mma.sync", "mfma"))
+    else:
+        port = "lhs"
+        is_8b = (elem_bits == 8 and arch.mma_isa in ("wgmma", "mma.sync", "mfma"))
+    wsplit = (mw_bits, nw_bits) if arch.supports_2d_warp_grid else None
+    return _mma_rowcol_layout(
+        shape, elem_bits, total_w, is_fp8_wgmma_a=is_8b, arch=arch, port=port, warp_split=wsplit
+    )
+
+
 def get_hardware_port_layout(
     node: Node,
     port: str,
@@ -321,24 +597,31 @@ def get_hardware_port_layout(
     """Return exact pure-geometric hardware layout for MMA/WGMMA/Store hard anchor ports."""
     if node.kind == "store":
         contig_ax = _contiguous_axis_from_node(node, edge_shape)
-        return make_128b_coalesced_layout(edge_shape, edge_elem_bits, n_warp, contiguous_axis=contig_ax)
+        return make_128b_coalesced_layout(
+            edge_shape, edge_elem_bits, n_warp, contiguous_axis=contig_ax, n_lane=arch.lane_bits
+        )
 
     if node.kind in ("wgmma", "mma"):
         if port == "acc":
-            return _mma_rowcol_layout(node.shape, node.elem_bits, n_warp, is_fp8_wgmma_a=False)
+            return _mma_rowcol_layout(
+                node.shape, node.elem_bits, n_warp, is_fp8_wgmma_a=False, arch=arch, port="acc"
+            )
         if port == "lhs":
             # LHS logical shape after edge view is (M, K)
             return _mma_rowcol_layout(
                 edge_shape, edge_elem_bits, n_warp,
-                is_fp8_wgmma_a=(edge_elem_bits == 8 and arch.mma_isa == "wgmma"),
+                is_fp8_wgmma_a=(edge_elem_bits == 8 and arch.mma_isa in ("wgmma", "mma.sync", "mfma")),
+                arch=arch, port="lhs",
             )
         if port == "rhs":
             # Canonical K-major B-operand layout: dim 0 (K) is contiguous in B[K, N]!
             # Pulling back through transpose_B=True gives dim 1 contiguous; without transpose gives dim 0 contiguous ->
             # cleanly exposes MLA's bwd_bwd fan-out conflict on shared KV/C!
-            return make_128b_coalesced_layout(edge_shape, edge_elem_bits, n_warp, contiguous_axis=0)
+            return make_128b_coalesced_layout(
+                edge_shape, edge_elem_bits, n_warp, contiguous_axis=0, n_lane=arch.lane_bits
+            )
 
-    return make_128b_coalesced_layout(edge_shape, edge_elem_bits, n_warp)
+    return make_128b_coalesced_layout(edge_shape, edge_elem_bits, n_warp, n_lane=arch.lane_bits)
 
 
 def repack_cast_layout(lay: Layout, dst_elem_bits: int) -> Layout:
@@ -524,7 +807,7 @@ def infer_conflicts(
                 if not only_in_loop:
                     contig = _contiguous_axis_from_node(node)
                     seed = make_128b_coalesced_layout(
-                        node.shape, node.elem_bits, n_warp, contiguous_axis=contig
+                        node.shape, node.elem_bits, n_warp, contiguous_axis=contig, n_lane=arch.lane_bits
                     )
                     for e in graph.out_edges(node.id):
                         fwd[e.id] = seed

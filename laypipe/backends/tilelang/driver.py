@@ -21,6 +21,7 @@ from laypipe.backends.tilelang.lower import (
     lower_tilelang_layout_plan,
 )
 from laypipe.backends.tilelang.pipeline_lower import lower_tilelang_pipeline_plan
+from laypipe.core.compose import solve_graph_layouts
 from laypipe.core.ir import (
     ArchSpec,
     Graph,
@@ -30,6 +31,7 @@ from laypipe.core.ir import (
     PtxasLedger,
     detect_arch_spec,
 )
+from laypipe.core.tuner import TuneResult, ptxas_guided_tune
 from laypipe.frontends.tilelang import extract_tilelang_graph
 from laypipe.runtime.cache import (
     CachedCompiledEntry,
@@ -37,7 +39,7 @@ from laypipe.runtime.cache import (
     expand_tile_space,
     make_dispatch_key,
 )
-from laypipe.runtime.ptxas import estimate_cta_per_sm, parse_ptx_and_log
+from laypipe.runtime.ptxas import estimate_cta_per_sm, parse_amdgcn_and_log, parse_ptx_and_log
 
 
 @dataclass
@@ -67,6 +69,46 @@ def extract_graph(
         static_weights=static_weights,
         arch=spec,
         normalize=normalize,
+    )
+
+
+def _extract_tilelang_hip_ledger(
+    compiled: Any,
+    hip_src: str,
+    dyn_smem: int,
+    threads: int,
+    arch: ArchSpec,
+    *,
+    extract_isa: bool = False,
+) -> PtxasLedger:
+    """AMD ROCm/HIP telemetry hook (`MI250` gfx90a / `MI300` gfx942) mapping AMDGCN ISA & metadata -> `PtxasLedger`.
+
+    Extensible hook for ROCm backends: tries TileLang's ISA/hsaco export if exposed, otherwise falls back
+    to `hip_src` static counts + `dyn_smem`, always computing CDNA occupancy via `estimate_cta_per_sm`.
+    """
+    isa_text = ""
+    if extract_isa:
+        for attr in ("_get_amdgcn", "get_amdgcn", "_get_asm"):
+            fn = getattr(compiled, attr, None)
+            if callable(fn):
+                try:
+                    isa_text = str(fn())
+                    break
+                except Exception:
+                    pass
+    base = parse_amdgcn_and_log(
+        isa_text=isa_text or hip_src,
+        metadata_log=isa_text,
+        vgprs=(getattr(compiled, "n_regs", None) or None),
+        lds_bytes=None if isa_text else dyn_smem,
+        threads_per_block=threads,
+        arch=arch,
+    )
+    total_lds = max(dyn_smem, base.smem_bytes)
+    return replace(
+        base,
+        smem_bytes=total_lds,
+        cta_per_sm=estimate_cta_per_sm(base.regs_per_thread, total_lds, threads, arch),
     )
 
 
@@ -127,6 +169,11 @@ def _extract_tilelang_ledger(
         if mt:
             threads = int(mt.group(1))
 
+    if arch.backend_target == "hip":
+        return _extract_tilelang_hip_ledger(
+            compiled, cuda_src, dyn_smem, threads, arch, extract_isa=extract_ptx
+        )
+
     ptx_text = ""
     ptxas_log = ""
     if extract_ptx and hasattr(compiled, "_get_ptx"):
@@ -135,7 +182,9 @@ def _extract_tilelang_ledger(
         except Exception:
             ptx_text = ""
         if ptx_text:
-            arch_flag = "sm_90a" if ("90" in arch.name or "h100" in arch.name.lower()) else "sm_80"
+            arch_flag = arch.isa_target if arch.isa_target.startswith("sm_") else (
+                "sm_90a" if ("90" in arch.name or "h100" in arch.name.lower()) else "sm_80"
+            )
             fd, ptx_path = tempfile.mkstemp(prefix="lp_", suffix=".ptx")
             os.close(fd)
             cubin_path = ptx_path + ".cubin"
@@ -197,7 +246,7 @@ def _extract_tilelang_ledger(
     return ledger
 
 
-_IR_COMPILE_CACHE: dict[tuple[str, tuple[tuple[str, Any], ...], bool], tuple[Any, str, PtxasLedger]] = {}
+_IR_COMPILE_CACHE: dict[tuple[str, str, str, tuple[tuple[str, Any], ...], bool], tuple[Any, str, PtxasLedger]] = {}
 
 
 def lower_and_compile(
@@ -244,19 +293,14 @@ def lower_and_compile(
     # Step 2: Apply fine-grained PipelinePlan lowering (1-Group tl_pipeline_stage/order OR 2-Group T.WSSchedule)
     has_g2r = has_inloop_global_to_frag_copy(target_func)
     eff_pipe = plan.pipeline
-    if has_g2r and eff_pipe.warp_specialize:
-        eff_pipe = PipelinePlan(
-            groups=eff_pipe.groups, stages=eff_pipe.stages, orders=eff_pipe.orders,
-            versions=eff_pipe.versions, sync_edges=(),
-            num_stages=eff_pipe.num_stages, num_warps=eff_pipe.num_warps,
-            warp_specialize=False,
-        )
+    if (has_g2r or not spec.supports_ws) and eff_pipe.warp_specialize:
+        eff_pipe = replace(eff_pipe, sync_edges=(), warp_specialize=False)
     target_func, used_ws_sched = lower_tilelang_pipeline_plan(
-        target_func, eff_pipe, reg_profile=plan.reg_profile
+        target_func, eff_pipe, reg_profile=plan.reg_profile, arch=spec
     )
 
     # Step 3: Configure deterministic TileLang pass_configs matching P
-    if has_g2r:
+    if has_g2r or not spec.supports_ws:
         cfg["tl.disable_warp_specialized"] = True
     elif not eff_pipe.warp_specialize and eff_pipe.num_groups == 1:
         cfg.setdefault("tl.disable_warp_specialized", True)
@@ -266,12 +310,13 @@ def lower_and_compile(
     ir_str = str(target_func.script(show_meta=True)) + f"\n// ws={not cfg.get('tl.disable_warp_specialized', False)}\n"
     ir_sha = hashlib.sha256(ir_str.encode("utf-8")).hexdigest()
 
-    cache_key = (ir_sha, tuple(sorted((str(k), repr(v)) for k, v in cfg.items())), bool(extract_ptx))
+    compile_target = spec.backend_target
+    cache_key = (spec.name, compile_target, ir_sha, tuple(sorted((str(k), repr(v)) for k, v in cfg.items())), bool(extract_ptx))
     cached = _IR_COMPILE_CACHE.get(cache_key)
     if cached is not None:
         compiled, cuda_src, ledger = cached
     else:
-        compiled = tilelang.compile(target_func, target="cuda", pass_configs=cfg)
+        compiled = tilelang.compile(target_func, target=compile_target, pass_configs=cfg)
         cuda_src = ""
         if hasattr(compiled, "get_kernel_source"):
             try:
@@ -288,6 +333,163 @@ def lower_and_compile(
         cuda_source=cuda_src,
         ledger=ledger,
         repack_fns=repack_fns,
+    )
+
+
+def _bench_cuda_ms(fn: Callable[[], Any], *, warmup: int = 8, rep: int = 30) -> float:
+    import torch
+
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    st = torch.cuda.Event(enable_timing=True)
+    ed = torch.cuda.Event(enable_timing=True)
+    st.record()
+    for _ in range(rep):
+        fn()
+    ed.record()
+    torch.cuda.synchronize()
+    return float(st.elapsed_time(ed)) / float(rep)
+
+
+def _substitute_tilelang_repacks(
+    prim_func: Any,
+    args: tuple[Any, ...],
+    repack_fns: dict[str, Callable[[Any], Any]],
+    prepacked: dict[str, Any] | None = None,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Map `repack_fns` (by buffer_map name or param name) onto positional TileLang call args."""
+    exec_args = list(args)
+    out_prepacked: dict[str, Any] = dict(prepacked or {})
+    if not repack_fns:
+        return exec_args, out_prepacked
+    for idx, p in enumerate(prim_func.params):
+        if idx >= len(exec_args):
+            break
+        bname = str(prim_func.buffer_map[p].name) if p in prim_func.buffer_map else str(p.name)
+        key_name = bname if bname in repack_fns else (str(p.name) if str(p.name) in repack_fns else None)
+        if key_name is not None:
+            if key_name not in out_prepacked:
+                out_prepacked[key_name] = repack_fns[key_name](exec_args[idx])
+            exec_args[idx] = out_prepacked[key_name]
+    return exec_args, out_prepacked
+
+
+def tune_tilelang_kernel(
+    prim_func_or_factory: Any,
+    sample_args: tuple[Any, ...],
+    factory_kwargs: dict[str, Any] | None = None,
+    *,
+    tile_space: dict[str, list[int]] | None = None,
+    static_weights: tuple[str, ...] = (),
+    reuse_R: float = float("inf"),
+    arch: ArchSpec | None = None,
+    max_stages: int = 4,
+    include_native: bool = True,
+    include_ws_profiles: bool = True,
+    per_bucket: int = 3,
+    max_measure: int = 12,
+    verify_fn: Callable[[Any, dict[str, Any]], float] | None = None,
+    pass_configs: dict[str, Any] | None = None,
+    extract_ptx: bool = True,
+    bench_warmup: int = 8,
+    bench_rep: int = 30,
+) -> TuneResult:
+    """End-to-end LayPipe `ptxas`-First joint tuning directly on a TileLang `@T.prim_func` or kernel factory!
+
+    Mirrors `laypipe.backends.triton.tune_triton_kernel` 1-to-1 using the exact same DSL-agnostic
+    core pipeline (`solve_graph_layouts -> build_conditional_joint_pool -> stratified_shortlist -> ptxas_guided_tune`).
+    """
+    import torch
+
+    spec = arch or detect_arch_spec()
+    base_kw = dict(factory_kwargs or {})
+    is_pf = hasattr(prim_func_or_factory, "buffer_map") and hasattr(prim_func_or_factory, "body")
+    tile_cfgs = [{}] if is_pf else expand_tile_space(tile_space or {})
+
+    pf_by_tile: dict[tuple[tuple[str, int], ...], Any] = {}
+    graph_by_tile: dict[tuple[tuple[str, int], ...], tuple[Graph, list[LayoutPlan]]] = {}
+
+    for tdict in tile_cfgs:
+        tkey = tuple(sorted(tdict.items()))
+        pf = prim_func_or_factory if is_pf else prim_func_or_factory(**{**base_kw, **tdict})
+        g = extract_graph(pf, static_weights=static_weights, arch=spec)
+        _, lplans = solve_graph_layouts(g, spec)
+        g2s_plans = [
+            lp for lp in lplans
+            if all(
+                not (
+                    c.loop_depth > 0
+                    and c.scope == "reg"
+                    and (
+                        g.nodes[g.edges[eid].src_op].kind == "load"
+                        or "g2r" in c.call_action
+                        or "ldg" in c.call_action
+                        or "prepack_hbm_reg" in c.call_action
+                    )
+                )
+                for eid, c in lp.contracts.items()
+            )
+        ]
+        pf_by_tile[tkey] = pf
+        graph_by_tile[tkey] = (g, g2s_plans if g2s_plans else lplans)
+
+    def _compile_cb(jp: JointPlan) -> tuple[TileLangCompiledArtifact, PtxasLedger, str]:
+        tkey = tuple(sorted(jp.tile.items()))
+        pf_cur = pf_by_tile[tkey]
+        g_cur = graph_by_tile[tkey][0]
+        art = lower_and_compile(
+            pf_cur,
+            jp,
+            graph=g_cur,
+            static_weights=static_weights,
+            arch=spec,
+            pass_configs=pass_configs,
+            extract_ptx=extract_ptx,
+        )
+        return art, art.ledger, art.ir_sha256
+
+    def _bench_cb(art: TileLangCompiledArtifact, jp: JointPlan) -> tuple[float, float, float, bool]:
+        tkey = tuple(sorted(jp.tile.items()))
+        pf_cur = pf_by_tile[tkey]
+        t_prep_ms = 0.0
+        prepacked: dict[str, Any] = {}
+        if art.repack_fns:
+            torch.cuda.synchronize()
+            st = torch.cuda.Event(enable_timing=True)
+            ed = torch.cuda.Event(enable_timing=True)
+            st.record()
+            exec_args, prepacked = _substitute_tilelang_repacks(pf_cur, sample_args, art.repack_fns)
+            ed.record()
+            torch.cuda.synchronize()
+            t_prep_ms = float(st.elapsed_time(ed))
+        else:
+            exec_args = list(sample_args)
+
+        max_err = 0.0
+        if verify_fn is not None:
+            art.kernel(*exec_args)
+            torch.cuda.synchronize()
+            max_err = float(verify_fn(art.kernel, prepacked))
+
+        t_call_ms = _bench_cuda_ms(
+            lambda: art.kernel(*exec_args),
+            warmup=bench_warmup,
+            rep=bench_rep,
+        )
+        return t_call_ms, t_prep_ms, max_err, True
+
+    return ptxas_guided_tune(
+        graph_by_tile,
+        compile_fn=_compile_cb,
+        bench_fn=_bench_cb,
+        arch=spec,
+        reuse_R=None if reuse_R == float("inf") else reuse_R,
+        budget=max_measure,
+        max_stages=max_stages,
+        per_bucket=per_bucket,
+        include_native=include_native,
+        include_ws_profiles=include_ws_profiles,
     )
 
 
@@ -314,6 +516,7 @@ class TileLangOptimizedKernel:
         self.planner = planner
         self.last_graph: Graph | None = None
         self.last_artifact: TileLangCompiledArtifact | None = None
+        self.last_tune_result: TuneResult | None = None
         self._is_prim_func = hasattr(fn, "buffer_map") and hasattr(fn, "body")
         self._kernel_id = getattr(fn, "__qualname__", getattr(fn, "__name__", "tilelang_kernel"))
         self.__name__ = getattr(fn, "__name__", "tilelang_kernel")
@@ -333,6 +536,80 @@ class TileLangOptimizedKernel:
         g = extract_graph(pf, static_weights=self.static_weights, arch=self.arch, normalize=normalize)
         self.last_graph = g
         return g
+
+    def lower_and_compile(
+        self,
+        plan: JointPlan,
+        *,
+        factory_kwargs: dict[str, Any] | None = None,
+        graph: Graph | None = None,
+        pass_configs: dict[str, Any] | None = None,
+        extract_ptx: bool = False,
+    ) -> TileLangCompiledArtifact:
+        """Lower and compile a specific `JointPlan` (symmetric with `TritonOptimizedKernel.lower_and_compile`)."""
+        kw = dict(factory_kwargs or {})
+        if not self._is_prim_func and plan.tile:
+            kw.update(plan.tile)
+        pf = self.instantiate_prim_func(kw)
+        art = lower_and_compile(
+            pf,
+            plan,
+            graph=graph,
+            static_weights=self.static_weights,
+            arch=self.arch,
+            pass_configs=pass_configs,
+            extract_ptx=extract_ptx,
+        )
+        self.last_artifact = art
+        return art
+
+    def tune(
+        self,
+        sample_args: tuple[Any, ...],
+        factory_kwargs: dict[str, Any] | None = None,
+        *,
+        reuse_R: float | None = None,
+        **kwargs: Any,
+    ) -> TuneResult:
+        """Run `ptxas`-First joint tuning and cache the winning artifact (symmetric with `TritonOptimizedKernel.tune`)."""
+        base_kw = dict(factory_kwargs or {})
+        eff_r = (float(self.reuse_R) if self.reuse_R is not None else float("inf")) if reuse_R is None else float(reuse_R)
+        res = tune_tilelang_kernel(
+            self.fn,
+            sample_args,
+            base_kw,
+            tile_space=kwargs.pop("tile_space", self.tile_space or None),
+            static_weights=kwargs.pop("static_weights", self.static_weights),
+            reuse_R=eff_r,
+            arch=self.arch,
+            **kwargs,
+        )
+        self.last_tune_result = res
+        if res.best is not None and res.best.artifact is not None:
+            best_art: TileLangCompiledArtifact = res.best.artifact
+            self.last_artifact = best_art
+            arg_specs = tuple(
+                (tuple(a.shape), str(a.dtype)) if hasattr(a, "shape") and hasattr(a, "dtype") else (type(a).__name__, str(a))
+                for a in sample_args
+            )
+            key = make_dispatch_key(
+                self._kernel_id, self.arch.name, self.reuse_R,
+                (arg_specs, tuple(sorted((k, str(v)) for k, v in base_kw.items()))),
+            )
+            entry = CachedCompiledEntry(
+                plan_tag=best_art.plan.tag or best_art.plan.layout.tag,
+                compiled_kernel=best_art.kernel,
+                ir_sha256=best_art.ir_sha256,
+                repack_fns=best_art.repack_fns,
+                metadata={"tile": best_art.plan.tile, "arch": self.arch.name},
+            )
+            self.cache.put(key, entry)
+        return res
+
+    @property
+    def native(self) -> Any:
+        """Direct handle to the unmodified original TileLang PrimFunc or kernel factory."""
+        return self.fn
 
     def compile_and_cache(
         self,

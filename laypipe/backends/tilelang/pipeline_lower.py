@@ -685,9 +685,16 @@ def lower_tilelang_pipeline_plan(
     pipeline: PipelinePlan,
     *,
     reg_profile: tuple[int, int] | None = None,
+    arch: Any | None = None,
 ) -> tuple[Any, bool]:
     """Lower `pipeline` onto `prim_func`. Returns `(new_prim_func, used_explicit_ws_schedule)`."""
-    if not pipeline.warp_specialize:
+    arch_no_ws = arch is not None and (not getattr(arch, "supports_ws", True))
+    if (not pipeline.warp_specialize) or arch_no_ws:
+        # On non-WS architectures (e.g. Ampere SM80), at s >= 3 TileLang's native PipelinePlanning
+        # emits full S-stage in-flight cp.async prefetch + per-buffer early release, beating uniform
+        # stage [0, S-1] by 3-8%, while s == 2 keeps compact 1G lowering to minimize reg pressure/spills.
+        if arch_no_ws and pipeline.num_stages >= 3:
+            return _rewrite_num_stages(prim_func, pipeline.num_stages), False
         return _lower_1group_pipeline(prim_func, pipeline), False
 
     if pipeline.sync_edges or reg_profile is not None or pipeline.prep_mode != "consumer":

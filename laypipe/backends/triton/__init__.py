@@ -20,7 +20,6 @@ from laypipe.backends.triton.repack import (
     make_f2_2d_repacker,
     make_f2_axis_repacker,
     make_transpose_repacker,
-    make_w8a16_128b_repacker,
 )
 
 __all__ = [
@@ -38,6 +37,5 @@ __all__ = [
     "make_f2_2d_repacker",
     "make_f2_axis_repacker",
     "make_transpose_repacker",
-    "make_w8a16_128b_repacker",
     "tune_triton_kernel",
 ]

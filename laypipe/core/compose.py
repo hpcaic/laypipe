@@ -14,7 +14,7 @@ import itertools
 from typing import Any
 
 from laypipe.core.f2_core import apply_view_backward, synthesize_swizzle
-from laypipe.core.infer import Conflict, _port_scopes, infer_conflicts
+from laypipe.core.infer import Conflict, _port_scopes, infer_conflicts, select_graph_warp_policies
 from laypipe.core.ir import (
     ArchSpec,
     CarrierContract,
@@ -54,23 +54,38 @@ def _is_ws_ready_plan(plan: Any) -> bool:
     )
 
 
+def _has_opt_rewrite_or_prepack(plan: Any) -> bool:
+    """Return True iff `plan` uses an algebraic rewrite or offline PrepackHBM."""
+    return bool(
+        getattr(plan, "rewrites", ())
+        or getattr(plan, "repacks", ())
+        or any(c.prep_action for c in plan.contracts.values())
+    )
+
+
 def _balanced_cap(plans: list[Any], max_keep: int) -> list[Any]:
-    """Cap sorted Pareto plans without allowing 0-SMEM G2R plans to starve WS-ready (full-G2S/TMA) plans."""
+    """Cap sorted Pareto plans without starving WS-ready algebraic/PrepackHBM plans behind G2R or local SHFL."""
     if len(plans) <= max_keep:
         return plans
-    ws_ready = [p for p in plans if _is_ws_ready_plan(p)]
-    g2r_only = [p for p in plans if not _is_ws_ready_plan(p)]
-    if not ws_ready or not g2r_only:
+    buckets = [
+        [p for p in plans if _is_ws_ready_plan(p) and _has_opt_rewrite_or_prepack(p)],
+        [p for p in plans if _is_ws_ready_plan(p) and not _has_opt_rewrite_or_prepack(p)],
+        [p for p in plans if not _is_ws_ready_plan(p)],
+    ]
+    non_empty = [b for b in buckets if b]
+    if len(non_empty) <= 1:
         return plans[:max_keep]
     picked: list[Any] = []
-    i = j = 0
-    while len(picked) < max_keep and (i < len(ws_ready) or j < len(g2r_only)):
-        if i < len(ws_ready):
-            picked.append(ws_ready[i])
-            i += 1
-        if len(picked) < max_keep and j < len(g2r_only):
-            picked.append(g2r_only[j])
-            j += 1
+    idxs = [0] * len(non_empty)
+    while len(picked) < max_keep:
+        progressed = False
+        for bi, b in enumerate(non_empty):
+            if idxs[bi] < len(b) and len(picked) < max_keep:
+                picked.append(b[idxs[bi]])
+                idxs[bi] += 1
+                progressed = True
+        if not progressed:
+            break
     picked.sort(key=resource_key)
     return picked
 
@@ -489,6 +504,13 @@ def materialize_unconflicted_edges(
             if c.call_action.startswith("dual_"):
                 suffixes.append(f"E{eid}:{c.scope}")
         tag = base_plan.tag + (f"|{','.join(suffixes)}" if suffixes else "")
+        wpols = (
+            select_graph_warp_policies(
+                graph, full_contracts, arch, rewrites=base_plan.rewrites, repacks=base_plan.repacks
+            )
+            if arch.supports_2d_warp_grid
+            else {}
+        )
         out.append(
             LayoutPlan(
                 tag=tag,
@@ -497,6 +519,7 @@ def materialize_unconflicted_edges(
                 node_pis=dict(base_plan.node_pis),
                 repacks=base_plan.repacks,
                 rewrites=base_plan.rewrites,
+                warp_policies=wpols,
                 native_equivalent=False,
             )
         )

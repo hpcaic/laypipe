@@ -99,13 +99,14 @@ def _parse_tensor_type(tstr: str) -> tuple[tuple[int, ...], str, int, bool] | No
 
 
 def _is_pointer_or_index_type(tstr: str) -> bool:
-    if "!tt.ptr<" in tstr or "!tt.tensordesc<" in tstr:
+    out_tstr = re.split(r"\s*(?:->|\bto\b)\s*", tstr)[-1]
+    if "!tt.ptr<" in out_tstr or "!tt.tensordesc<" in out_tstr:
         return True
-    parsed = _parse_tensor_type(tstr)
+    parsed = _parse_tensor_type(out_tstr)
     if parsed is not None:
         _, dt, _, is_ptr = parsed
         return is_ptr or dt in ("int32", "int64", "bool")
-    return tstr.strip() in ("i1", "i32", "i64", "index")
+    return out_tstr.strip() in ("i1", "i32", "i64", "index")
 
 
 # ---------------------------------------------------------------------------
@@ -358,6 +359,144 @@ def _trace_1d_ptr_base_offset(
             return a
         return f"({a} + {b})"
     return "0"
+
+
+def _trace_2d_ptr_coords(
+    ptr_ssa: str,
+    raw_defs: dict[str, _RawDef],
+    int_consts: dict[str, int],
+    params: dict[str, str],
+    loop_ivars: dict[str, str],
+) -> tuple[str, str, str]:
+    """Recover symbolic `(coord0_expr, coord1_expr, batch_offset_expr)` from a 2D TTIR pointer expression.
+
+    Handles arbitrary pointer arithmetic of the form:
+      `base_ptr + batch_off + (coord0 + arange(0, H))[:, None] * stride0 + (coord1 + arange(0, W))[None, :] * stride1`
+    so non-TMA backends (e.g. Ampere `cp.async` Gluon) can emit exact coalesced pointer loads/stores.
+    """
+    ax_memo: dict[str, frozenset[int]] = {}
+
+    def _axes_of(ssa: str, depth: int = 0) -> frozenset[int]:
+        if ssa in ax_memo or depth > 32:
+            return ax_memo.get(ssa, frozenset())
+        d = raw_defs.get(ssa)
+        if d is None:
+            res: frozenset[int] = frozenset()
+        elif d.op == "tt.make_range":
+            res = frozenset({0})
+        elif d.op == "tt.expand_dims" and d.operands:
+            sub = _axes_of(d.operands[0], depth + 1)
+            am = _RE_AXIS.search(d.rhs)
+            ins_ax = int(am.group(1)) if am else 0
+            res = frozenset((ax + 1 if ax >= ins_ax else ax) for ax in sub)
+        elif d.op == "tt.broadcast" and d.operands:
+            res = _axes_of(d.operands[0], depth + 1)
+        elif d.op == "tt.splat":
+            res = frozenset()
+        elif d.op == "tt.trans" and d.operands:
+            sub = _axes_of(d.operands[0], depth + 1)
+            om = _RE_ORDER.search(d.rhs)
+            if om:
+                perm = [int(x.strip()) for x in om.group(1).split(",")]
+                inv = {src_ax: out_ax for out_ax, src_ax in enumerate(perm)}
+                res = frozenset(inv[ax] for ax in sub if ax in inv)
+            else:
+                res = sub
+        elif d.op in ("arith.addi", "arith.subi", "arith.muli", "tt.addptr") and len(d.operands) >= 2:
+            res = _axes_of(d.operands[0], depth + 1) | _axes_of(d.operands[1], depth + 1)
+        else:
+            res = frozenset()
+        ax_memo[ssa] = res
+        return res
+
+    def _extract_1d_coord(ssa: str, depth: int = 0) -> str:
+        """Unwrap stride multiplier & broadcast/expand_dims to recover scalar offset added to `tt.make_range`."""
+        if depth > 32:
+            return "0"
+        d = raw_defs.get(ssa)
+        if d is None:
+            return "0"
+        if d.op == "tt.make_range":
+            return "0"
+        if d.op in ("tt.broadcast", "tt.expand_dims", "arith.extsi", "arith.extui", "arith.trunci") and d.operands:
+            return _extract_1d_coord(d.operands[0], depth + 1)
+        if d.op == "arith.muli" and len(d.operands) >= 2:
+            a0, a1 = _axes_of(d.operands[0]), _axes_of(d.operands[1])
+            if a0 and not a1:
+                return _extract_1d_coord(d.operands[0], depth + 1)
+            if a1 and not a0:
+                return _extract_1d_coord(d.operands[1], depth + 1)
+            return "0"
+        if d.op in ("arith.addi", "tt.addptr") and len(d.operands) >= 2:
+            a0, a1 = _axes_of(d.operands[0]), _axes_of(d.operands[1])
+            if a0 and not a1:
+                c_sub = _extract_1d_coord(d.operands[0], depth + 1)
+                c_sc = _trace_scalar_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars)
+                return c_sc if c_sub == "0" else f"({c_sub} + {c_sc})"
+            if a1 and not a0:
+                c_sub = _extract_1d_coord(d.operands[1], depth + 1)
+                c_sc = _trace_scalar_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars)
+                return c_sc if c_sub == "0" else f"({c_sc} + {c_sub})"
+        return "0"
+
+    c0_parts: list[str] = []
+    c1_parts: list[str] = []
+    batch_parts: list[str] = []
+
+    def _collect(ssa: str, depth: int = 0) -> None:
+        if depth > 32 or ssa in params:
+            return
+        d = raw_defs.get(ssa)
+        if d is None:
+            return
+        if d.op in ("tt.splat", "tt.broadcast", "tt.expand_dims") and d.operands:
+            _collect(d.operands[0], depth + 1)
+            return
+        if d.op == "tt.addptr" and len(d.operands) >= 2:
+            _collect(d.operands[0], depth + 1)
+            off = d.operands[1]
+            axs = _axes_of(off)
+            if axs == frozenset({0}):
+                c = _extract_1d_coord(off)
+                if c != "0":
+                    c0_parts.append(c)
+            elif axs == frozenset({1}):
+                c = _extract_1d_coord(off)
+                if c != "0":
+                    c1_parts.append(c)
+            elif not axs:
+                sc = _trace_scalar_expr(off, raw_defs, int_consts, params, loop_ivars)
+                if sc != "0":
+                    batch_parts.append(sc)
+            else:
+                _collect(off, depth + 1)
+            return
+        if d.op == "arith.addi" and len(d.operands) >= 2:
+            for opnd in d.operands[:2]:
+                axs = _axes_of(opnd)
+                if axs == frozenset({0}):
+                    c = _extract_1d_coord(opnd)
+                    if c != "0":
+                        c0_parts.append(c)
+                elif axs == frozenset({1}):
+                    c = _extract_1d_coord(opnd)
+                    if c != "0":
+                        c1_parts.append(c)
+                elif not axs:
+                    sc = _trace_scalar_expr(opnd, raw_defs, int_consts, params, loop_ivars)
+                    if sc != "0":
+                        batch_parts.append(sc)
+                else:
+                    _collect(opnd, depth + 1)
+
+    _collect(ptr_ssa)
+
+    def _join_sum(parts: list[str]) -> str:
+        if not parts:
+            return "0"
+        return parts[0] if len(parts) == 1 else "(" + " + ".join(parts) + ")"
+
+    return _join_sum(c0_parts), _join_sum(c1_parts), _join_sum(batch_parts)
 
 
 def _fuse_pure_elem_chains(
@@ -847,9 +986,15 @@ def extract_ttir_graph(
                         base_bytes=0, bit_strides=build_hbm_bit_strides(shape, strides, bits),
                         valid_shape=shape, mutability="output_abi", has_mask=has_mask,
                     )
+                    st_attrs: dict[str, Any] = {"elem_strides": strides, "is_descriptor": False}
+                    if len(shape) == 2:
+                        c0, c1, b_off = _trace_2d_ptr_coords(ptr_ssa, raw_defs, int_consts, params, loop_ivars)
+                        st_attrs["ptr_param"] = bname
+                        st_attrs["coord_exprs"] = (c0, c1)
+                        st_attrs["ptr_batch_offset"] = b_off
                     sn = add_node("store", f"store_{bname}", shape=shape, dtype=dt, elem_bits=bits,
                                   free_axes=tuple(range(len(shape))), hbm_boundary=hb,
-                                  attrs={"elem_strides": strides})
+                                  attrs=st_attrs)
                     src = resolve_source(val_ssa)
                     if src:
                         add_edge(src[0], sn.id, "in", shape=src[1], dtype=src[2], elem_bits=src[3],
@@ -979,6 +1124,11 @@ def extract_ttir_graph(
                     extra_load_attrs["ptr_base_expr"] = _trace_1d_ptr_base_offset(
                         ptr_ssa, raw_defs, int_consts, params, loop_ivars
                     )
+                elif len(shape) == 2:
+                    c0, c1, b_off = _trace_2d_ptr_coords(ptr_ssa, raw_defs, int_consts, params, loop_ivars)
+                    extra_load_attrs["ptr_param"] = bname
+                    extra_load_attrs["coord_exprs"] = (c0, c1)
+                    extra_load_attrs["ptr_batch_offset"] = b_off
             extra_load_attrs["elem_strides"] = strides
             mut = "static_weight" if bname in static_set else "dynamic"
             hb = HbmBoundary(
@@ -997,7 +1147,7 @@ def extract_ttir_graph(
             continue
 
         # --- Skip pure pointer / scalar / index arithmetic ---
-        if _is_pointer_or_index_type(rd.type_str):
+        if rd.op != "tt.dot" and _is_pointer_or_index_type(rd.type_str):
             continue
 
         # --- Zero-copy views folded into Edge.view_matrix (tt.trans & tt.reshape) ---
@@ -1088,6 +1238,10 @@ def extract_ttir_graph(
             src = resolve_source(src_ssa)
             if src and out_p:
                 out_shape, dt, bits, _ = out_p
+                if ins_ax is None and len(src[1]) == len(out_shape):
+                    bcast_axes = [ax for ax, (s0, s1) in enumerate(zip(src[1], out_shape)) if s0 == 1 and s1 > 1]
+                    if len(bcast_axes) == 1:
+                        ins_ax = bcast_axes[0]
                 kept = tuple(ax for ax in range(len(out_shape)) if ax != ins_ax) if ins_ax is not None else ()
                 bn = add_node(
                     "broadcast", f"bcast_{lhs.lstrip('%')}",

@@ -8,7 +8,7 @@ from laypipe.runtime.cache import (
     make_dispatch_key,
     tensor_version_key,
 )
-from laypipe.runtime.ptxas import estimate_cta_per_sm, parse_ptx_and_log
+from laypipe.runtime.ptxas import estimate_cta_per_sm, parse_amdgcn_and_log, parse_ptx_and_log
 from laypipe.runtime.repack import (
     make_f2_2d_repacker,
     make_f2_axis_repacker,
@@ -26,6 +26,7 @@ __all__ = [
     "make_f2_2d_repacker",
     "make_f2_axis_repacker",
     "make_transpose_repacker",
+    "parse_amdgcn_and_log",
     "parse_ptx_and_log",
     "tensor_version_key",
     "unpack_subbyte_tensor",

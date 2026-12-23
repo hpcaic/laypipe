@@ -357,15 +357,136 @@ def f2_reg_to_tl_fragment(
     return TLFragment(dims_int, forward_fn=_fwd, replicate=rep_factor)
 
 
-def make_intra_tile_128b_w8a16_repacker() -> Callable[[Any], Any]:
-    """Backward-compatible wrapper delegating directly to the general GF(2) `derive_intra_tile_pack_matrix`."""
-    from laypipe.core.f2_core import derive_intra_tile_pack_matrix
-    from laypipe.core.infer import _mma_rowcol_layout
+def _compute_ampere_warp_partition(
+    m_dim: int,
+    n_dim: int,
+    num_warps: int,
+    policy: int = 0,
+) -> tuple[int, int] | None:
+    """Thin wrapper delegating to `laypipe.core.infer.compute_warp_partition` on `A100_SPEC`."""
+    from laypipe.core.infer import compute_warp_partition
+    from laypipe.core.ir import A100_SPEC
 
-    L = _mma_rowcol_layout((16, 64), 16, 2, is_fp8_wgmma_a=False)
-    spec = derive_intra_tile_pack_matrix(L, (16, 64), src_elem_bits=8, mma_elem_bits=16)
-    assert spec is not None
-    return make_f2_2d_repacker(spec.P_strip.rows, 0, tile_shape=spec.strip_shape, pre_transpose=True, elem_bits=8)
+    return compute_warp_partition(m_dim, n_dim, num_warps, A100_SPEC, policy=policy)
+
+
+def _build_ampere_mma_fragment(
+    shape: tuple[int, int],
+    role: str,
+    m_warp: int,
+    n_warp: int,
+    elem_bits: int,
+    *,
+    transposed: bool = False,
+) -> Any | None:
+    """Build exact TileLang `T.Fragment` matching `mma_macro_generator.TensorCoreIntrinEmitter` on SM80."""
+    from tvm import tirx
+    from tilelang.layout import Fragment as TLFragment
+
+    d0, d1 = int(shape[0]), int(shape[1])
+    if role == "mma_c":
+        if d0 % (m_warp * 16) != 0 or d1 % (n_warp * 8) != 0:
+            return None
+        micro_x = 16
+        micro_y = 16 if (d1 // n_warp) % 16 == 0 else 8
+        warp_rows = (d0 // m_warp) // micro_x
+        warp_cols = (d1 // n_warp) // micro_y
+        local_out = (micro_x * micro_y) // 32
+
+        def _fwd_c(i: Any, j: Any) -> tuple[Any, Any]:
+            block_i = tirx.floordiv(tirx.floordiv(i, micro_x), warp_rows)
+            block_j = tirx.floordiv(tirx.floordiv(j, micro_y), warp_cols)
+            wi = tirx.floormod(tirx.floordiv(i, micro_x), warp_rows)
+            wj = tirx.floormod(tirx.floordiv(j, micro_y), warp_cols)
+            mi = tirx.floormod(i, micro_x)
+            mj = tirx.floormod(j, micro_y)
+            lane = tirx.floormod(mi, 8) * 4 + tirx.floordiv(tirx.floormod(mj, 8), 2)
+            lid = tirx.floordiv(mj, 8) * 4 + tirx.floordiv(mi, 8) * 2 + tirx.floormod(mj, 2)
+            thr = block_j * (m_warp * 32) + block_i * 32 + lane
+            idx = wi * (warp_cols * local_out) + wj * local_out + lid
+            return thr, idx
+
+        return TLFragment([d0, d1], forward_fn=_fwd_c, replicate=1)
+
+    if role not in ("mma_a", "mma_b") or elem_bits not in (8, 16, 32):
+        return None
+    is_a = (role == "mma_a")
+    is_sr = (is_a and not transposed) or ((not is_a) and transposed)
+    s_dim, r_dim = (d0, d1) if is_sr else (d1, d0)
+    block_s = m_warp if is_a else n_warp
+    rep_factor = n_warp if is_a else m_warp
+    micro_r = 256 // elem_bits
+    if is_a:
+        micro_s = 16
+    else:
+        if s_dim % (block_s * 8) != 0:
+            return None
+        micro_s = 16 if (s_dim // block_s) % 16 == 0 else 8
+    if s_dim % (block_s * micro_s) != 0 or r_dim % micro_r != 0:
+        return None
+    warp_s = (s_dim // block_s) // micro_s
+    warp_r = r_dim // micro_r
+    local_sz = (micro_s * micro_r) // 32
+
+    def _fwd_ab(*args: Any) -> tuple[Any, Any]:
+        if rep_factor > 1:
+            i, j, rep_a = args[0], args[1], args[2]
+            rep_v = rep_a.var if hasattr(rep_a, "var") else rep_a
+        else:
+            i, j = args[0], args[1]
+            rep_v = tirx.IntImm("int32", 0)
+        s_idx, r_idx = (i, j) if is_sr else (j, i)
+        bs_i = tirx.floordiv(tirx.floordiv(s_idx, micro_s), warp_s)
+        ws_i = tirx.floormod(tirx.floordiv(s_idx, micro_s), warp_s)
+        ms = tirx.floormod(s_idx, micro_s)
+        wr_i = tirx.floordiv(r_idx, micro_r)
+        mr = tirx.floormod(r_idx, micro_r)
+        if elem_bits == 16:
+            lane = tirx.floormod(ms, 8) * 4 + tirx.floordiv(tirx.floormod(mr, 8), 2)
+            if is_a:
+                lid = tirx.floordiv(mr, 8) * 4 + tirx.floordiv(ms, 8) * 2 + tirx.floormod(mr, 2)
+            else:
+                lid = tirx.floordiv(ms, 8) * 4 + tirx.floordiv(mr, 8) * 2 + tirx.floormod(mr, 2)
+        elif elem_bits == 8:
+            lane = tirx.floormod(ms, 8) * 4 + tirx.floordiv(tirx.floormod(mr, 16), 4)
+            if is_a:
+                lid = tirx.floordiv(mr, 16) * 8 + tirx.floordiv(ms, 8) * 4 + tirx.floormod(mr, 4)
+            else:
+                lid = tirx.floordiv(ms, 8) * 8 + tirx.floordiv(mr, 16) * 4 + tirx.floormod(mr, 4)
+        else:  # 32-bit TF32/FP32
+            lane = tirx.floormod(ms, 8) * 4 + tirx.floormod(mr, 4)
+            if is_a:
+                lid = tirx.floordiv(mr, 4) * 2 + tirx.floordiv(ms, 8)
+            else:
+                lid = tirx.floordiv(ms, 8) * 2 + tirx.floordiv(mr, 4)
+        if is_a:
+            thr = rep_v * (m_warp * 32) + bs_i * 32 + lane
+        else:
+            thr = bs_i * (m_warp * 32) + rep_v * 32 + lane
+        idx = (wr_i * warp_s + ws_i) * local_sz + lid
+        return thr, idx
+
+    return TLFragment([d0, d1], forward_fn=_fwd_ab, replicate=rep_factor)
+
+
+def _build_amd_mfma_fragment(
+    shape: tuple[int, int],
+    role: str,
+    m_warp: int,
+    n_warp: int,
+    elem_bits: int,
+    arch: ArchSpec | None = None,
+    *,
+    transposed: bool = False,
+) -> Any | None:
+    """Extension hook for AMD CDNA2 (`MI250_SPEC`, gfx90a) / CDNA3 (`MI300_SPEC`, gfx942) Route B1 fragment locking.
+
+    Intended to mirror `_build_ampere_mma_fragment` against TileLang ROCm's `MatrixCoreIntrinEmitter`
+    (`v_mfma_f32_16x16x16f16` / `v_mfma_i32_16x16x16i8` on MI250). Returns `None` by default so
+    TileLang ROCm's native fragment inference handles unverified fragments safely until calibrated on hardware.
+    """
+    _ = (shape, role, m_warp, n_warp, elem_bits, arch, transposed)
+    return None
 
 
 def _tir_dtype_bits(dtype_str: str) -> int:
@@ -1099,8 +1220,9 @@ def _lower_paired_contraction_k(
     graph: Graph,
     rw: dict[str, Any],
     repack_fns: dict[str, Callable[[Any], Any]],
+    arch: ArchSpec = H100_SPEC,
 ) -> Any:
-    """Automatically promote FP8 `S_s -> S_f` (local.fragment, 0 SMEM!) and emit exact FloorDiv/FloorMod
+    """Automatically promote 8-bit `S_s -> S_f` (local.fragment, 0 SMEM!) and emit exact FloorDiv/FloorMod
     GF(2) K-axis permutation in `T.Parallel`, paired with exact `PrepackHBM` repacker on sibling `rhs`!
     """
     from tvm import tirx
@@ -1119,16 +1241,17 @@ def _lower_paired_contraction_k(
     if s_buf_name not in allocs:
         return func
 
-    # Find the FP32 source buffer feeding the cast into `s_buf_name` (e.g., `acc_s`)
+    # Find the FP32/INT32 source buffer feeding the cast/quant into `s_buf_name` (e.g., `acc_s`)
     cast_node = graph.nodes[lhs_e.src_op]
-    if cast_node.kind != "cast":
+    if cast_node.kind not in ("cast", "elem"):
         return func
-    cast_in_es = graph.in_edges(cast_node.id)
+    cast_in_es = [
+        e for e in graph.in_edges(cast_node.id)
+        if e.buffer_name in allocs and len(allocs[e.buffer_name].shape) == 2
+    ]
     if not cast_in_es:
         return func
     acc_buf_name = cast_in_es[0].buffer_name
-    if acc_buf_name not in allocs:
-        return func
 
     # Promote S_s from shared.dyn -> local.fragment (0 S_shared SMEM!)
     s_old = allocs[s_buf_name]
@@ -1142,6 +1265,8 @@ def _lower_paired_contraction_k(
         # For VT[B, D, S] with trans_B=True (view_perm=(1,0)), K is axis -1 (S); otherwise axis -2!
         k_tensor_ax = -1 if rhs_e.view_perm == (1, 0) else -2
         repack_fns[rhs_src.hbm_boundary.tensor_name] = make_f2_axis_repacker(P_k_rows, c_k, axis=k_tensor_ax)
+
+    enforce_ampere_full_row = (arch.mma_isa != "wgmma")
 
     def _rewrite(node: Any) -> Any:
         if isinstance(node, tirx.Evaluate) and isinstance(node.value, tirx.Call):
@@ -1160,9 +1285,17 @@ def _lower_paired_contraction_k(
                     return tirx.For(vi, tirx.IntImm("int32", 0), bm, tirx.ForKind.PARALLEL, inner)
             # Rebind `S_s` in `T.gemm(S_s, VT_s, acc_o, ...)` to `s_new` (local.fragment)!
             if op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(args) >= 3:
-                if _region_buf_name(args[0]) == s_buf_name:
+                ra, rc = _region_buf_name(args[0]), _region_buf_name(args[2])
+                if ra == s_buf_name:
                     new_a = _make_full_region(s_new, _as_int(args[0].args[1], 1))
-                    return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, [new_a, *args[1:]]))
+                    new_args = [new_a, *args[1:]]
+                    if enforce_ampere_full_row and len(new_args) > 8:
+                        new_args[8] = tirx.IntImm("int32", 1)  # FullRow: 4x1 warps so S_f matches QK acc_s!
+                    return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
+                if enforce_ampere_full_row and rc == acc_buf_name and len(args) > 8:
+                    new_args = list(args)
+                    new_args[8] = tirx.IntImm("int32", 1)  # FullRow on QK so each warp owns full BK row!
+                    return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
         # Also support explicit `for i, j in T.Parallel(BM, BK): S_s[i, j] = Cast(acc_s[i, j])`!
         if isinstance(node, tirx.For) and int(node.kind) == int(tirx.ForKind.PARALLEL):
             if isinstance(node.body, tirx.For) and int(node.body.kind) == int(tirx.ForKind.PARALLEL):
@@ -1190,6 +1323,332 @@ def _lower_paired_contraction_k(
 # ---------------------------------------------------------------------------
 # 6. Standalone PrepackHBM, Shell Copy / Scope Switching, Law 2 SHFL & Swizzle Annotation
 # ---------------------------------------------------------------------------
+
+def _lower_ampere_sr_dequant_prepack(
+    func: Any,
+    graph: Graph,
+    layout_plan: LayoutPlan,
+    repack_fns: dict[str, Callable[[Any], Any]],
+    arch: ArchSpec,
+    transposed_bufs: set[str] | None = None,
+    linear_smem_bufs: set[str] | None = None,
+    frag_alias_pairs: list[tuple[str, str]] | None = None,
+) -> Any:
+    """Ampere-only (`arch.mma_isa != 'wgmma'`) SR Dequant-GEMM intra-tile 128-bit `PrepackHBM` lowering.
+
+    On A100 (`sm_80`), `mma.sync` supports `B` directly in `local.fragment` (SR mode: `T.gemm(X_s, W_f, C_f)`),
+    eliminating `W_s` SMEM without needing an epilogue transpose (`wgmma_bilinear_dual`). When a static low-bit
+    weight `Wq_t` (`src_bits < mma_bits`, e.g. INT8/FP8/UINT4 -> FP16) feeds `W_f` via `T.Parallel` and `W_s`
+    is eliminated to `reg`, this pass derives the exact GF(2) intra-tile 128-bit packing matrix matching
+    Ampere `mma.sync` B-operand layout (`role='mma_b'`), sets `policy=FullCol(2)` (minimal weight replication),
+    emits 128-bit vectorized `Wq_f[i, j] = Wq_s[P_tile_inv(j, i)]` (`ld.shared.v4`, 0 scalar `ld.shared.u8`),
+    and keeps `W_f` dequantization 100% register-only!
+    """
+    if arch.mma_isa == "wgmma":
+        return func
+
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import ir_transform, post_order_visit
+    from laypipe.core.f2_core import derive_intra_tile_pack_matrix
+    from laypipe.core.infer import compute_warp_partition, get_mma_operand_reg_layout
+
+    cur = func
+    folded = graph.attrs.get("folded_copies", ())
+    # Identify folded shell copies `src_buf (W_f) -> dst_buf (W_s)` that will be eliminated to `scope == "reg"`
+    shell_to_frag: dict[str, str] = {}
+    for fc in folded:
+        if fc.get("has_war_overwrite"):
+            continue
+        s_bn, d_bn = fc["src_buf"], fc["dst_buf"]
+        mes = [e for e in graph.edges.values() if e.buffer_name == d_bn]
+        if mes and all(e.id in layout_plan.contracts and layout_plan.contracts[e.id].scope == "reg" for e in mes):
+            shell_to_frag[d_bn] = s_bn
+
+    for rp in layout_plan.repacks:
+        tname = rp.get("tensor_name") or rp.get("param_name")
+        if not tname or tname in repack_fns or ("fn" in rp and callable(rp["fn"])):
+            continue
+        load_nid = rp.get("load_node")
+        if load_nid is None or load_nid not in graph.nodes:
+            continue
+        lnode = graph.nodes[load_nid]
+        if len(lnode.shape) != 2:
+            continue
+        out_es = graph.out_edges(load_nid)
+        if not out_es or not all(
+            (e.id not in layout_plan.contracts) or (layout_plan.contracts[e.id].scope == "shared")
+            for e in out_es
+        ):
+            continue
+
+        root = _find_root_sblock(cur)
+        if root is None:
+            continue
+        allocs = {str(b.name): b for b in root.alloc_buffers}
+        wq_buf_name = lnode.attrs.get("orig_dst_buf", "") or out_es[0].buffer_name
+        if not wq_buf_name or wq_buf_name not in allocs:
+            continue
+        old_wq = allocs[wq_buf_name]
+        if "shared" not in str(old_wq.scope()) or len(old_wq.shape) != 2:
+            continue
+
+        # Trace forward from `load_nid` through `elem`/`cast` to find target `mma.rhs` gemm & `W_f` fragment!
+        gemm_node = None
+        rhs_edge = None
+        stack = [load_nid]
+        seen_n: set[int] = set()
+        while stack:
+            u = stack.pop()
+            if u in seen_n:
+                continue
+            seen_n.add(u)
+            for oe in graph.out_edges(u):
+                dn = graph.nodes[oe.dst_op]
+                if dn.kind in ("mma", "wgmma") and oe.dst_port == "rhs":
+                    gemm_node = dn
+                    rhs_edge = oe
+                    break
+                if dn.kind in ("elem", "cast"):
+                    stack.append(dn.id)
+            if gemm_node is not None:
+                break
+        if gemm_node is None or rhs_edge is None:
+            continue
+        rhs_bn = rhs_edge.buffer_name
+        w_f_name = shell_to_frag.get(rhs_bn, rhs_bn)
+        if w_f_name not in allocs or "fragment" not in str(allocs[w_f_name].scope()):
+            continue
+        if w_f_name == wq_buf_name:
+            continue
+
+        src_bits = _tir_dtype_bits(str(old_wq.dtype))
+        mma_bits = _tir_dtype_bits(str(allocs[w_f_name].dtype))
+        if not (0 < src_bits < mma_bits):
+            continue
+
+        # Locate the matching `tl.gemm` call in TIR to read `(M, N, K, trans_B)`
+        gemm_meta: list[tuple[int, int, int, bool]] = []
+
+        def _find_gemm(n: Any) -> None:
+            if isinstance(n, tirx.Call) and str(n.op.name) in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(n.args) >= 8:
+                rb = _region_buf_name(n.args[1])
+                if rb in (rhs_bn, w_f_name):
+                    gemm_meta.append((
+                        _as_int(n.args[5], 0),
+                        _as_int(n.args[6], 0),
+                        _as_int(n.args[7], 0),
+                        bool(_as_int(n.args[4], 0)),
+                    ))
+
+        post_order_visit(root.body, _find_gemm)
+        if not gemm_meta:
+            continue
+        gm_m, gm_n, gm_k, orig_trans_b = gemm_meta[0]
+        if orig_trans_b:
+            bn_i, bk_i = _as_int(old_wq.shape[0], 0), _as_int(old_wq.shape[1], 0)
+        else:
+            bk_i, bn_i = _as_int(old_wq.shape[0], 0), _as_int(old_wq.shape[1], 0)
+        if bn_i <= 0 or bk_i <= 0 or bn_i != gm_n or bk_i != gm_k:
+            continue
+
+        block_threads = 128
+        if root.annotations and "tl.launch_threads" in root.annotations and root.annotations["tl.launch_threads"]:
+            block_threads = max(arch.warp_size, _as_int(root.annotations["tl.launch_threads"][0], 128))
+        num_warps = max(1, block_threads // arch.warp_size)
+        wp_entry = layout_plan.warp_policies.get(gemm_node.id)
+        if wp_entry is not None and wp_entry[0] == 2:
+            mw_fc, nw_fc = wp_entry[1], wp_entry[2]
+        else:
+            part_fc = compute_warp_partition(gm_m, gm_n, num_warps, arch, policy=2)
+            if part_fc is None:
+                continue
+            mw_fc, nw_fc = part_fc
+        # `derive_intra_tile_pack_matrix` expects micro_size_y = 16 ((N // n_warp) % 16 == 0)
+        if (gm_n // nw_fc) % 16 != 0:
+            continue
+
+        L_tgt = get_mma_operand_reg_layout(
+            (bn_i, bk_i), mma_bits, arch, role="mma_b", m_warp=mw_fc, n_warp=nw_fc
+        )
+        pack_spec = derive_intra_tile_pack_matrix(
+            L_tgt, (bn_i, bk_i), src_bits, mma_elem_bits=mma_bits, role="mma_b", mma_isa=arch.mma_isa,
+        )
+        if pack_spec is None:
+            continue
+
+        # Update global buffer_map (pre-transpose `(K, N) -> (N, K)` when `orig_trans_b == False`) + register repacker
+        new_buffer_map = dict(cur.buffer_map)
+        new_g_buf = None
+        for p_var, g_buf in cur.buffer_map.items():
+            if str(g_buf.name) == tname and len(g_buf.shape) >= 2:
+                orig_last_dim = _as_int(g_buf.shape[-1], 0)
+                sh = list(g_buf.shape)
+                if not orig_trans_b:
+                    sh[-2], sh[-1] = sh[-1], sh[-2]
+                new_g_buf = _decl_buffer_like(g_buf, shape=tuple(sh))
+                new_buffer_map[p_var] = new_g_buf
+                repack_fns[tname] = make_f2_2d_repacker(
+                    pack_spec.P_strip.rows, 0,
+                    tile_shape=pack_spec.strip_shape,
+                    pre_transpose=(not orig_trans_b),
+                    elem_bits=pack_spec.src_elem_bits,
+                    pack_subbyte=(pack_spec.src_elem_bits < 8),
+                    expected_in_last_dim=(orig_last_dim if orig_last_dim > 0 else None),
+                )
+                break
+        if new_g_buf is None:
+            continue
+
+        new_wq_s = _decl_buffer_like(old_wq, shape=(bn_i, bk_i), scope="shared.dyn")
+        wq_frag_buf = tirx.decl_buffer(
+            shape=list(allocs[w_f_name].shape),
+            dtype=str(old_wq.dtype),
+            name=f"{wq_buf_name}_lp_f",
+            scope="local.fragment",
+        )
+        if linear_smem_bufs is not None:
+            linear_smem_bufs.add(wq_buf_name)
+        if frag_alias_pairs is not None:
+            frag_alias_pairs.append((str(wq_frag_buf.name), w_f_name))
+        if (not orig_trans_b) and transposed_bufs is not None:
+            transposed_bufs.add(wq_buf_name)
+
+        def _rw_sr(node: Any) -> Any:
+            if isinstance(node, tirx.Evaluate) and isinstance(node.value, tirx.Call):
+                op = str(node.value.op.name)
+                args = list(node.value.args)
+                if op in ("tl.tileop.copy", "tl.copy") and len(args) >= 2:
+                    if _region_buf_name(args[0]) == tname and _region_buf_name(args[1]) == wq_buf_name:
+                        src_load = args[0].args[0]
+                        src_exts = list(args[0].args[2:])
+                        idx = list(src_load.indices)
+                        if not orig_trans_b:
+                            idx[-2], idx[-1] = idx[-1], idx[-2]
+                            src_exts[-2], src_exts[-1] = src_exts[-1], src_exts[-2]
+                        return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, [
+                            _make_region(new_g_buf, _as_int(args[0].args[1], 1), idx, src_exts),
+                            _make_full_region(new_wq_s, _as_int(args[1].args[1], 2)),
+                            *args[2:],
+                        ]))
+                if op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(args) > 8:
+                    rb = _region_buf_name(args[1])
+                    if rb in (rhs_bn, w_f_name):
+                        new_args = list(args)
+                        new_args[8] = tirx.IntImm("int32", 2)  # GemmWarpPolicy.FullCol -> minimal W_f replication!
+                        return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
+
+            if isinstance(node, tirx.For) and int(node.kind) == int(tirx.ForKind.PARALLEL):
+                if isinstance(node.body, tirx.For) and int(node.body.kind) == int(tirx.ForKind.PARALLEL):
+                    outer_v, inner_v = node.loop_var, node.body.loop_var
+                    stores: list[Any] = []
+                    post_order_visit(node.body.body, lambda x: stores.append(x) if isinstance(x, tirx.BufferStore) else None)
+                    if stores and any(str(st.buffer.name) == w_f_name for st in stores):
+                        reads_wq = [False]
+
+                        def _chk_wq(e: Any) -> None:
+                            if isinstance(e, tirx.BufferLoad) and str(e.buffer.name) == wq_buf_name:
+                                reads_wq[0] = True
+
+                        post_order_visit(node.body.body, _chk_wq)
+                        if reads_wq[0]:
+                            def _rebind_wq(e: Any) -> Any:
+                                if isinstance(e, tirx.BufferLoad) and str(e.buffer.name) == wq_buf_name:
+                                    return tirx.BufferLoad(wq_frag_buf, e.indices, e.predicate)
+                                return None
+
+                            deq_body = ir_transform(node.body.body, None, _rebind_wq, ["tirx.BufferLoad"])
+                            deq_loop = tirx.For(
+                                outer_v, node.min, node.extent, tirx.ForKind.PARALLEL,
+                                tirx.For(inner_v, node.body.min, node.body.extent, tirx.ForKind.PARALLEL, deq_body),
+                            )
+                            pi = tirx.Var("lp_wi", "int32")
+                            pj = tirx.Var("lp_wj", "int32")
+                            # Pack coordinates are in spatial-reduction (BN, BK) order:
+                            # when `orig_trans_b == False`, W_f is (BK, BN) so (n=pj, k=pi)!
+                            if not orig_trans_b:
+                                p_row, p_col = f2_perm_2d_to_tir_expr(
+                                    pj, pi, pack_spec.tile_shape, pack_spec.P_tile_inv.rows, 0,
+                                )
+                            else:
+                                p_row, p_col = f2_perm_2d_to_tir_expr(
+                                    pi, pj, pack_spec.tile_shape, pack_spec.P_tile_inv.rows, 0,
+                                )
+                            ld_st = tirx.BufferStore(
+                                wq_frag_buf, tirx.BufferLoad(new_wq_s, [p_row, p_col]), [pi, pj]
+                            )
+                            vec_loop = tirx.For(
+                                pi, node.min, node.extent, tirx.ForKind.PARALLEL,
+                                tirx.For(pj, node.body.min, node.body.extent, tirx.ForKind.PARALLEL, ld_st),
+                            )
+                            return tirx.SeqStmt([vec_loop, deq_loop])
+            return None
+
+        new_body = ir_transform(root.body, None, _rw_sr, ["tirx.Evaluate", "tirx.For"])
+        new_body = ir_transform(
+            new_body, None,
+            lambda n: _clean_seq(list(n.seq)) if isinstance(n, tirx.SeqStmt) else None,
+            ["tirx.SeqStmt"],
+        )
+        new_allocs = [new_wq_s if str(b.name) == wq_buf_name else b for b in root.alloc_buffers]
+        new_allocs.append(wq_frag_buf)
+        cur = _rebuild_prim_func(cur, new_buffer_map=new_buffer_map)
+        cur = _update_root_sblock(cur, new_alloc_buffers=new_allocs, new_root_body=new_body)
+
+    return cur
+
+
+def _apply_warp_policies(
+    func: Any,
+    graph: Graph,
+    layout_plan: LayoutPlan,
+    arch: ArchSpec,
+) -> Any:
+    """Apply `layout_plan.warp_policies` (`gemm_node_id -> (policy_id, m_warp, n_warp)`) onto `tl.gemm` calls.
+
+    Strictly active on `arch.supports_2d_warp_grid` architectures (Ampere `mma.sync` / AMD CDNA `mfma`);
+    leaves Hopper WGMMA (`supports_2d_warp_grid=False`) 100% untouched.
+    """
+    if (not arch.supports_2d_warp_grid) or (not layout_plan.warp_policies):
+        return func
+
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import ir_transform
+
+    dst_buf_policy: dict[str, int] = {}
+    for gn_id, (pol_id, _mw, _nw) in layout_plan.warp_policies.items():
+        gn = graph.nodes.get(gn_id)
+        if gn is None:
+            continue
+        dst_bn = gn.attrs.get("dst_buffer", "")
+        if dst_bn and int(pol_id) in (0, 1, 2):
+            dst_buf_policy[dst_bn] = int(pol_id)
+    if not dst_buf_policy:
+        return func
+
+    root = _find_root_sblock(func)
+    if root is None:
+        return func
+
+    changed = [False]
+
+    def _rw_gemm_pol(node: Any) -> Any:
+        if isinstance(node, tirx.Evaluate) and isinstance(node.value, tirx.Call):
+            op = str(node.value.op.name)
+            args = list(node.value.args)
+            if op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(args) > 8:
+                rc = _region_buf_name(args[2])
+                if rc in dst_buf_policy:
+                    want = dst_buf_policy[rc]
+                    cur_pol = _as_int(args[8], 0)
+                    if cur_pol != want:
+                        args[8] = tirx.IntImm("int32", want)
+                        changed[0] = True
+                        return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, args))
+        return None
+
+    new_body = ir_transform(root.body, None, _rw_gemm_pol, ["tirx.Evaluate"])
+    return _update_root_sblock(func, new_root_body=new_body) if changed[0] else func
+
 
 def _lower_standalone_prepacks(
     func: Any,
@@ -1301,22 +1760,84 @@ def _lower_standalone_prepacks(
             cur = _update_root_sblock(cur, new_alloc_buffers=new_allocs, new_root_body=new_body)
             continue
 
-        # Case B/C: Single-axis or general 2D GF(2) bit-permutation on `(H, W)` tile
+        # Case B/C: Single-axis or general 2D GF(2) bit-permutation on `(H, W)` tile.
+        # IMPORTANT: Only register an HBM repacker when we also rewrite every consumer `BufferLoad`
+        # of `dst_buf` by `(P_inv, c_inv)` (never leave HBM permuted while TIR reads raw `[i, j]`!).
+        from tvm.tirx.stmt_functor import post_order_visit as _pov
+        from laypipe.core.f2_core import invert_f2, matvec_f2
+        from laypipe.core.ir import F2Matrix
+
         h_sh, w_sh = int(lnode.shape[0]), int(lnode.shape[1])
         b_inner = (w_sh - 1).bit_length() if w_sh > 1 else 0
         b_outer = (h_sh - 1).bit_length() if h_sh > 1 else 0
         if len(P_rows) == b_inner + b_outer:
+            root = _find_root_sblock(cur)
+            dst_buf_name = lnode.attrs.get("orig_dst_buf", "") or (out_es[0].buffer_name if out_es else "")
+            if root is None or not dst_buf_name:
+                continue
+            # Check that `dst_buf_name` is ONLY read via 2D `BufferLoad` (not directly as a `tl.gemm` or `tl.copy` src)
+            direct_op_read = [False]
+            has_elem_load = [False]
+
+            def _scan_dst_use(n: Any) -> None:
+                if isinstance(n, tirx.Call):
+                    op = str(n.op.name)
+                    if op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(n.args) >= 2:
+                        if _region_buf_name(n.args[0]) == dst_buf_name or _region_buf_name(n.args[1]) == dst_buf_name:
+                            direct_op_read[0] = True
+                    elif op in ("tl.tileop.copy", "tl.copy") and len(n.args) >= 1:
+                        if _region_buf_name(n.args[0]) == dst_buf_name:
+                            direct_op_read[0] = True
+                elif isinstance(n, tirx.BufferLoad) and str(n.buffer.name) == dst_buf_name and len(n.indices) == 2:
+                    has_elem_load[0] = True
+
+            _pov(root.body, _scan_dst_use)
+            if direct_op_read[0] or not has_elem_load[0]:
+                continue
+
+            P_inv = invert_f2(F2Matrix(rows=P_rows, n_cols=len(P_rows)))
+            if P_inv is None:
+                continue
+            c_inv = matvec_f2(P_inv, c_off)
+
             outer_id = all(P_rows[b_inner + i] == (1 << (b_inner + i)) for i in range(b_outer)) and (c_off >> b_inner) == 0
             inner_id = all(P_rows[i] == (1 << i) for i in range(b_inner)) and (c_off & ((1 << b_inner) - 1)) == 0
-            if outer_id:
-                repack_fns[tname] = make_f2_axis_repacker(P_rows[:b_inner], c_off & ((1 << b_inner) - 1), axis=-1)
-            elif inner_id:
+            orig_last_dim = 0
+            for _, g_buf in cur.buffer_map.items():
+                if str(g_buf.name) == tname and len(g_buf.shape) >= 2:
+                    orig_last_dim = _as_int(g_buf.shape[-1], 0)
+                    break
+            eb = int(lnode.elem_bits)
+            repacker = None
+            if eb >= 8 and outer_id:
+                repacker = make_f2_axis_repacker(P_rows[:b_inner], c_off & ((1 << b_inner) - 1), axis=-1)
+            elif eb >= 8 and inner_id:
                 shifted = tuple(r >> b_inner for r in P_rows[b_inner:])
-                repack_fns[tname] = make_f2_axis_repacker(shifted, c_off >> b_inner, axis=-2)
+                repacker = make_f2_axis_repacker(shifted, c_off >> b_inner, axis=-2)
             elif (1 << b_outer) == h_sh and (1 << b_inner) == w_sh:
-                repack_fns[tname] = make_f2_2d_repacker(
-                    P_rows, c_off, tile_shape=(h_sh, w_sh), elem_bits=int(lnode.elem_bits),
+                repacker = make_f2_2d_repacker(
+                    P_rows, c_off, tile_shape=(h_sh, w_sh), elem_bits=eb,
+                    pack_subbyte=(eb < 8),
+                    expected_in_last_dim=(orig_last_dim if orig_last_dim > 0 else None),
                 )
+            if repacker is None:
+                continue
+
+            def _rw_inv_load(e: Any) -> Any:
+                if isinstance(e, tirx.BufferLoad) and str(e.buffer.name) == dst_buf_name and len(e.indices) == 2:
+                    # Skip the `tl.region` anchor load inside `T.copy(global, dst_buf)` (whose indices are constant 0, 0)
+                    if (
+                        isinstance(e.indices[0], tirx.IntImm) and int(e.indices[0].value) == 0
+                        and isinstance(e.indices[1], tirx.IntImm) and int(e.indices[1].value) == 0
+                    ):
+                        return None
+                    ri, rj = f2_perm_2d_to_tir_expr(e.indices[0], e.indices[1], (h_sh, w_sh), P_inv.rows, c_inv)
+                    return tirx.BufferLoad(e.buffer, [ri, rj], e.predicate)
+                return None
+
+            new_body = ir_transform(root.body, None, _rw_inv_load, ["tirx.BufferLoad"])
+            cur = _update_root_sblock(cur, new_root_body=new_body)
+            repack_fns[tname] = repacker
 
     return cur
 
@@ -1785,6 +2306,78 @@ def _lower_node_pis(
         return None
 
     new_body = ir_transform(root.body, None, _rw_parallel, ["tirx.For"])
+
+    # When solving full plans (`layout_plan.contracts` non-empty), propagate the inverse permutation
+    # onto downstream consumers of `db`:
+    # 1) `T.copy(db, dst_smem)` on a `mech3_smem_new_buf` bridge -> unpermute back via `dst_smem[i, j] = db[P_inv(i, j)]`
+    # 2) Pure 2D transpose `(1, 0)` on `db` feeding `tl.gemm` with `view_perm == (1, 0)` -> flip `trans_A`/`trans_B`!
+    if layout_plan.contracts:
+        from laypipe.core.f2_core import invert_f2, matvec_f2
+        from laypipe.core.ir import F2Matrix, axis_perm_view_matrix
+
+        allocs = {str(b.name): b for b in root.alloc_buffers}
+        folded = graph.attrs.get("folded_copies", ())
+        # Map `db` -> `(dst_smem_name, shape, P_inv_rows, c_inv)` for Mech 3 SMEM unpermute bridges
+        bridge_unperm: dict[tuple[str, str], tuple[tuple[int, int], tuple[int, ...], int]] = {}
+        # Map `db` -> transpose flip flag when `db` directly feeds `tl.gemm` with `view_perm == (1, 0)`
+        gemm_trans_cancel: set[str] = set()
+
+        for nid, (P_mat, c_off) in pending.items():
+            n = graph.nodes[nid]
+            db = n.attrs.get("dst_buffer", "")
+            if db not in buf_pi:
+                continue
+            sh = (int(n.shape[0]), int(n.shape[1]))
+            P_inv = invert_f2(F2Matrix(rows=P_mat.rows, n_cols=P_mat.n_cols))
+            if P_inv is None:
+                continue
+            c_inv = matvec_f2(P_inv, int(c_off))
+            trans_mat = axis_perm_view_matrix(sh, (1, 0))
+            is_pure_t = (trans_mat is not None and P_mat.rows == trans_mat.rows and int(c_off) == 0)
+
+            for oe in graph.out_edges(nid):
+                oc = layout_plan.contracts.get(oe.id)
+                if oc is not None and oc.call_action == "mech3_smem_new_buf":
+                    # Check if there is a folded shell copy `db -> oe.buffer_name`
+                    for fc in folded:
+                        if fc["src_buf"] == db and fc["dst_buf"] == oe.buffer_name:
+                            bridge_unperm[(db, oe.buffer_name)] = (sh, P_inv.rows, c_inv)
+                if is_pure_t and oe.view_perm == (1, 0) and graph.nodes[oe.dst_op].kind in ("mma", "wgmma"):
+                    if oe.buffer_name == db and sh[0] == sh[1]:
+                        gemm_trans_cancel.add(db)
+
+        if bridge_unperm or gemm_trans_cancel:
+            def _rw_consumers(node: Any) -> Any:
+                if isinstance(node, tirx.Evaluate) and isinstance(node.value, tirx.Call):
+                    op = str(node.value.op.name)
+                    args = list(node.value.args)
+                    if op in ("tl.tileop.copy", "tl.copy") and len(args) >= 2:
+                        sb, db_dst = _region_buf_name(args[0]), _region_buf_name(args[1])
+                        if sb and db_dst and (sb, db_dst) in bridge_unperm and sb in allocs and db_dst in allocs:
+                            sh_b, pinv_r, cinv_v = bridge_unperm[(sb, db_dst)]
+                            src_buf, dst_buf = allocs[sb], allocs[db_dst]
+                            vi = tirx.Var("lp_ui", "int32")
+                            vj = tirx.Var("lp_uj", "int32")
+                            ri, rj = f2_perm_2d_to_tir_expr(vi, vj, sh_b, pinv_r, cinv_v)
+                            val: Any = tirx.BufferLoad(src_buf, [ri, rj])
+                            if str(src_buf.dtype) != str(dst_buf.dtype):
+                                val = tirx.Cast(str(dst_buf.dtype), val)
+                            st = tirx.BufferStore(dst_buf, val, [vi, vj])
+                            inner = tirx.For(vj, tirx.IntImm("int32", 0), dst_buf.shape[1], tirx.ForKind.PARALLEL, st)
+                            return tirx.For(vi, tirx.IntImm("int32", 0), dst_buf.shape[0], tirx.ForKind.PARALLEL, inner)
+                    if gemm_trans_cancel and op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(args) >= 5:
+                        ra, rb = _region_buf_name(args[0]), _region_buf_name(args[1])
+                        if ra in gemm_trans_cancel or rb in gemm_trans_cancel:
+                            new_args = list(args)
+                            if ra in gemm_trans_cancel:
+                                new_args[3] = tirx.IntImm("bool", int(not bool(_as_int(args[3], 0))))
+                            if rb in gemm_trans_cancel:
+                                new_args[4] = tirx.IntImm("bool", int(not bool(_as_int(args[4], 0))))
+                            return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
+                return None
+
+            new_body = ir_transform(new_body, None, _rw_consumers, ["tirx.Evaluate"])
+
     return _update_root_sblock(func, new_root_body=new_body)
 
 
@@ -1863,7 +2456,7 @@ def _inject_b1_layout_map(
         if buf.data in layout_map:
             continue
         is_wgmma_op = (bname in wgmma_a_bufs) or (bname in wgmma_b_bufs)
-        is_tma = bool(contract.can_async_copy and arch.supports_tma)
+        is_tma = bool(contract.can_async_copy and (arch.supports_tma or arch.mma_isa != "wgmma"))
         elem_bits = int(edge.elem_bits)
         try:
             if bname in lin_smem:
@@ -1892,7 +2485,62 @@ def _inject_b1_layout_map(
     if root.annotations and "tl.launch_threads" in root.annotations and root.annotations["tl.launch_threads"]:
         block_threads = max(32, _as_int(root.annotations["tl.launch_threads"][0], 128))
 
-    if lock_fragments and block_threads <= 128:
+    if lock_fragments and arch.mma_isa != "wgmma":
+        # Ampere (`sm_80`, `mma.sync`) Route B1 Fragment Locking:
+        # Match TileLang `GemmMMA` (`mma_macro_generator.py`) exact `(m_warp, n_warp)` warp partition,
+        # contiguous warp tiles, and `mma_a` / `mma_b` / `mma_c` replicate factors across 128t & 256t!
+        from laypipe.core.infer import compute_warp_partition
+
+        num_warps_cta = max(1, block_threads // arch.warp_size)
+        gemm_calls: list[tuple[str | None, str | None, str | None, bool, bool, int, int, int, int]] = []
+
+        def _scan_ampere_gemms(n: Any) -> None:
+            if isinstance(n, tirx.Call) and str(n.op.name) in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(n.args) >= 8:
+                gemm_calls.append((
+                    _region_buf_name(n.args[0]),
+                    _region_buf_name(n.args[1]),
+                    _region_buf_name(n.args[2]),
+                    bool(_as_int(n.args[3], 0)),
+                    bool(_as_int(n.args[4], 0)),
+                    _as_int(n.args[5], 0),
+                    _as_int(n.args[6], 0),
+                    _as_int(n.args[7], 0),
+                    _as_int(n.args[8], 0) if len(n.args) > 8 else 0,
+                ))
+
+        post_order_visit(root.body, _scan_ampere_gemms)
+        for ra, rb, rc, ta, tb, gm_m, gm_n, _gm_k, pol in gemm_calls:
+            part = compute_warp_partition(gm_m, gm_n, num_warps_cta, arch, policy=pol)
+            if part is None:
+                continue
+            mw_a, nw_a = part
+            for bn, role, is_tr in ((ra, "mma_a", ta), (rb, "mma_b", tb), (rc, "mma_c", False)):
+                if not bn or bn not in allocs or bn in reduce_dst_bufs:
+                    continue
+                buf = allocs[bn]
+                if "fragment" not in str(buf.scope()) or len(buf.shape) != 2 or buf.data in layout_map:
+                    continue
+                eb = _tir_dtype_bits(str(buf.dtype))
+                if arch.mma_isa == "mfma":
+                    frag = _build_amd_mfma_fragment(
+                        (_as_int(buf.shape[0], 1), _as_int(buf.shape[1], 1)),
+                        role, mw_a, nw_a, eb, arch=arch, transposed=is_tr,
+                    )
+                else:
+                    frag = _build_ampere_mma_fragment(
+                        (_as_int(buf.shape[0], 1), _as_int(buf.shape[1], 1)),
+                        role, mw_a, nw_a, eb, transposed=is_tr,
+                    )
+                if frag is not None and int(frag.get_thread_size()) == block_threads:
+                    layout_map[buf.data] = frag
+
+        for dst_bn, src_bn in f_aliases:
+            if dst_bn in allocs and src_bn in allocs:
+                sb, db = allocs[src_bn], allocs[dst_bn]
+                if sb.data in layout_map and db.data not in layout_map:
+                    layout_map[db.data] = layout_map[sb.data]
+
+    elif lock_fragments and block_threads <= 128:
         from laypipe.core.infer import _cta_warp_bits, _mma_rowcol_layout
         _, fwd, bwd = infer_conflicts(graph, arch)
         n_warp_cta = _cta_warp_bits(graph, arch)
@@ -2018,7 +2666,7 @@ def lower_tilelang_layout_plan(
             cur = _lower_gemm_transpose_dual(cur, graph, rw, transposed_bufs)
             handled_nodes.update(graph.nodes.keys())
         elif kind == "paired_contraction_k":
-            cur = _lower_paired_contraction_k(cur, graph, rw, repack_fns)
+            cur = _lower_paired_contraction_k(cur, graph, rw, repack_fns, arch=arch)
             if "lhs_edge" in rw:
                 le = graph.edges[rw["lhs_edge"]]
                 handled_nodes.add(le.src_op)
@@ -2028,6 +2676,17 @@ def lower_tilelang_layout_plan(
 
     # 2. Lower any remaining general `node_pis` GF(2) permutations on `elem`/`cast` nodes
     cur = _lower_node_pis(cur, graph, layout_plan, handled_nodes)
+
+    # 2b. Ampere/CDNA (`arch.mma_isa != 'wgmma'`): SR dequant-GEMM intra-tile 128-bit PrepackHBM + FullCol
+    if arch.mma_isa != "wgmma":
+        cur = _lower_ampere_sr_dequant_prepack(
+            cur, graph, layout_plan, repack_fns, arch,
+            transposed_bufs, linear_smem_bufs, frag_alias_pairs,
+        )
+
+    # 2c. Apply general 2D warp/wavefront grid policies (`FullRow`/`FullCol`/`Square`) from `core/`
+    if arch.supports_2d_warp_grid and layout_plan.warp_policies:
+        cur = _apply_warp_policies(cur, graph, layout_plan, arch)
 
     # 3. Lower any standalone PrepackHBM static_weight repacks not covered by dual/paired rewrites
     cur = _lower_standalone_prepacks(cur, graph, layout_plan, repack_fns, transposed_bufs)

@@ -238,6 +238,7 @@ def _make_gluon_launcher(
         call_kwargs: dict[str, Any],
     ) -> list[Any]:
         gl_call_args: list[Any] = []
+        ptr_tensors: dict[str, Any] = {}
         n_pos = len(call_args)
         for pname, pos_i, spec, rfn in param_plan:
             if 0 <= pos_i < n_pos:
@@ -253,16 +254,23 @@ def _make_gluon_launcher(
                     t = _unwrap_tensor(val)
                     if rfn is not None:
                         t = wcache.get_or_repack(pname, t, ptag, rfn)
-                ckey = (pname, int(t.data_ptr()), t.shape, t.stride())
-                desc = desc_cache.get(ckey)
-                if desc is None:
-                    desc = _make_gluon_descriptor(t, spec)
-                    if len(desc_cache) > 64:
-                        desc_cache.clear()
-                    desc_cache[ckey] = desc
-                gl_call_args.append(desc)
+                if spec.is_pointer:
+                    gl_call_args.append(t)
+                    ptr_tensors[pname] = t
+                else:
+                    ckey = (pname, int(t.data_ptr()), t.shape, t.stride())
+                    desc = desc_cache.get(ckey)
+                    if desc is None:
+                        desc = _make_gluon_descriptor(t, spec)
+                        if len(desc_cache) > 64:
+                            desc_cache.clear()
+                        desc_cache[ckey] = desc
+                    gl_call_args.append(desc)
             else:
                 gl_call_args.append(val)
+        for pname in res.pointer_params:
+            t = ptr_tensors[pname]
+            gl_call_args.extend((int(t.stride(-2)), int(t.stride(-1)), int(t.shape[-2]), int(t.shape[-1])))
         return gl_call_args
 
     def _run(*call_args: Any, grid: Any = None, prepacked: dict[str, Any] | None = None, **call_kwargs: Any) -> Any:
@@ -376,7 +384,8 @@ def lower_and_compile(
     g_use = graph
     if g_use is None:
         g_use = extract_graph(
-            jit_fn, sample_args, ce, static_weights=static_weights, arch=spec, grid=grid
+            jit_fn, sample_args, ce, static_weights=static_weights, arch=spec, grid=grid,
+            num_warps=int(plan.pipeline.num_warps or 4),
         )
 
     res = lower_triton_to_gluon(g_use, plan, arch=spec)
@@ -386,7 +395,12 @@ def lower_and_compile(
         else (type(a).__name__, str(a))
         for a in sample_args
     )
-    ckey = (res.source_sha256, res.num_warps, arg_sig, tuple(grid))
+    repack_sig = (
+        tuple(sorted(res.repack_fns.keys())),
+        tuple((rp.get("tensor_name"), rp.get("P_rows"), rp.get("c_off")) for rp in plan.layout.repacks),
+        tuple((rw.get("kind"), rw.get("P_k_rows"), rw.get("c_k")) for rw in plan.layout.rewrites),
+    )
+    ckey = (spec.name, res.source_sha256, res.num_warps, arg_sig, tuple(grid), repack_sig)
     if ckey in _COMPILE_CACHE:
         prev = _COMPILE_CACHE[ckey]
         if weight_cache is not None:
@@ -395,23 +409,32 @@ def lower_and_compile(
                 gl_fn, jit_fn, res, default_grid=grid, weight_cache=weight_cache,
                 plan_tag=plan.tag or res.source_sha256[:12],
             )
-            return replace(prev, plan=plan, kernel=new_launcher, prepare_launch=new_prep)
-        return replace(prev, plan=plan)
+            return replace(prev, plan=plan, repack_fns=res.repack_fns, kernel=new_launcher, prepare_launch=new_prep)
+        return replace(prev, plan=plan, repack_fns=res.repack_fns)
 
     gl_fn = _load_gluon_function(res, cache_dir=cache_dir)
 
-    # Build warmup GlTensorDesc arguments (repacking static weights so tensor shape matches transposed block_shape!)
+    # Build warmup arguments (GlTensorDesc on Hopper TMA; raw/repacked Tensor + stride/dim scalars on Ampere)
     bound = _bind_arg_map(jit_fn, sample_args, ce)
     gl_warmup_args: list[Any] = []
+    warmup_ptr_tensors: dict[str, Any] = {}
     for pname in res.runtime_params:
         val = bound[pname]
         if pname in res.desc_specs:
+            dspec = res.desc_specs[pname]
             t = _unwrap_tensor(val)
             if pname in res.repack_fns:
                 t = res.repack_fns[pname](t)
-            gl_warmup_args.append(_make_gluon_descriptor(t, res.desc_specs[pname]))
+            if dspec.is_pointer:
+                gl_warmup_args.append(t)
+                warmup_ptr_tensors[pname] = t
+            else:
+                gl_warmup_args.append(_make_gluon_descriptor(t, dspec))
         else:
             gl_warmup_args.append(val)
+    for pname in res.pointer_params:
+        t = warmup_ptr_tensors[pname]
+        gl_warmup_args.extend((int(t.stride(-2)), int(t.stride(-1)), int(t.shape[-2]), int(t.shape[-1])))
 
     ck = gl_fn.warmup(*gl_warmup_args, grid=grid, num_warps=res.num_warps)
     if hasattr(ck, "_init_handles"):
@@ -507,7 +530,8 @@ def tune_triton_kernel(
     # (general value + role-based resolution: works for arbitrary user tile param names!).
     arg_names = list(getattr(jit_fn, "arg_names", ()))
     desc_axis_keys: dict[str, list[str | None]] = {}
-    if args_fn is None and any(bool(td) for td in tile_cfgs):
+    has_desc_arg = any(hasattr(a, "base") and hasattr(a, "block_shape") for a in sample_args)
+    if args_fn is None and has_desc_arg and any(bool(td) for td in tile_cfgs):
         base_g = extract_graph(
             jit_fn, sample_args, base_ce, static_weights=static_weights, arch=spec, grid=_grid_for_tile({})
         )
@@ -599,11 +623,16 @@ def tune_triton_kernel(
             if max_wgmma_mn[0] >= 128 and max_wgmma_mn[1] >= 128:
                 g.attrs["num_warps"] = 8
         _, lplans = solve_graph_layouts(g, spec)
-        # Filter to G2S/TMA-compatible plans on Hopper TMA descriptors (avoid wasting shortlist slots on G2R)
+        # Filter to G2S/TMA-compatible plans on Hopper TMA descriptors and A100 in-loop 2D cp.async loads
+        def _is_async_g2s_load(src_n: Any) -> bool:
+            if src_n.attrs.get("is_descriptor"):
+                return True
+            return (not spec.supports_tma) and (src_n.loop_id is not None) and (len(src_n.shape) == 2)
+
         g2s_plans = [
             lp for lp in lplans
             if all(
-                (c.scope == "shared" or not g.nodes[g.edges[eid].src_op].attrs.get("is_descriptor"))
+                (c.scope == "shared" or not _is_async_g2s_load(g.nodes[g.edges[eid].src_op]))
                 for eid, c in lp.contracts.items()
                 if g.nodes[g.edges[eid].src_op].kind == "load"
             )

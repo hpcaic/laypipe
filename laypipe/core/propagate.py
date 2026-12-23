@@ -234,6 +234,35 @@ def _build_single_plan(
 # 3. Closed 4-tier Absorption Mechanisms (Mech 0 / 1 / 2 / 3)
 # ---------------------------------------------------------------------------
 
+def _feeds_scalar_dequant_mma(graph: Graph, load_node: Node, edge: Edge, arch: ArchSpec) -> bool:
+    """Return True iff a sub-16-bit Load feeds dequant (`elem`/`cast`) into an MMA port with no hardware ldmatrix.
+
+    - On Hopper (`wgmma`): always False (WGMMA RS uses `ldmatrix` on LHS, SMEM descriptor on RHS).
+    - On Ampere (`mma.sync`, `supports_ldmatrix=True`): True for `mma.rhs` (SR weight dequant has no ldmatrix).
+    - On non-ldmatrix arches (AMD CDNA `mfma`, `supports_ldmatrix=False`): True for both `mma.lhs` and `mma.rhs`.
+    """
+    if arch.mma_isa == "wgmma" or load_node.elem_bits >= 16:
+        return False
+    dst_n = graph.nodes[edge.dst_op]
+    if dst_n.kind not in ("elem", "cast"):
+        return False
+    target_ports = ("rhs",) if arch.supports_ldmatrix else ("lhs", "rhs")
+    stack = [dst_n.id]
+    seen: set[int] = set()
+    while stack:
+        u = stack.pop()
+        if u in seen:
+            continue
+        seen.add(u)
+        for oe in graph.out_edges(u):
+            dn = graph.nodes[oe.dst_op]
+            if dn.kind in ("mma", "wgmma") and oe.dst_port in target_ports and oe.elem_bits > load_node.elem_bits:
+                return True
+            if dn.kind in ("elem", "cast"):
+                stack.append(dn.id)
+    return False
+
+
 def emit_load_mechanisms(
     graph: Graph,
     load_node: Node,
@@ -306,22 +335,27 @@ def emit_load_mechanisms(
         is_trans = edge.view_perm == (1, 0) or _is_pure_2d_transpose_mismatch(L_s_ld, L_d_ld, load_node.shape)
         sw, bc = synthesize_swizzle(
             [_smem_read_port_phi(L_d_ld, smem_bits)], smem_bits, load_node.elem_bits,
-            tma_restricted=arch.supports_tma, access_bytes=16,
+            tma_restricted=arch.supports_tma, access_bytes=16, smem_banks=arch.smem_banks,
         )
         if not is_trans or (load_node.elem_bits in arch.ldsm_trans_bits):
             action = "mech2_g2s_ldsm_trans" if is_trans else "mech2_g2s_ldsm"
+            bc_eff = bc
+            if _feeds_scalar_dequant_mma(graph, load_node, edge, arch):
+                # Without intra-tile 128-bit PrepackHBM, sub-16-bit non-ldmatrix dequant falls back
+                # to narrow scalar SMEM/LDS loads (4x-8x issue/bank penalty).
+                bc_eff = max(bc, 32 // max(1, load_node.elem_bits))
             c = CarrierContract(
                 edge_id=edge.id, scope="shared", loop_id=lid, loop_depth=depth, phase=phase,
                 smem_map=eye_f2(smem_bits), swizzle=sw, tile_bytes=tbytes, extra_smem_bytes=tbytes,
                 can_async_copy=True, last_use_op=edge.dst_op, early_release=True,
-                gmem_sectors_32b=ideal_sec, shfl_words=0, bar_ops=0, bank_conflict_way=bc, call_action=action,
+                gmem_sectors_32b=ideal_sec, shfl_words=0, bar_ops=0, bank_conflict_way=bc_eff, call_action=action,
             )
             plans.append(_build_single_plan(graph, action, edge, c, L_d_dst, fp_steps))
         else:
-            # No hardware ldsm.trans for this dtype (e.g. FP8): try SMEM Law 2 LDS.128 + SHFL!
+            # No hardware ldsm.trans for this dtype (e.g. FP8 or AMD CDNA): try SMEM Law 2 LDS.128 + SHFL!
             f_smem = factorize_filtration(
                 L_d_ld, load_node.elem_bits, vec_bits, arch.max_smem_shfl_rounds,
-                direction="load", smem_addr_mat=eye_f2(smem_bits), access_bytes=16,
+                direction="load", smem_addr_mat=eye_f2(smem_bits), access_bytes=16, smem_banks=arch.smem_banks,
             )
             shfl_w = f_smem.rounds * _regs_per_thread(L_d_ld) if f_smem is not None else 0
             bc_s = f_smem.bank_conflict_way if f_smem is not None else bc
