@@ -77,13 +77,27 @@ laypipe/
 │   ├── test_triton_gluon_lowering.py      # H100 Triton/Gluon 自动 Lowering E2E 测试
 │   ├── test_a100_e2e.py                   # A100 TileLang 端到端精度、PTX 与 tune_tilelang_kernel 测试
 │   └── test_a100_triton_gluon_e2e.py      # A100 Triton/Gluon 端到端精度、PTX、无竞争屏障与 H100 不变性测试
-└── benchmarks/
-    ├── bench_layout_only.py               # H100 TileLang Layout-Only 三方对比基准
-    ├── bench_joint_ablation.py            # H100 TileLang 5 路阶段顺序消融与 Joint 调优基准
-    ├── bench_triton_gluon_2x2.py          # H100 Native Triton vs LayPipe-Gluon 同编译器基准
-    ├── bench_a100_layout_only.py          # A100 TileLang Layout-Only 三方对比基准
-    ├── bench_a100_joint_ablation.py       # A100 TileLang 10 算子 5 路消融与 Joint 调优基准
-    └── bench_a100_triton_gluon.py         # A100 Native Triton vs LayPipe-Gluon 7 算子同编译器基准
+├── benchmarks/
+│   ├── bench_layout_only.py               # H100 TileLang Layout-Only 三方对比基准
+│   ├── bench_joint_ablation.py            # H100 TileLang 5 路阶段顺序消融与 Joint 调优基准
+│   ├── bench_triton_gluon_2x2.py          # H100 Native Triton vs LayPipe-Gluon 同编译器基准
+│   ├── eval_h100_tilelang.py              # H100 TileLang 10 算子完整评测套件
+│   ├── eval_h100_triton.py                # H100 Triton/Gluon 10 算子完整评测套件
+│   ├── plot_paper_results.py              # H100 论文图表生成脚本（输出至 results/H100/figures/）
+│   ├── bench_a100_layout_only.py          # A100 TileLang Layout-Only 三方对比基准
+│   ├── bench_a100_joint_ablation.py       # A100 TileLang 10 算子 5 路消融与 Joint 调优基准
+│   ├── bench_a100_triton_gluon.py         # A100 Native Triton vs LayPipe-Gluon 7 算子同编译器基准
+│   ├── exp1_e2e_strongest_baselines.py    # A100 双后端最强基线端到端对比套件
+│   ├── exp2_joint_ablation.py             # A100 双后端 6 路联合优化消融套件
+│   ├── exp3_tuning_efficiency.py          # A100 双后端调优效率与 Reuse-R 摊销套件
+│   └── plot_figures.py                    # A100 实验图表生成脚本（输出至 results/A100/figures/）
+├── results/
+│   ├── H100/                              # H100 原始评测 JSON 与 6 张 300-DPI 高清图表（figures/）
+│   └── A100/                              # A100 原始评测 JSON 与 4 张 300-DPI 高清图表（figures/）
+└── docs/
+    ├── EVALUATION_SUMMARY.md              # H100 & A100 跨架构双后端实验总结报告
+    ├── H100_EVALUATION_REPORT.md          # H100 详细评测与性能根因分析报告
+    └── A100_EXPERIMENTAL_REPORT.md        # A100 详细评测与性能归因报告
 ```
 
 ---
@@ -343,18 +357,24 @@ python benchmarks/bench_a100_joint_ablation.py # A100 TileLang 10 算子 5 路�
 python benchmarks/bench_a100_triton_gluon.py   # A100 Native Triton vs LayPipe-Gluon 7 算子同编译器对比
 ```
 
-### 5.3 A100-SXM4-80GB 双后端实测摘要
+### 5.3 H100 & A100 双后端评测报告与实测摘要
 
-| Workload (A100-SXM4-80GB) | TileLang 端：Native → LayPipe Joint | Triton 端：Native → LayPipe-Gluon Joint | Triton 端 Layout-Only（同配置） |
-| :--- | :---: | :---: | :---: |
-| **Marlin W8A16 INT8** (`1024×4096×4096`) | `0.3502 → 0.2898 ms` (**1.208×**) | `0.3123 → 0.2898 ms` (**1.078×**) | **1.153×–1.198×** |
-| **Marlin W4A16 uint4** (`1024×4096×4096`) | `0.3594 → 0.3133 ms` (**1.147×**) | — | — |
-| **Llama3-70B FFN INT8** (`256×14336×4096`, non-pow2) | `1.4367 → 1.1520 ms` (FP8, **1.247×**) | `0.3072 → 0.2427 ms` (**1.266×**) | **1.150×–1.228×** |
-| **W8A16 SwiGLU INT8** (`1024×4096×4096`) | `0.6840 → 0.5601 ms` (**1.221×**) | `0.5693 → 0.5038 ms` (**1.130×**) | **2.518×–2.548×** |
-| **Gated GEMM FP16** (`2048×4096×4096`) | `2.9317 → 0.7916 ms` (**3.704×**) | `0.8899 → 0.5222 ms` (**1.704×**) | **2.445×–2.977×** |
-| **Two-GEMM Transpose FP16** (`512×16, 128×128×64`) | `0.3789 → 0.3635 ms` (**1.042×**) | `0.3553 → 0.3594 ms` (**0.989×**, -32KB SMEM) | **1.114×–1.122×** |
-| **INT8 FlashAttention GQA-Decode** (`B=16, H=64, S=4096, D=128`) | `0.1229 → 0.1178 ms` (**1.043×**) | `0.1331 → 0.1290 ms` (**1.032×**) | **1.080×–1.120×** |
-| **INT8 FlashAttention Prefill** (`B=4, H=8, S=4096, D=128`) | — | `1.3640 → 1.2780 ms` (**1.067×**) | **1.094×–1.404×** |
+完整评测数据、PTX 硬件归因、联合消融与调优效率分析请参阅：
+- 跨架构总览报告：[docs/EVALUATION_SUMMARY.md](docs/EVALUATION_SUMMARY.md)
+- H100 (`sm_90a`) 详细报告：[docs/H100_EVALUATION_REPORT.md](docs/H100_EVALUATION_REPORT.md)（TileLang 10 算子 GeoMean **1.567×**，Triton/Gluon 10 算子 GeoMean **1.483×**）
+- A100 (`sm_80`) 详细报告：[docs/A100_EXPERIMENTAL_REPORT.md](docs/A100_EXPERIMENTAL_REPORT.md)（1380–1410 MHz 锁频 + 256MB L2 冲刷；TileLang 8 算子 **1.308×** vs Naive / **1.151×** vs Expert，Triton/Gluon 8 算子 **1.238×** vs Naive / **1.189×** vs Expert）
+
+| Workload (A100-SXM4-80GB, 锁频 + L2 冲刷) | TileLang：Naive / Expert → LayPipe | Triton/Gluon：Naive / Expert → LayPipe-Gluon |
+| :--- | :---: | :---: |
+| **Marlin W8A16 Prefill** (`1024×4096×4096`) | `0.2427 / 0.2386 → 0.2048 ms` (**1.185× / 1.165×**) | `0.2959 / 0.2524 → 0.2243 ms` (**1.320× / 1.126×**) |
+| **Marlin W8A16 Decode** (`64×4096×4096`) | `0.0512 → 0.0410 ms` (**1.250×**) | `0.0584 → 0.0502 ms` (**1.163×**) |
+| **Marlin W4A16 UINT4** (`1024×4096×4096`) | `0.2150 → 0.2089 ms` (**1.029×**) | — |
+| **Llama3-70B FFN** (`256×14336×4096`, non-pow2) | `0.2089 → 0.2079 ms` (W4, **1.005×**) | `0.2939 / 0.2509 → 0.2253 ms` (W8, **1.305× / 1.114×**) |
+| **W8A16 SwiGLU INT8** (`1024×4096×4096`) | `0.4454 → 0.4116 ms` (**1.082×**, `166.9 TF`) | `0.5571 → 0.3963 ms` (**1.406×**, `173.4 TF`) |
+| **Gated GEMM FP16** (`2048×4096×4096`) | `2.3603 / 0.8643 → 0.4956 ms` (**4.762× / 1.744×**) | `0.8704 → 0.5161 ms` (**1.687×**) |
+| **Two-GEMM Transpose FP16** (`512×16, 128×128×64`) | `0.3512 → 0.3471 ms` (**1.012×**) | `0.3584 → 0.3564 ms` (**1.006×**) |
+| **INT8 FlashAttention GQA-Decode** (`16×64×4096×128`) | `0.0942 → 0.0881 ms` (**1.070×**) | `0.0973 → 0.0901 ms` (**1.080×**) |
+| **INT8 FlashAttention Prefill** (`4×8×4096×128`) | — | `1.3343 → 1.2503 ms` (**1.067×**, `219.8 TOPS`) |
 
 ### 5.4 多架构自动探测与扩展（H100 / A100 / AMD MI250 & MI300）
 

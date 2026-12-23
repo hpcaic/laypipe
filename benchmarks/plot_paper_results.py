@@ -1,6 +1,6 @@
 """Publication-Quality Figure Generator for H100 Dual-Backend LayPipe Evaluation (`plot_paper_results.py`).
 
-Reads `results/h100_tilelang_eval.json` and `results/h100_triton_eval.json` and emits 6 crisp 300-DPI figures:
+Reads `results/H100/h100_tilelang_eval.json` and `results/H100/h100_triton_eval.json` and emits 6 crisp 300-DPI figures:
   1. fig1_e2e_dual_backend.png    — End-to-End Speedup (TileLang + Triton, 10 workloads each + GeoMean)
   2. fig2_ablation_necessity.png  — Joint Layout x Pipeline Ablation (6-way TileLang + 4-way Triton)
   3. fig3_hardware_breakdown.png  — Microarchitectural PTX Counter & SMEM/Occupancy/TFLOPS Root-Cause Analysis
@@ -529,9 +529,9 @@ def plot_fig6_reuse_r(tl_data: dict[str, Any], tr_data: dict[str, Any], out_dir:
 
 
 def main() -> None:
-    tl_path = "results/h100_tilelang_eval.json"
-    tr_path = "results/h100_triton_eval.json"
-    out_dir = "results/figures"
+    tl_path = "results/H100/h100_tilelang_eval.json"
+    tr_path = "results/H100/h100_triton_eval.json"
+    out_dir = "results/H100/figures"
     os.makedirs(out_dir, exist_ok=True)
 
     tl_data = json.load(open(tl_path, encoding="utf-8"))

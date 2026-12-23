@@ -1,0 +1,945 @@
+[
+  {
+    "backend": "triton",
+    "name": "Marlin W8A16 INT8 (1024x4096x4096)",
+    "native_best": {
+      "ms": 0.2969599962234497,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tel": {
+        "regs": 181,
+        "spill": 0,
+        "smem": 61440,
+        "cta": 2,
+        "cp": 58,
+        "ldv4": 8,
+        "ldu8_16": 64,
+        "sts": 8,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 6,
+        "mma": 64
+      }
+    },
+    "pipeline_first": {
+      "ms": 0.2969599962234497,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tel": {
+        "regs": 181,
+        "spill": 0,
+        "smem": 61440,
+        "cta": 2,
+        "cp": 58,
+        "ldv4": 8,
+        "ldu8_16": 64,
+        "sts": 8,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 6,
+        "mma": 64
+      }
+    },
+    "layout_only_s2": {
+      "ms": 0.22630399465560913,
+      "clk_mhz": 1395,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 128,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 4,
+        "cp": 20,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    },
+    "layout_first_stage_sweep": {
+      "ms": 0.22630399465560913,
+      "clk_mhz": 1395,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 128,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 4,
+        "cp": 20,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    },
+    "rewrite_native_triton_pp": {
+      "ms": 0.2519040107727051,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tel": {
+        "regs": 166,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 3,
+        "cp": 42,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 9,
+        "ldm": 4,
+        "shfl": 0,
+        "bar": 10,
+        "mma": 64
+      },
+      "rewrite_label": "Wq_NK"
+    },
+    "laypipe_full_joint": {
+      "ms": 0.2252800017595291,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 128,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 4,
+        "cp": 20,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    }
+  },
+  {
+    "backend": "triton",
+    "name": "Llama3-70B FFN INT8 (256x14336x4096)",
+    "native_best": {
+      "ms": 0.2949120104312897,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 181,
+        "spill": 0,
+        "smem": 40960,
+        "cta": 2,
+        "cp": 44,
+        "ldv4": 8,
+        "ldu8_16": 64,
+        "sts": 8,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 64
+      }
+    },
+    "pipeline_first": {
+      "ms": 0.2949120104312897,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 181,
+        "spill": 0,
+        "smem": 40960,
+        "cta": 2,
+        "cp": 44,
+        "ldv4": 8,
+        "ldu8_16": 64,
+        "sts": 8,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 64
+      }
+    },
+    "layout_only_s2": {
+      "ms": 0.2242559939622879,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 128,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 4,
+        "cp": 20,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    },
+    "layout_first_stage_sweep": {
+      "ms": 0.2242559939622879,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 128,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 4,
+        "cp": 20,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    },
+    "rewrite_native_triton_pp": {
+      "ms": 0.2519040107727051,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tel": {
+        "regs": 166,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 3,
+        "cp": 42,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 9,
+        "ldm": 4,
+        "shfl": 0,
+        "bar": 10,
+        "mma": 64
+      },
+      "rewrite_label": "Wq_NK"
+    },
+    "laypipe_full_joint": {
+      "ms": 0.2242559939622879,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 128,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 4,
+        "cp": 20,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    }
+  },
+  {
+    "backend": "triton",
+    "name": "W8A16 SwiGLU INT8 (1024x4096x4096)",
+    "native_best": {
+      "ms": 0.5560320019721985,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 255,
+        "spill": 72,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 71,
+        "ldv4": 8,
+        "ldu8_16": 128,
+        "sts": 10,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 11,
+        "mma": 128
+      }
+    },
+    "pipeline_first": {
+      "ms": 0.4638719856739044,
+      "clk_mhz": 1395,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 255,
+        "spill": 24,
+        "smem": 73728,
+        "cta": 2,
+        "cp": 43,
+        "ldv4": 16,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 9,
+        "mma": 128
+      }
+    },
+    "layout_only_s2": {
+      "ms": 0.3983359932899475,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 28,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 32,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "layout_first_stage_sweep": {
+      "ms": 0.3983359932899475,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 28,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 32,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "rewrite_native_triton_pp": {
+      "ms": 0.5713919997215271,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 255,
+        "spill": 80,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 47,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 10,
+        "ldm": 8,
+        "shfl": 0,
+        "bar": 11,
+        "mma": 128
+      },
+      "rewrite_label": "Wgu_NK"
+    },
+    "laypipe_full_joint": {
+      "ms": 0.3983359932899475,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 28,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 32,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    }
+  },
+  {
+    "backend": "triton",
+    "name": "Gated GEMM FP16 (2048x4096x4096)",
+    "native_best": {
+      "ms": 0.8734719753265381,
+      "clk_mhz": 1410,
+      "err": 0.0001220703125,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tel": {
+        "regs": 166,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 3,
+        "cp": 30,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 12,
+        "ldm": 24,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    },
+    "pipeline_first": {
+      "ms": 0.5242879986763,
+      "clk_mhz": 1395,
+      "err": 0.0001220703125,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_g2s_ldsm+mech2_g2s_ldsm_trans+mech2_g2s_ldsm_trans+mech2_smem_store",
+      "tel": {
+        "regs": 168,
+        "spill": 0,
+        "smem": 65536,
+        "cta": 2,
+        "cp": 36,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 32,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 64
+      }
+    },
+    "layout_only_s2": {
+      "ms": 0.5355520248413086,
+      "clk_mhz": 1335,
+      "err": 0.0001220703125,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_g2s_ldsm+mech2_g2s_ldsm_trans+mech2_g2s_ldsm_trans+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 168,
+        "spill": 0,
+        "smem": 65536,
+        "cta": 2,
+        "cp": 36,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 32,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 64
+      }
+    },
+    "layout_first_stage_sweep": {
+      "ms": 0.5355520248413086,
+      "clk_mhz": 1335,
+      "err": 0.0001220703125,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_g2s_ldsm+mech2_g2s_ldsm_trans+mech2_g2s_ldsm_trans+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 168,
+        "spill": 0,
+        "smem": 65536,
+        "cta": 2,
+        "cp": 36,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 32,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 64
+      }
+    },
+    "rewrite_native_triton_pp": {
+      "ms": 0.449535995721817,
+      "clk_mhz": 1395,
+      "err": 0.0001220703125,
+      "tile": {
+        "BM": 128,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 98304,
+        "cta": 1,
+        "cp": 83,
+        "ldv4": 16,
+        "ldu8_16": 0,
+        "sts": 16,
+        "ldm": 48,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      },
+      "rewrite_label": "GT_Pre"
+    },
+    "laypipe_full_joint": {
+      "ms": 0.48742398619651794,
+      "clk_mhz": 1380,
+      "err": 0.0001220703125,
+      "tile": {
+        "BM": 128,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tag": "and[mech3_smem_new_buf+mech2_prepack_hbm_shared]+mech2_prepack_hbm_shared+mech2_g2s_ldsm_trans+mech1_shfl_2r_stg128|E0:shared",
+      "tel": {
+        "regs": 255,
+        "spill": 8,
+        "smem": 147456,
+        "cta": 1,
+        "cp": 79,
+        "ldv4": 16,
+        "ldu8_16": 0,
+        "sts": 16,
+        "ldm": 48,
+        "shfl": 0,
+        "bar": 9,
+        "mma": 128
+      }
+    }
+  },
+  {
+    "backend": "triton",
+    "name": "Two-GEMM Transpose FP16 (512x16, 128x128x64)",
+    "native_best": {
+      "ms": 0.3604480028152466,
+      "clk_mhz": 1350,
+      "err": 0.00048828125,
+      "tile": {
+        "num_warps": 8
+      },
+      "stages": 3,
+      "warps": 8,
+      "tel": {
+        "regs": 246,
+        "spill": 0,
+        "smem": 163840,
+        "cta": 1,
+        "cp": 59,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 40,
+        "ldm": 116,
+        "shfl": 0,
+        "bar": 6,
+        "mma": 192
+      }
+    },
+    "pipeline_first": {
+      "ms": 0.3604480028152466,
+      "clk_mhz": 1350,
+      "err": 0.00048828125,
+      "tile": {
+        "num_warps": 8
+      },
+      "stages": 3,
+      "warps": 8,
+      "tel": {
+        "regs": 246,
+        "spill": 0,
+        "smem": 163840,
+        "cta": 1,
+        "cp": 59,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 40,
+        "ldm": 116,
+        "shfl": 0,
+        "bar": 6,
+        "mma": 192
+      }
+    },
+    "layout_only_s2": {
+      "ms": 0.35942399501800537,
+      "clk_mhz": 1395,
+      "err": 0.00048828125,
+      "tile": {
+        "num_warps": 8
+      },
+      "stages": 2,
+      "warps": 8,
+      "tag": "mech1_ldg_shfl_2r+mech1_ldg_shfl_2r+and[mech3_smem_new_buf+mech2_g2s_direct]+mech2_g2s_ldsm_trans+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 131072,
+        "cta": 1,
+        "cp": 36,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 108,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 192
+      }
+    },
+    "layout_first_stage_sweep": {
+      "ms": 0.35942399501800537,
+      "clk_mhz": 1395,
+      "err": 0.00048828125,
+      "tile": {
+        "num_warps": 8
+      },
+      "stages": 2,
+      "warps": 8,
+      "tag": "mech1_ldg_shfl_2r+mech1_ldg_shfl_2r+and[mech3_smem_new_buf+mech2_g2s_direct]+mech2_g2s_ldsm_trans+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 131072,
+        "cta": 1,
+        "cp": 36,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 108,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 192
+      }
+    },
+    "rewrite_native_triton_pp": {
+      "ms": 0.46694400906562805,
+      "clk_mhz": 1410,
+      "err": 0.00048828125,
+      "tile": {
+        "num_warps": 8
+      },
+      "stages": 1,
+      "warps": 8,
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 1,
+        "cp": 0,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 24,
+        "ldm": 108,
+        "shfl": 0,
+        "bar": 20,
+        "mma": 192
+      },
+      "rewrite_label": "DualT"
+    },
+    "laypipe_full_joint": {
+      "ms": 0.35839998722076416,
+      "clk_mhz": 1395,
+      "err": 0.00048828125,
+      "tile": {
+        "num_warps": 8
+      },
+      "stages": 2,
+      "warps": 8,
+      "tag": "mech1_ldg_shfl_2r+mech1_ldg_shfl_2r+and[mech3_smem_new_buf+mech2_g2s_direct]+mech2_g2s_ldsm_trans+mech2_smem_store",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 131072,
+        "cta": 1,
+        "cp": 36,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 108,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 192
+      }
+    }
+  },
+  {
+    "backend": "triton",
+    "name": "INT8 FlashAttention Prefill (B=4, H=8, S=4096, D=128)",
+    "native_best": {
+      "ms": 1.3352960348129272,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 64,
+        "BN": 128
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 249,
+        "spill": 0,
+        "smem": 81920,
+        "cta": 2,
+        "cp": 56,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 64,
+        "ldm": 48,
+        "shfl": 40,
+        "bar": 13,
+        "mma": 128
+      }
+    },
+    "pipeline_first": {
+      "ms": 1.3352960348129272,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 64,
+        "BN": 128
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 249,
+        "spill": 0,
+        "smem": 81920,
+        "cta": 2,
+        "cp": 56,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 64,
+        "ldm": 48,
+        "shfl": 40,
+        "bar": 13,
+        "mma": 128
+      }
+    },
+    "layout_only_s2": {
+      "ms": 1.2503039836883545,
+      "clk_mhz": 1410,
+      "err": 0.103515625,
+      "tile": {
+        "BM": 64,
+        "BN": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech1_ldg_shfl_2r+mech2_g2s_lds_shfl_0r+mech1_shfl_2r_stg128|E1:shared",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 73728,
+        "cta": 2,
+        "cp": 42,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 76,
+        "shfl": 8,
+        "bar": 8,
+        "mma": 128
+      }
+    },
+    "layout_first_stage_sweep": {
+      "ms": 1.2503039836883545,
+      "clk_mhz": 1410,
+      "err": 0.103515625,
+      "tile": {
+        "BM": 64,
+        "BN": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech1_ldg_shfl_2r+mech2_g2s_lds_shfl_0r+mech1_shfl_2r_stg128|E1:shared",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 73728,
+        "cta": 2,
+        "cp": 42,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 76,
+        "shfl": 8,
+        "bar": 8,
+        "mma": 128
+      }
+    },
+    "rewrite_native_triton_pp": null,
+    "laypipe_full_joint": {
+      "ms": 1.2492799758911133,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 64,
+        "BN": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech1_ldg_shfl_2r+mech2_prepack_hbm_shared+mech1_shfl_2r_stg128|E1:shared",
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 73728,
+        "cta": 2,
+        "cp": 42,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 76,
+        "shfl": 8,
+        "bar": 8,
+        "mma": 128
+      }
+    }
+  }
+]

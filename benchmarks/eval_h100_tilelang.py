@@ -1336,7 +1336,7 @@ def main() -> None:
         help="Subset of workloads to run exhaustive nvcc Oracle convergence study on (default: all).",
     )
     parser.add_argument("--resume", action="store_true", help="Skip workloads already saved in --save-json.")
-    parser.add_argument("--save-json", type=str, default="results/h100_tilelang_eval.json")
+    parser.add_argument("--save-json", type=str, default="results/H100/h100_tilelang_eval.json")
     args = parser.parse_args()
     global _ORACLE_IDS
     _ORACLE_IDS = set(args.oracle_workloads) if args.oracle_workloads is not None else None

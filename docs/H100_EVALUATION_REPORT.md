@@ -2,8 +2,8 @@
 
 > **硬件平台**：NVIDIA H100 PCIe 80GB（SM90a，独享空闲卡 `GPU 1` 执行，零并发干扰）  
 > **软件环境**：PyTorch `2.13.0+cu126`、TileLang `0.1.16`（`TILELANG_DIRTY = 0`）、Triton `3.7.1`（`TRITON_DIRTY = 0`，独立冷编译缓存 `TRITON_CACHE_DIR`）  
-> **复现脚本**：[eval_h100_tilelang.py](/home/xiebaokang/projects/laypipe/benchmarks/eval_h100_tilelang.py)、[eval_h100_triton.py](/home/xiebaokang/projects/laypipe/benchmarks/eval_h100_triton.py)、[plot_paper_results.py](/home/xiebaokang/projects/laypipe/benchmarks/plot_paper_results.py)  
-> **原始数据**：[h100_tilelang_eval.json](/home/xiebaokang/projects/laypipe/results/h100_tilelang_eval.json)、[h100_triton_eval.json](/home/xiebaokang/projects/laypipe/results/h100_triton_eval.json)
+> **复现脚本**：[eval_h100_tilelang.py](../benchmarks/eval_h100_tilelang.py)、[eval_h100_triton.py](../benchmarks/eval_h100_triton.py)、[plot_paper_results.py](../benchmarks/plot_paper_results.py)  
+> **原始数据**：[h100_tilelang_eval.json](../results/H100/h100_tilelang_eval.json)、[h100_triton_eval.json](../results/H100/h100_triton_eval.json)
 
 ---
 
@@ -39,7 +39,7 @@
 
 ## 2. 实验一：双后端端到端性能对比与微架构根因剖析
 
-![Dual-Backend End-to-End Speedup](../results/figures/fig1_e2e_dual_backend.png)
+![Dual-Backend End-to-End Speedup](../results/H100/figures/fig1_e2e_dual_backend.png)
 
 ### 2.1 双后端端到端性能总表
 
@@ -79,7 +79,7 @@
 
 ### 2.2 优势算子性能来源深度剖析（硬件计数器 + PTX 实证）
 
-![Microarchitectural Hardware Counter Breakdown](../results/figures/fig3_hardware_breakdown.png)
+![Microarchitectural Hardware Counter Breakdown](../results/H100/figures/fig3_hardware_breakdown.png)
 
 结合图 3 的 PTX 指令计数、SMEM 占用率与有效算力，LayPipe 调优出的方案之所以稳定战胜两个原生编译器的最强配置，根源在于**用全图 $\mathbb{F}_2$ 代数变换从根源消除了原生编译器只能在局部修补的硬件布局冲突**：
 
@@ -120,7 +120,7 @@
 
 > **核心研究问题**：*在确定好最优 Layout 冲突消解方案之后，直接把 IR 交给 TileLang / Triton 原生 Pipeline Pass（而非使用 LayPipe 联合流水线），是否已经能够拿到同等性能？*
 
-![Ablation Study: Necessity of Joint Layout x Pipeline Co-Tuning](../results/figures/fig2_ablation_necessity.png)
+![Ablation Study: Necessity of Joint Layout x Pipeline Co-Tuning](../results/H100/figures/fig2_ablation_necessity.png)
 
 ### 3.1 消融基线定义
 
@@ -169,7 +169,7 @@
 
 ### 4.1 四级搜索空间剪枝漏斗与真实墙钟耗时加速
 
-![Search-Space Reduction Funnel and Wall-Clock Tuning Speedup](../results/figures/fig4_tuner_funnel_and_time.png)
+![Search-Space Reduction Funnel and Wall-Clock Tuning Speedup](../results/H100/figures/fig4_tuner_funnel_and_time.png)
 
 | 后端与代表算子 | 朴素笛卡尔空间 | 4 重硬门控后 | 唯一 IR（穷举 Oracle） | LayPipe 实测数 (`B≤16`) | 穷举 Oracle 真实耗时 | LayPipe 真实耗时 | **墙钟调优加速比** | `B=16` Regret |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -191,7 +191,7 @@
 
 ### 4.2 收敛曲线对比（vs Random Search / Analytical Top-K / Exhaustive Oracle）
 
-![Tuner Convergence Curves](../results/figures/fig5_tuner_convergence.png)
+![Tuner Convergence Curves](../results/H100/figures/fig5_tuner_convergence.png)
 
 - **Triton/Gluon（全部 10 算子平均）**：
   - `Random Search`（10 随机种子均值）：`B=4` 仅达 `67.7%` Oracle，`B=8` 达 `79.9%`，`B=16` 停留在 `88.6%`（且方差极大）。
@@ -203,7 +203,7 @@
 
 ### 4.3 Reuse-`R` 分段下包络摊销（静态权重场景自适应切换）
 
-![Reuse-R Piecewise Lower-Envelope Amortization](../results/figures/fig6_reuse_r_amortization.png)
+![Reuse-R Piecewise Lower-Envelope Amortization](../results/H100/figures/fig6_reuse_r_amortization.png)
 
 对于使用 `PrepackHBM` 的静态权重算子，LayPipe 不做盲目假设，而是基于实测 `(t_call, t_prep)` 自动构造精确分段下包络 $J^*(R) = \min_i (t_{\text{call},i} + t_{\text{prep},i}/R)$：
 - **极快回本**：`Triton FP8 FA V:(S,D)` 的 `t_prep` 仅 `0.045 ms`，而单次提速高达 `0.103 ms`，**`R_break = 0.44`（第 1 次调用即回本！）**；`Gated GEMM` 仅需 `R_break = 3.9–5.9`；`W8A16 SwiGLU` 仅需 `R_break = 6.1`；`Marlin W8A16` 仅需 `R_break = 11.0–13.4`（LLM 推理权重复用数通常为 $R \ge 10^3$）。
@@ -215,5 +215,5 @@
 
 本次全空间压力测试与对比实验同时起到了严格的端到端验证作用，暴露并当场修复了 2 个真实缺陷（已全部补齐回归单测并验证通过）：
 
-1. **Gluon WS Consumer 下 Mech 3 SMEM 桥接的 `mbarrier.arrive` 遗漏死锁**（[pipeline_lower.py](/home/xiebaokang/projects/laypipe/laypipe/backends/triton/pipeline_lower.py#L439-L451)）：当某路 TMA 载荷走 Mech 3 SMEM 桥接且 `early_release=False` 时，既未走寄存器早释放也未列入 `smem_wgmma_loads`，导致 `_empty` barrier 缺失 arrive 而在穷举 `fp8_vtrans` 时触发 GPU 死锁。修复后所有 WS Mech 3 组合 100% 通过且零卡死。
-2. **多 Tile 场景下 `stratified_shortlist` 饿死 `WS=True` 主桶**（[tuner.py](/home/xiebaokang/projects/laypipe/laypipe/core/tuner.py#L274-L307)）：原先 `primary_n = 4` 在扩展到 4-Tile 搜索空间时被 4 个 `1G (WS=False)` 桶占满，导致 `W8A16 SwiGLU` 的最优 `ws_c_d3_2v` 在 `B=16` 内未被采样（Regret 曾高达 `14.6%`）。改为每个 Tile 均以「最优 1G + 最优 WS」双主桶领衔后，Triton 端 `W8A16 SwiGLU` 从 `0.1970 ms` 提升至 `0.1744 ms`（**1.38×**），Regret 降至 **`0.00%`**。
+1. **Gluon WS Consumer 下 Mech 3 SMEM 桥接的 `mbarrier.arrive` 遗漏死锁**（[pipeline_lower.py](../laypipe/backends/triton/pipeline_lower.py#L439-L451)）：当某路 TMA 载荷走 Mech 3 SMEM 桥接且 `early_release=False` 时，既未走寄存器早释放也未列入 `smem_wgmma_loads`，导致 `_empty` barrier 缺失 arrive 而在穷举 `fp8_vtrans` 时触发 GPU 死锁。修复后所有 WS Mech 3 组合 100% 通过且零卡死。
+2. **多 Tile 场景下 `stratified_shortlist` 饿死 `WS=True` 主桶**（[tuner.py](../laypipe/core/tuner.py#L274-L307)）：原先 `primary_n = 4` 在扩展到 4-Tile 搜索空间时被 4 个 `1G (WS=False)` 桶占满，导致 `W8A16 SwiGLU` 的最优 `ws_c_d3_2v` 在 `B=16` 内未被采样（Regret 曾高达 `14.6%`）。改为每个 Tile 均以「最优 1G + 最优 WS」双主桶领衔后，Triton 端 `W8A16 SwiGLU` 从 `0.1970 ms` 提升至 `0.1744 ms`（**1.38×**），Regret 降至 **`0.00%`**。

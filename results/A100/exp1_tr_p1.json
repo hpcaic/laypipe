@@ -1,0 +1,404 @@
+[
+  {
+    "backend": "triton",
+    "name": "Marlin W8A16 INT8 Prefill (1024x4096x4096)",
+    "flops": 34359738368.0,
+    "native_naive": {
+      "ms": 0.2959359884262085,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "variant": "naive_triton",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tel": {
+        "regs": 190,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 58,
+        "ldv4": 8,
+        "ldu8_16": 64,
+        "sts": 9,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 10,
+        "mma": 64
+      }
+    },
+    "native_expert": {
+      "ms": 0.2524159997701645,
+      "clk_mhz": 1395,
+      "err": 0.00390625,
+      "variant": "expert_nk_trans",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tel": {
+        "regs": 166,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 3,
+        "cp": 42,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 9,
+        "ldm": 4,
+        "shfl": 0,
+        "bar": 10,
+        "mma": 64
+      }
+    },
+    "laypipe": {
+      "ms": 0.2242559939622879,
+      "clk_mhz": 1395,
+      "t_prep_ms": 0.4437333345413208,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "warp_policies": {
+        "7": [
+          2,
+          1,
+          4
+        ]
+      },
+      "rewrites": [],
+      "repacks": [
+        "Wq_ptr"
+      ],
+      "tel": {
+        "regs": 128,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 4,
+        "cp": 20,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    },
+    "speedup_vs_naive": 1.319634687115541,
+    "speedup_vs_expert": 1.1255708055349107
+  },
+  {
+    "backend": "triton",
+    "name": "Marlin W8A16 INT8 Decode (64x4096x4096)",
+    "flops": 2147483648.0,
+    "native_naive": {
+      "ms": 0.058368001133203506,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "variant": "naive_triton",
+      "tile": {
+        "BM": 64,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 8,
+      "tel": {
+        "regs": 76,
+        "spill": 0,
+        "smem": 36864,
+        "cta": 3,
+        "cp": 26,
+        "ldv4": 0,
+        "ldu8_16": 32,
+        "sts": 4,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 6,
+        "mma": 16
+      }
+    },
+    "native_expert": {
+      "ms": 0.058368001133203506,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "variant": "naive_triton",
+      "tile": {
+        "BM": 64,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 8,
+      "tel": {
+        "regs": 76,
+        "spill": 0,
+        "smem": 36864,
+        "cta": 3,
+        "cp": 26,
+        "ldv4": 0,
+        "ldu8_16": 32,
+        "sts": 4,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 6,
+        "mma": 16
+      }
+    },
+    "laypipe": {
+      "ms": 0.050175998359918594,
+      "clk_mhz": 1410,
+      "t_prep_ms": 0.44407467047373456,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "warp_policies": {
+        "7": [
+          2,
+          1,
+          4
+        ]
+      },
+      "rewrites": [],
+      "repacks": [
+        "Wq_ptr"
+      ],
+      "tel": {
+        "regs": 96,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 3,
+        "cp": 33,
+        "ldv4": 6,
+        "ldu8_16": 0,
+        "sts": 4,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 8,
+        "mma": 32
+      }
+    },
+    "speedup_vs_naive": 1.1632653667301778,
+    "speedup_vs_expert": 1.1632653667301778
+  },
+  {
+    "backend": "triton",
+    "name": "Llama3-70B FFN INT8 (256x14336x4096)",
+    "flops": 30064771072.0,
+    "native_naive": {
+      "ms": 0.29388800263404846,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "variant": "naive_triton",
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tel": {
+        "regs": 181,
+        "spill": 0,
+        "smem": 61440,
+        "cta": 2,
+        "cp": 58,
+        "ldv4": 8,
+        "ldu8_16": 64,
+        "sts": 8,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 6,
+        "mma": 64
+      }
+    },
+    "native_expert": {
+      "ms": 0.25088000297546387,
+      "clk_mhz": 1395,
+      "err": 0.00390625,
+      "variant": "expert_nk_trans",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 4,
+      "warps": 4,
+      "tel": {
+        "regs": 166,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 3,
+        "cp": 42,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 9,
+        "ldm": 4,
+        "shfl": 0,
+        "bar": 10,
+        "mma": 64
+      }
+    },
+    "laypipe": {
+      "ms": 0.2252800017595291,
+      "clk_mhz": 1410,
+      "t_prep_ms": 1.5510187149047852,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 64,
+        "BN": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "warp_policies": {
+        "7": [
+          2,
+          1,
+          4
+        ]
+      },
+      "rewrites": [],
+      "repacks": [
+        "Wq_ptr"
+      ],
+      "tel": {
+        "regs": 128,
+        "spill": 0,
+        "smem": 32768,
+        "cta": 4,
+        "cp": 20,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 16,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 64
+      }
+    },
+    "speedup_vs_naive": 1.3045454560487515,
+    "speedup_vs_expert": 1.1136363681462547
+  },
+  {
+    "backend": "triton",
+    "name": "W8A16 SwiGLU INT8 (1024x4096x4096)",
+    "flops": 68719476736.0,
+    "native_naive": {
+      "ms": 0.5570560097694397,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "variant": "naive_triton",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 255,
+        "spill": 72,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 71,
+        "ldv4": 8,
+        "ldu8_16": 128,
+        "sts": 10,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 11,
+        "mma": 128
+      }
+    },
+    "native_expert": {
+      "ms": 0.5570560097694397,
+      "clk_mhz": 1410,
+      "err": 0.0009765625,
+      "variant": "naive_triton",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64
+      },
+      "stages": 3,
+      "warps": 4,
+      "tel": {
+        "regs": 255,
+        "spill": 72,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 71,
+        "ldv4": 8,
+        "ldu8_16": 128,
+        "sts": 10,
+        "ldm": 0,
+        "shfl": 0,
+        "bar": 11,
+        "mma": 128
+      }
+    },
+    "laypipe": {
+      "ms": 0.3962880074977875,
+      "clk_mhz": 1395,
+      "t_prep_ms": 0.8878080050150553,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 128,
+        "BN": 64
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "warp_policies": {
+        "13": [
+          2,
+          1,
+          4
+        ],
+        "14": [
+          2,
+          1,
+          4
+        ]
+      },
+      "rewrites": [],
+      "repacks": [
+        "Wg_ptr",
+        "Wu_ptr"
+      ],
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 28,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 8,
+        "ldm": 32,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "speedup_vs_naive": 1.405684752578716,
+    "speedup_vs_expert": 1.405684752578716
+  }
+]

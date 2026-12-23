@@ -1,0 +1,420 @@
+[
+  {
+    "backend": "tilelang",
+    "name": "W8A16 SwiGLU INT8 (1024x4096x4096)",
+    "flops": 68719476736.0,
+    "native_naive": {
+      "ms": 0.44544,
+      "clk_mhz": 1395,
+      "err": 0.0009765625,
+      "variant": "naive_smem",
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tel": {
+        "regs": 230,
+        "spill": 0,
+        "smem": 65536,
+        "cta": 2,
+        "cp": 36,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 60,
+        "ldm": 96,
+        "shfl": 0,
+        "bar": 13,
+        "mma": 256
+      }
+    },
+    "native_expert": {
+      "ms": 0.44544,
+      "clk_mhz": 1395,
+      "err": 0.0009765625,
+      "variant": "naive_smem",
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tel": {
+        "regs": 230,
+        "spill": 0,
+        "smem": 65536,
+        "cta": 2,
+        "cp": 36,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 60,
+        "ldm": 96,
+        "shfl": 0,
+        "bar": 13,
+        "mma": 256
+      }
+    },
+    "laypipe": {
+      "ms": 0.4116480052471161,
+      "clk_mhz": 1380,
+      "t_prep_ms": 1.0912426312764485,
+      "err": 0.0009765625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "warp_policies": {
+        "9": [
+          2,
+          1,
+          4
+        ],
+        "12": [
+          2,
+          1,
+          4
+        ]
+      },
+      "rewrites": [],
+      "repacks": [
+        "Wg_t",
+        "Wu_t"
+      ],
+      "tel": {
+        "regs": 221,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 2,
+        "cp": 36,
+        "ldv4": 16,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 128,
+        "shfl": 0,
+        "bar": 9,
+        "mma": 256
+      }
+    },
+    "speedup_vs_naive": 1.0820895384458338,
+    "speedup_vs_expert": 1.0820895384458338
+  },
+  {
+    "backend": "tilelang",
+    "name": "Gated GEMM FP16 (2048x4096x4096)",
+    "flops": 68719476736.0,
+    "native_naive": {
+      "ms": 2.3603200912475586,
+      "clk_mhz": 1410,
+      "err": 0.0001220703125,
+      "variant": "naive_smem",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tel": {
+        "regs": 190,
+        "spill": 0,
+        "smem": 73728,
+        "cta": 2,
+        "cp": 40,
+        "ldv4": 8,
+        "ldu8_16": 128,
+        "sts": 96,
+        "ldm": 48,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "native_expert": {
+      "ms": 0.8642560243606567,
+      "clk_mhz": 1410,
+      "err": 0.0001220703125,
+      "variant": "expert_regA_fullrow",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tel": {
+        "regs": 196,
+        "spill": 0,
+        "smem": 65536,
+        "cta": 2,
+        "cp": 40,
+        "ldv4": 8,
+        "ldu8_16": 128,
+        "sts": 32,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "laypipe": {
+      "ms": 0.49561598896980286,
+      "clk_mhz": 1395,
+      "t_prep_ms": 0.13687466581662497,
+      "err": 0.0001220703125,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech2_g2s_ldsm+mech2_prepack_hbm_shared+mech2_g2s_ldsm_trans+mech1_shfl_2r_stg128",
+      "warp_policies": {
+        "5": [
+          0,
+          2,
+          2
+        ]
+      },
+      "rewrites": [],
+      "repacks": [
+        "G_t"
+      ],
+      "tel": {
+        "regs": 216,
+        "spill": 0,
+        "smem": 65536,
+        "cta": 2,
+        "cp": 44,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 0,
+        "ldm": 32,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "speedup_vs_naive": 4.762396984313937,
+    "speedup_vs_expert": 1.743801740854076
+  },
+  {
+    "backend": "tilelang",
+    "name": "Two-GEMM Transpose FP16 (512x16, 128x128x64)",
+    "flops": 51539607552.0,
+    "native_naive": {
+      "ms": 0.35123199224472046,
+      "clk_mhz": 1380,
+      "err": 0.00048828125,
+      "variant": "naive_smem",
+      "tile": {
+        "threads": 256
+      },
+      "stages": 2,
+      "warps": 8,
+      "tel": {
+        "regs": 209,
+        "spill": 0,
+        "smem": 163840,
+        "cta": 1,
+        "cp": 40,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 96,
+        "ldm": 72,
+        "shfl": 0,
+        "bar": 9,
+        "mma": 192
+      }
+    },
+    "native_expert": {
+      "ms": 0.35123199224472046,
+      "clk_mhz": 1380,
+      "err": 0.00048828125,
+      "variant": "naive_smem",
+      "tile": {
+        "threads": 256
+      },
+      "stages": 2,
+      "warps": 8,
+      "tel": {
+        "regs": 209,
+        "spill": 0,
+        "smem": 163840,
+        "cta": 1,
+        "cp": 40,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 96,
+        "ldm": 72,
+        "shfl": 0,
+        "bar": 9,
+        "mma": 192
+      }
+    },
+    "laypipe": {
+      "ms": 0.347135990858078,
+      "clk_mhz": 1395,
+      "t_prep_ms": 0.0,
+      "err": 0.00048828125,
+      "tile": {
+        "threads": 256
+      },
+      "stages": 2,
+      "warps": 8,
+      "tag": "mech1_ldg_shfl_2r+mech1_ldg_shfl_2r+and[mech3_smem_new_buf+mech2_g2s_direct]+mech2_g2s_ldsm_trans+mech2_smem_store",
+      "warp_policies": {
+        "4": [
+          1,
+          8,
+          1
+        ],
+        "6": [
+          1,
+          8,
+          1
+        ]
+      },
+      "rewrites": [
+        "gemm_transpose_dual"
+      ],
+      "repacks": [],
+      "tel": {
+        "regs": 215,
+        "spill": 0,
+        "smem": 131072,
+        "cta": 1,
+        "cp": 40,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 200,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 384
+      }
+    },
+    "speedup_vs_naive": 1.0117994143347615,
+    "speedup_vs_expert": 1.0117994143347615
+  },
+  {
+    "backend": "tilelang",
+    "name": "INT8 FlashAttention GQA-Decode (B=16, H=64, S=4096, D=128)",
+    "flops": 2147483648.0,
+    "native_naive": {
+      "ms": 0.0942080020904541,
+      "clk_mhz": 1410,
+      "err": 0.00048828125,
+      "variant": "naive_smem",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 81920,
+        "cta": 2,
+        "cp": 40,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 100,
+        "ldm": 144,
+        "shfl": 16,
+        "bar": 10,
+        "mma": 256
+      }
+    },
+    "native_expert": {
+      "ms": 0.0942080020904541,
+      "clk_mhz": 1410,
+      "err": 0.00048828125,
+      "variant": "naive_smem",
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 81920,
+        "cta": 2,
+        "cp": 40,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 100,
+        "ldm": 144,
+        "shfl": 16,
+        "bar": 10,
+        "mma": 256
+      }
+    },
+    "laypipe": {
+      "ms": 0.08806400001049042,
+      "clk_mhz": 1410,
+      "t_prep_ms": 0.23961599667867026,
+      "err": 0.00048828125,
+      "tile": {
+        "BM": 64,
+        "BN": 128,
+        "threads": 128
+      },
+      "stages": 2,
+      "warps": 4,
+      "tag": "mech1_ldg_shfl_2r+mech2_prepack_hbm_shared+mech1_shfl_2r_stg128|E1:shared",
+      "warp_policies": {
+        "6": [
+          1,
+          4,
+          1
+        ],
+        "17": [
+          1,
+          4,
+          1
+        ]
+      },
+      "rewrites": [
+        "paired_contraction_k"
+      ],
+      "repacks": [
+        "VT_t"
+      ],
+      "tel": {
+        "regs": 255,
+        "spill": 0,
+        "smem": 65536,
+        "cta": 2,
+        "cp": 40,
+        "ldv4": 0,
+        "ldu8_16": 0,
+        "sts": 0,
+        "ldm": 128,
+        "shfl": 16,
+        "bar": 5,
+        "mma": 256
+      }
+    },
+    "speedup_vs_naive": 1.069767465470928,
+    "speedup_vs_expert": 1.069767465470928
+  }
+]

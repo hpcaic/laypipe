@@ -1,0 +1,1047 @@
+[
+  {
+    "backend": "tilelang",
+    "name": "Marlin W8A16 INT8 (1024x4096x4096)",
+    "native_best": {
+      "ms": 0.24268800020217896,
+      "clk_mhz": 1395,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "native_equivalent",
+      "tel": {
+        "regs": 151,
+        "spill": 0,
+        "smem": 49152,
+        "cta": 3,
+        "cp": 28,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 46,
+        "ldm": 48,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "pipeline_first": {
+      "ms": 0.20479999482631683,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_smem_store",
+      "tel": {
+        "regs": 145,
+        "spill": 0,
+        "smem": 40960,
+        "cta": 3,
+        "cp": 28,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "layout_only_s2": {
+      "ms": 0.20684799551963806,
+      "clk_mhz": 1395,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 145,
+        "spill": 0,
+        "smem": 40960,
+        "cta": 3,
+        "cp": 28,
+        "ldv4": 4,
+        "ldu8_16": 0,
+        "sts": 0,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 128
+      }
+    },
+    "layout_first_native_pp": {
+      "ms": 0.20787200331687927,
+      "clk_mhz": 1395,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 140,
+        "spill": 0,
+        "smem": 40960,
+        "cta": 3,
+        "cp": 42,
+        "ldv4": 6,
+        "ldu8_16": 0,
+        "sts": 0,
+        "ldm": 96,
+        "shfl": 0,
+        "bar": 8,
+        "mma": 192
+      }
+    },
+    "all_layouts_native_pp": {
+      "ms": 0.20684799551963806,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech3_smem_new_buf+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 140,
+        "spill": 0,
+        "smem": 40960,
+        "cta": 3,
+        "cp": 42,
+        "ldv4": 6,
+        "ldu8_16": 0,
+        "sts": 0,
+        "ldm": 96,
+        "shfl": 0,
+        "bar": 8,
+        "mma": 192
+      }
+    },
+    "alternating_cd": {
+      "ms": 0.20479999482631683,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_smem_store",
+      "tel": {
+        "regs": 145,
+        "spill": 0,
+        "smem": 40960,
+        "cta": 3,
+        "cp": 28,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "laypipe_full_joint": {
+      "ms": 0.20479999482631683,
+      "clk_mhz": 1410,
+      "err": 0.00390625,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_smem_store",
+      "tel": {
+        "regs": 145,
+        "spill": 0,
+        "smem": 40960,
+        "cta": 3,
+        "cp": 28,
+        "ldv4": 12,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "matrix_2x2": {
+      "BK64_BM64_BN64_threads128": {
+        "nat_s2": {
+          "ms": 0.2693119943141937,
+          "clk_mhz": 1395,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "native_equivalent",
+          "tel": {
+            "regs": 100,
+            "spill": 0,
+            "smem": 32768,
+            "cta": 4,
+            "cp": 20,
+            "ldv4": 4,
+            "ldu8_16": 0,
+            "sts": 30,
+            "ldm": 32,
+            "shfl": 0,
+            "bar": 7,
+            "mma": 64
+          }
+        },
+        "nat_s3": {
+          "ms": 0.3184640109539032,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "native_equivalent",
+          "tel": {
+            "regs": 175,
+            "spill": 0,
+            "smem": 45056,
+            "cta": 2,
+            "cp": 40,
+            "ldv4": 4,
+            "ldu8_16": 0,
+            "sts": 44,
+            "ldm": 64,
+            "shfl": 0,
+            "bar": 13,
+            "mma": 128
+          }
+        },
+        "lp_natpp_s2": {
+          "ms": 0.24063999950885773,
+          "clk_mhz": 1380,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 98,
+            "spill": 0,
+            "smem": 24576,
+            "cta": 4,
+            "cp": 30,
+            "ldv4": 6,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 48,
+            "shfl": 0,
+            "bar": 8,
+            "mma": 96
+          }
+        },
+        "lp_natpp_s3": {
+          "ms": 0.24883200228214264,
+          "clk_mhz": 1380,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 92,
+            "spill": 0,
+            "smem": 36864,
+            "cta": 4,
+            "cp": 40,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 64,
+            "shfl": 0,
+            "bar": 10,
+            "mma": 128
+          }
+        },
+        "lp_joint_s2": {
+          "ms": 0.24883200228214264,
+          "clk_mhz": 1365,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 90,
+            "spill": 0,
+            "smem": 24576,
+            "cta": 5,
+            "cp": 20,
+            "ldv4": 4,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 32,
+            "shfl": 0,
+            "bar": 5,
+            "mma": 64
+          }
+        },
+        "lp_joint_s3": {
+          "ms": 0.25088000297546387,
+          "clk_mhz": 1380,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 92,
+            "spill": 0,
+            "smem": 36864,
+            "cta": 4,
+            "cp": 40,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 64,
+            "shfl": 0,
+            "bar": 10,
+            "mma": 128
+          }
+        }
+      },
+      "BK64_BM64_BN128_threads128": {
+        "nat_s2": {
+          "ms": 0.30617600679397583,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "native_equivalent",
+          "tel": {
+            "regs": 178,
+            "spill": 0,
+            "smem": 49152,
+            "cta": 2,
+            "cp": 24,
+            "ldv4": 8,
+            "ldu8_16": 128,
+            "sts": 160,
+            "ldm": 48,
+            "shfl": 0,
+            "bar": 7,
+            "mma": 128
+          }
+        },
+        "nat_s3": {
+          "ms": 0.31539198756217957,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "native_equivalent",
+          "tel": {
+            "regs": 218,
+            "spill": 0,
+            "smem": 65536,
+            "cta": 2,
+            "cp": 48,
+            "ldv4": 8,
+            "ldu8_16": 256,
+            "sts": 288,
+            "ldm": 96,
+            "shfl": 0,
+            "bar": 13,
+            "mma": 256
+          }
+        },
+        "lp_natpp_s2": {
+          "ms": 0.23244799673557281,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 136,
+            "spill": 0,
+            "smem": 32768,
+            "cta": 3,
+            "cp": 36,
+            "ldv4": 12,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 48,
+            "shfl": 0,
+            "bar": 8,
+            "mma": 192
+          }
+        },
+        "lp_natpp_s3": {
+          "ms": 0.23654399812221527,
+          "clk_mhz": 1395,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 138,
+            "spill": 0,
+            "smem": 49152,
+            "cta": 3,
+            "cp": 48,
+            "ldv4": 16,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 64,
+            "shfl": 0,
+            "bar": 10,
+            "mma": 256
+          }
+        },
+        "lp_joint_s2": {
+          "ms": 0.23244799673557281,
+          "clk_mhz": 1395,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 138,
+            "spill": 0,
+            "smem": 32768,
+            "cta": 3,
+            "cp": 24,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 32,
+            "shfl": 0,
+            "bar": 5,
+            "mma": 128
+          }
+        },
+        "lp_joint_s3": {
+          "ms": 0.23756800591945648,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "mech2_prepack_hbm_shared+mech1_ldg_shfl_2r+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 138,
+            "spill": 0,
+            "smem": 49152,
+            "cta": 3,
+            "cp": 48,
+            "ldv4": 16,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 64,
+            "shfl": 0,
+            "bar": 10,
+            "mma": 256
+          }
+        }
+      },
+      "BK64_BM128_BN64_threads128": {
+        "nat_s2": {
+          "ms": 0.24268800020217896,
+          "clk_mhz": 1395,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "native_equivalent",
+          "tel": {
+            "regs": 151,
+            "spill": 0,
+            "smem": 49152,
+            "cta": 3,
+            "cp": 28,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 46,
+            "ldm": 48,
+            "shfl": 0,
+            "bar": 7,
+            "mma": 128
+          }
+        },
+        "nat_s3": {
+          "ms": 0.24883200228214264,
+          "clk_mhz": 1395,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "native_equivalent",
+          "tel": {
+            "regs": 202,
+            "spill": 0,
+            "smem": 69632,
+            "cta": 2,
+            "cp": 56,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 60,
+            "ldm": 96,
+            "shfl": 0,
+            "bar": 13,
+            "mma": 256
+          }
+        },
+        "lp_natpp_s2": {
+          "ms": 0.20787200331687927,
+          "clk_mhz": 1395,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 140,
+            "spill": 0,
+            "smem": 40960,
+            "cta": 3,
+            "cp": 42,
+            "ldv4": 6,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 96,
+            "shfl": 0,
+            "bar": 8,
+            "mma": 192
+          }
+        },
+        "lp_natpp_s3": {
+          "ms": 0.2242559939622879,
+          "clk_mhz": 1395,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 136,
+            "spill": 0,
+            "smem": 61440,
+            "cta": 2,
+            "cp": 56,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 128,
+            "shfl": 0,
+            "bar": 10,
+            "mma": 256
+          }
+        },
+        "lp_joint_s2": {
+          "ms": 0.20684799551963806,
+          "clk_mhz": 1395,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 2,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 145,
+            "spill": 0,
+            "smem": 40960,
+            "cta": 3,
+            "cp": 28,
+            "ldv4": 4,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 64,
+            "shfl": 0,
+            "bar": 5,
+            "mma": 128
+          }
+        },
+        "lp_joint_s3": {
+          "ms": 0.2252800017595291,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 64,
+            "BK": 64,
+            "threads": 128
+          },
+          "stages": 3,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 136,
+            "spill": 0,
+            "smem": 61440,
+            "cta": 2,
+            "cp": 56,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 128,
+            "shfl": 0,
+            "bar": 10,
+            "mma": 256
+          }
+        }
+      },
+      "BK64_BM128_BN128_threads256": {
+        "nat_s2": {
+          "ms": 0.3123199939727783,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 128,
+            "BK": 64,
+            "threads": 256
+          },
+          "stages": 2,
+          "tag": "native_equivalent",
+          "tel": {
+            "regs": 143,
+            "spill": 0,
+            "smem": 65536,
+            "cta": 1,
+            "cp": 20,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 46,
+            "ldm": 48,
+            "shfl": 0,
+            "bar": 7,
+            "mma": 128
+          }
+        },
+        "nat_s3": {
+          "ms": 0.3266560137271881,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 128,
+            "BK": 64,
+            "threads": 256
+          },
+          "stages": 3,
+          "tag": "native_equivalent",
+          "tel": {
+            "regs": 198,
+            "spill": 0,
+            "smem": 90112,
+            "cta": 1,
+            "cp": 40,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 60,
+            "ldm": 96,
+            "shfl": 0,
+            "bar": 13,
+            "mma": 256
+          }
+        },
+        "lp_natpp_s2": {
+          "ms": 0.26009601354599,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 128,
+            "BK": 64,
+            "threads": 256
+          },
+          "stages": 2,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 134,
+            "spill": 0,
+            "smem": 49152,
+            "cta": 1,
+            "cp": 30,
+            "ldv4": 6,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 96,
+            "shfl": 0,
+            "bar": 8,
+            "mma": 192
+          }
+        },
+        "lp_natpp_s3": {
+          "ms": 0.2611199915409088,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 128,
+            "BK": 64,
+            "threads": 256
+          },
+          "stages": 3,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 136,
+            "spill": 0,
+            "smem": 73728,
+            "cta": 1,
+            "cp": 40,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 128,
+            "shfl": 0,
+            "bar": 10,
+            "mma": 256
+          }
+        },
+        "lp_joint_s2": {
+          "ms": 0.2682879865169525,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 128,
+            "BK": 64,
+            "threads": 256
+          },
+          "stages": 2,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 133,
+            "spill": 0,
+            "smem": 49152,
+            "cta": 1,
+            "cp": 20,
+            "ldv4": 4,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 64,
+            "shfl": 0,
+            "bar": 5,
+            "mma": 128
+          }
+        },
+        "lp_joint_s3": {
+          "ms": 0.26009601354599,
+          "clk_mhz": 1410,
+          "err": 0.00390625,
+          "tile": {
+            "BM": 128,
+            "BN": 128,
+            "BK": 64,
+            "threads": 256
+          },
+          "stages": 3,
+          "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+          "tel": {
+            "regs": 136,
+            "spill": 0,
+            "smem": 73728,
+            "cta": 1,
+            "cp": 40,
+            "ldv4": 8,
+            "ldu8_16": 0,
+            "sts": 0,
+            "ldm": 128,
+            "shfl": 0,
+            "bar": 10,
+            "mma": 256
+          }
+        }
+      }
+    }
+  },
+  {
+    "backend": "tilelang",
+    "name": "Marlin W4A16 UINT4 (1024x4096x4096)",
+    "native_best": {
+      "ms": 0.21503999829292297,
+      "clk_mhz": 1395,
+      "err": 0.0078125,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "native_equivalent",
+      "tel": {
+        "regs": 151,
+        "spill": 0,
+        "smem": 45056,
+        "cta": 3,
+        "cp": 26,
+        "ldv4": 8,
+        "ldu8_16": 0,
+        "sts": 46,
+        "ldm": 48,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "pipeline_first": {
+      "ms": 0.20787200331687927,
+      "clk_mhz": 1410,
+      "err": 0.0078125,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_smem_store",
+      "tel": {
+        "regs": 151,
+        "spill": 0,
+        "smem": 36864,
+        "cta": 3,
+        "cp": 26,
+        "ldv4": 10,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "layout_only_s2": {
+      "ms": 0.2099200040102005,
+      "clk_mhz": 1410,
+      "err": 0.0078125,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 151,
+        "spill": 0,
+        "smem": 36864,
+        "cta": 3,
+        "cp": 26,
+        "ldv4": 2,
+        "ldu8_16": 0,
+        "sts": 0,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 5,
+        "mma": 128
+      }
+    },
+    "layout_first_native_pp": {
+      "ms": 0.21094399690628052,
+      "clk_mhz": 1410,
+      "err": 0.0078125,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_2r_stg128",
+      "tel": {
+        "regs": 147,
+        "spill": 0,
+        "smem": 36864,
+        "cta": 3,
+        "cp": 39,
+        "ldv4": 3,
+        "ldu8_16": 0,
+        "sts": 0,
+        "ldm": 96,
+        "shfl": 0,
+        "bar": 8,
+        "mma": 192
+      }
+    },
+    "all_layouts_native_pp": {
+      "ms": 0.2088959962129593,
+      "clk_mhz": 1410,
+      "err": 0.0078125,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_smem_store",
+      "tel": {
+        "regs": 149,
+        "spill": 0,
+        "smem": 36864,
+        "cta": 3,
+        "cp": 39,
+        "ldv4": 11,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 96,
+        "shfl": 0,
+        "bar": 10,
+        "mma": 192
+      }
+    },
+    "alternating_cd": {
+      "ms": 0.20787200331687927,
+      "clk_mhz": 1410,
+      "err": 0.0078125,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_smem_store",
+      "tel": {
+        "regs": 151,
+        "spill": 0,
+        "smem": 36864,
+        "cta": 3,
+        "cp": 26,
+        "ldv4": 10,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "laypipe_full_joint": {
+      "ms": 0.20787200331687927,
+      "clk_mhz": 1410,
+      "err": 0.0078125,
+      "tile": {
+        "BM": 128,
+        "BN": 64,
+        "BK": 64,
+        "threads": 128
+      },
+      "stages": 2,
+      "tag": "mech2_prepack_hbm_shared+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_smem_store",
+      "tel": {
+        "regs": 151,
+        "spill": 0,
+        "smem": 36864,
+        "cta": 3,
+        "cp": 26,
+        "ldv4": 10,
+        "ldu8_16": 0,
+        "sts": 32,
+        "ldm": 64,
+        "shfl": 0,
+        "bar": 7,
+        "mma": 128
+      }
+    },
+    "matrix_2x2": null
+  }
+]

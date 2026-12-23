@@ -534,7 +534,7 @@ def main() -> None:
         "fp8_fa_vt", "fp8_fa_v_sd", "deepseek_mla",
     ]
     parser.add_argument("--workloads", nargs="+", default=all_w, choices=all_w)
-    parser.add_argument("--save-json", type=str, default="results/h100_triton_eval.json")
+    parser.add_argument("--save-json", type=str, default="results/H100/h100_triton_eval.json")
     args = parser.parse_args()
 
     torch.manual_seed(42)
