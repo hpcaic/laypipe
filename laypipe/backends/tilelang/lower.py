@@ -357,19 +357,6 @@ def f2_reg_to_tl_fragment(
     return TLFragment(dims_int, forward_fn=_fwd, replicate=rep_factor)
 
 
-def _compute_ampere_warp_partition(
-    m_dim: int,
-    n_dim: int,
-    num_warps: int,
-    policy: int = 0,
-) -> tuple[int, int] | None:
-    """Thin wrapper delegating to `laypipe.core.infer.compute_warp_partition` on `A100_SPEC`."""
-    from laypipe.core.infer import compute_warp_partition
-    from laypipe.core.ir import A100_SPEC
-
-    return compute_warp_partition(m_dim, n_dim, num_warps, A100_SPEC, policy=policy)
-
-
 def _build_ampere_mma_fragment(
     shape: tuple[int, int],
     role: str,

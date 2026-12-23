@@ -9,7 +9,9 @@ and `mma_f0_sort_key` / `derive_intra_tile_pack_matrix`) across:
 
 import pytest
 import tilelang.language as T
+import torch
 
+import laypipe
 from laypipe import (
     A100_SPEC,
     AMD_MFMA_16X16,
@@ -34,8 +36,10 @@ from laypipe import (
     verify_plan,
     warp_grid_smem_fanout,
 )
-from laypipe.backends.tilelang import extract_graph
+from laypipe.backends.tilelang import extract_graph, tune_tilelang_kernel
 from laypipe.core.f2_core import derive_intra_tile_pack_matrix
+from laypipe.core.infer import select_graph_warp_policies
+from laypipe.core.ir import Edge, Graph, Node
 from laypipe.runtime.ptxas import estimate_cta_per_sm, parse_amdgcn_and_log
 
 
@@ -294,4 +298,124 @@ def test_amd_mi250_cdna2_interfaces_and_amdgcn_ledger():
     assert led.async_cp_count == 1
     assert led.shfl_count == 1
     assert led.cta_per_sm == 2
+
+
+def test_select_graph_warp_policies_respects_triton_axis_attr():
+    """Verify Triton `reduce` nodes using `attrs['axis']` do not misclassify axis=0 as row-reduce FullRow."""
+    def _build_mma_reduce_graph(reduce_attrs: dict) -> tuple[Graph, int]:
+        nodes = {
+            0: Node(id=0, kind="mma", name="gemm0", shape=(64, 64), dtype="float32", elem_bits=32),
+            1: Node(id=1, kind="reduce", name="red0", shape=(64,), dtype="float32", elem_bits=32, attrs=reduce_attrs),
+        }
+        edges = {
+            0: Edge(id=0, src_op=0, dst_op=1, dst_port="in", shape=(64, 64), dtype="float32", elem_bits=32),
+        }
+        g = Graph(name="mma_reduce_axis", frontend="triton", nodes=nodes, edges=edges, loops={}, attrs={"num_warps": 4})
+        return g, 0
+
+    g_col, gid_col = _build_mma_reduce_graph({"reduce_type": "sum", "axis": 0})
+    pol_col = select_graph_warp_policies(g_col, {}, A100_SPEC)
+    assert pol_col[gid_col] == (0, 2, 2)  # Square, NOT FullRow!
+
+    g_row, gid_row = _build_mma_reduce_graph({"reduce_type": "max", "axis": 1})
+    pol_row = select_graph_warp_policies(g_row, {}, A100_SPEC)
+    assert pol_row[gid_row] == (1, 4, 1)  # FullRow for row-wise reduce
+
+
+def test_verify_plan_validates_warp_policies_invariants():
+    """Verify `verify_plan` rejects non-empty `warp_policies` on H100 and malformed/illegal entries on A100."""
+    from dataclasses import replace
+
+    marlin_pf = _make_marlin_pf("int8", BM=64, BN=64, BK=64, threads=128)
+    gh = extract_graph(marlin_pf, static_weights=("Wq_t", "S_t"), arch=H100_SPEC)
+    _, plans_h = solve_graph_layouts(gh, H100_SPEC)
+    gemm_h = [n.id for n in gh.nodes.values() if n.kind in ("wgmma", "mma")][0]
+    bad_h = replace(plans_h[0], warp_policies={gemm_h: (2, 1, 4)})
+    ok_h, errs_h = verify_plan(gh, bad_h, H100_SPEC)
+    assert not ok_h and any("warp_policies must be empty" in e for e in errs_h)
+
+    ga = extract_graph(marlin_pf, static_weights=("Wq_t", "S_t"), arch=A100_SPEC)
+    _, plans_a = solve_graph_layouts(ga, A100_SPEC)
+    gemm_a = [n.id for n in ga.nodes.values() if n.kind == "mma"][0]
+    ok_a, errs_a = verify_plan(ga, plans_a[0], A100_SPEC)
+    assert ok_a, errs_a
+
+    # Wrong warp product (2*4 != 4)
+    bad_prod = replace(plans_a[0], warp_policies={gemm_a: (0, 2, 4)})
+    ok_p, errs_p = verify_plan(ga, bad_prod, A100_SPEC)
+    assert not ok_p and any("does not match num_warps" in e for e in errs_p)
+
+    # Unknown node id
+    bad_nid = replace(plans_a[0], warp_policies={9999: (2, 1, 4)})
+    ok_n, errs_n = verify_plan(ga, bad_nid, A100_SPEC)
+    assert not ok_n and any("non-GEMM/unknown" in e for e in errs_n)
+
+    # Tile (64, 64) incompatible with (m_warp=4, n_warp=1) if m_dim=32 -> check atom divisibility on MI300 (16x16)
+    marlin_mi = _make_marlin_pf("int8", BM=64, BN=64, BK=64, threads=256)
+    gm = extract_graph(marlin_mi, static_weights=("Wq_t", "S_t"), arch=MI300_SPEC)
+    gm.attrs["num_warps"] = 8
+    _, plans_m = solve_graph_layouts(gm, MI300_SPEC)
+    gemm_m = [n.id for n in gm.nodes.values() if n.kind == "mma"][0]
+    bad_div = replace(plans_m[0], warp_policies={gemm_m: (2, 1, 8)})  # 64 % (8 * 16) != 0
+    ok_d, errs_d = verify_plan(gm, bad_div, MI300_SPEC)
+    assert not ok_d and any("incompatible with tile" in e for e in errs_d)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA GPU")
+def test_tilelang_tuner_verify_guard_and_zero_rebuild_hotpath():
+    """Verify tuner rejects NaN / >max_err_tol candidates and hot-path dispatch never rebuilds PrimFunc."""
+    M, N, K = 256, 256, 256
+    calls = {"build": 0}
+
+    @laypipe.optimize(tile_space={"BM": [64], "BN": [64], "BK": [64]}, static_weights=("Wq_t", "S_t"))
+    def marlin_fn(BM=64, BN=64, BK=64):
+        calls["build"] += 1
+        return _make_marlin_pf("int8", BM=BM, BN=BN, BK=BK, threads=128)
+
+    X = torch.randn((M, K), device="cuda", dtype=torch.float16) * 0.1
+    Wq = torch.randint(-8, 8, (K, N), device="cuda", dtype=torch.int8)
+    Sc = torch.randn((N,), device="cuda", dtype=torch.float16) * 0.1
+    Y = torch.zeros((M, N), device="cuda", dtype=torch.float16)
+    ref = (X.float() @ (Wq.float() * Sc.float())).half()
+
+    # 1. NaN and >max_err_tol MUST be rejected (`ok=False`) instead of winning `res.best`
+    res_nan = tune_tilelang_kernel(
+        marlin_fn.native, (X, Wq, Sc, Y),
+        tile_space={"BM": [64], "BN": [64], "BK": [64]},
+        static_weights=("Wq_t", "S_t"),
+        max_stages=2, max_measure=2, include_ws_profiles=False,
+        verify_fn=lambda _k, _p: float("nan"),
+        bench_warmup=2, bench_rep=5,
+    )
+    assert res_nan.best is None and len(res_nan.measured) == 0
+
+    res_tol = tune_tilelang_kernel(
+        marlin_fn.native, (X, Wq, Sc, Y),
+        tile_space={"BM": [64], "BN": [64], "BK": [64]},
+        static_weights=("Wq_t", "S_t"),
+        max_stages=2, max_measure=2, include_ws_profiles=False,
+        verify_fn=lambda _k, _p: 5.0,
+        max_err_tol=0.1,
+        bench_warmup=2, bench_rep=5,
+    )
+    assert res_tol.best is None and len(res_tol.measured) == 0
+
+    # 2. Tuned dispatch with `reuse_R=1` caches `param_names` -> 0 PrimFunc rebuilds on hot path
+    res_ok = marlin_fn.tune(
+        (X, Wq, Sc, Y),
+        reuse_R=1, max_stages=2, max_measure=3, include_ws_profiles=False,
+        verify_fn=lambda _k, _p: (Y - ref).abs().max().item(),
+        max_err_tol=0.1,
+        bench_warmup=2, bench_rep=5,
+    )
+    assert res_ok.best is not None and res_ok.best.max_err < 0.05
+    builds_after_tune = calls["build"]
+
+    Y.zero_()
+    marlin_fn(X, Wq, Sc, Y, reuse_R=1)
+    marlin_fn(X, Wq, Sc, Y, reuse_R=1)
+    torch.cuda.synchronize()
+    assert (Y - ref).abs().max().item() < 0.05
+    assert calls["build"] == builds_after_tune
+
 

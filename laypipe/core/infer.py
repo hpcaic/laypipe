@@ -283,7 +283,7 @@ def select_graph_warp_policies(
             seen.add(u)
             for oe in graph.out_edges(u):
                 dn = graph.nodes[oe.dst_op]
-                if dn.kind == "reduce" and dn.attrs.get("dim", 1) == 1:
+                if dn.kind == "reduce" and dn.attrs.get("dim", dn.attrs.get("axis", 1)) == 1:
                     return True
                 if dn.kind in ("elem", "cast"):
                     stack.append(dn.id)

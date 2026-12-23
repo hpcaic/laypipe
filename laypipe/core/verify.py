@@ -1,12 +1,13 @@
 """LayPipe Module 4 Independent Static Semantic Verifier (`verify.py`).
 
 Zero dependence on `propagate.py` internal state: validates a whole-graph `LayoutPlan` directly against
-the original `Graph` and `ArchSpec` across 5 independent invariants:
+the original `Graph` and `ArchSpec` across 6 independent invariants:
 1. Edge coverage & port storage-domain legality (including Hopper WGMMA.B in {"shared"} & FP8 MN-major ban)
 2. Invertibility of all node affine permutations & contraction-K rewrite legality
 3. HBM boundary safety (`static_weight` gate, `can_fold_to_f2()`, tail-box `B_valid` preservation)
 4. Public Store output closure (no un-inverted permutation left on public HBM outputs)
 5. Resource contract consistency (non-negative counters, Mech 3 `new_buf`/`in_place` sync & SMEM invariants)
+6. Cross-architecture 2D warp-policy legality (`warp_policies` empty on 1D arches, valid `(m_warp, n_warp)` tiling)
 """
 
 from __future__ import annotations
@@ -146,5 +147,36 @@ def verify_plan(
             P, c_off = plan.node_pis[nid]
             if not P.is_identity() or c_off != 0:
                 errors.append(f"Store N{nid}({node.name}): public output left permuted (not closed!)")
+
+    # --- 6. Cross-architecture 2D warp-policy legality ---
+    if plan.warp_policies:
+        if not arch.supports_2d_warp_grid:
+            errors.append(
+                f"warp_policies must be empty on 1D warpgroup arch {arch.name} (got {len(plan.warp_policies)} entries)"
+            )
+        else:
+            num_warps = int(orig_graph.attrs.get("num_warps", 4))
+            k_m = max(1, int(arch.mma_atom.m_atom))
+            k_n = max(1, int(arch.mma_atom.n_atom))
+            for gn_id, entry in plan.warp_policies.items():
+                gn = orig_graph.nodes.get(gn_id)
+                if gn is None or gn.kind not in ("mma", "wgmma"):
+                    errors.append(f"warp_policies references non-GEMM/unknown node N{gn_id}")
+                    continue
+                if not (isinstance(entry, tuple) and len(entry) == 3):
+                    errors.append(f"N{gn_id}: malformed warp_policies entry {entry!r}")
+                    continue
+                pol_id, mw, nw = int(entry[0]), int(entry[1]), int(entry[2])
+                if pol_id not in (0, 1, 2):
+                    errors.append(f"N{gn_id}: invalid warp policy id {pol_id}")
+                if mw <= 0 or nw <= 0 or mw * nw != num_warps:
+                    errors.append(f"N{gn_id}: warp partition ({mw}, {nw}) does not match num_warps={num_warps}")
+                elif len(gn.shape) == 2:
+                    m_dim, n_dim = int(gn.shape[0]), int(gn.shape[1])
+                    if m_dim % (mw * k_m) != 0 or n_dim % (nw * k_n) != 0:
+                        errors.append(
+                            f"N{gn_id}: warp partition ({mw}, {nw}) incompatible with tile ({m_dim}, {n_dim}) "
+                            f"and atom ({k_m}, {k_n}) on {arch.name}"
+                        )
 
     return (len(errors) == 0), errors

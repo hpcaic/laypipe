@@ -9,6 +9,7 @@ Implements the exact 3 flat functions with zero OOP plugin scaffolding:
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import subprocess
@@ -352,6 +353,17 @@ def _bench_cuda_ms(fn: Callable[[], Any], *, warmup: int = 8, rep: int = 30) -> 
     return float(st.elapsed_time(ed)) / float(rep)
 
 
+def _prim_func_param_pairs(prim_func: Any) -> tuple[tuple[str, str], ...]:
+    """Extract positional `(buffer_name, param_name)` pairs once to avoid rebuilding PrimFunc on hot dispatch."""
+    return tuple(
+        (
+            str(prim_func.buffer_map[p].name) if p in prim_func.buffer_map else str(p.name),
+            str(p.name),
+        )
+        for p in prim_func.params
+    )
+
+
 def _substitute_tilelang_repacks(
     prim_func: Any,
     args: tuple[Any, ...],
@@ -363,11 +375,10 @@ def _substitute_tilelang_repacks(
     out_prepacked: dict[str, Any] = dict(prepacked or {})
     if not repack_fns:
         return exec_args, out_prepacked
-    for idx, p in enumerate(prim_func.params):
+    for idx, (bname, pname) in enumerate(_prim_func_param_pairs(prim_func)):
         if idx >= len(exec_args):
             break
-        bname = str(prim_func.buffer_map[p].name) if p in prim_func.buffer_map else str(p.name)
-        key_name = bname if bname in repack_fns else (str(p.name) if str(p.name) in repack_fns else None)
+        key_name = bname if bname in repack_fns else (pname if pname in repack_fns else None)
         if key_name is not None:
             if key_name not in out_prepacked:
                 out_prepacked[key_name] = repack_fns[key_name](exec_args[idx])
@@ -390,6 +401,7 @@ def tune_tilelang_kernel(
     per_bucket: int = 3,
     max_measure: int = 12,
     verify_fn: Callable[[Any, dict[str, Any]], float] | None = None,
+    max_err_tol: float | None = None,
     pass_configs: dict[str, Any] | None = None,
     extract_ptx: bool = True,
     bench_warmup: int = 8,
@@ -455,14 +467,14 @@ def tune_tilelang_kernel(
         t_prep_ms = 0.0
         prepacked: dict[str, Any] = {}
         if art.repack_fns:
-            torch.cuda.synchronize()
-            st = torch.cuda.Event(enable_timing=True)
-            ed = torch.cuda.Event(enable_timing=True)
-            st.record()
+            # First invocation warms up PyTorch repack kernels/allocations and yields exec_args;
+            # time steady-state one-time repack latency over 3 warmed repeats.
             exec_args, prepacked = _substitute_tilelang_repacks(pf_cur, sample_args, art.repack_fns)
-            ed.record()
-            torch.cuda.synchronize()
-            t_prep_ms = float(st.elapsed_time(ed))
+            t_prep_ms = _bench_cuda_ms(
+                lambda: _substitute_tilelang_repacks(pf_cur, sample_args, art.repack_fns),
+                warmup=0,
+                rep=3,
+            )
         else:
             exec_args = list(sample_args)
 
@@ -471,6 +483,8 @@ def tune_tilelang_kernel(
             art.kernel(*exec_args)
             torch.cuda.synchronize()
             max_err = float(verify_fn(art.kernel, prepacked))
+            if (not math.isfinite(max_err)) or (max_err_tol is not None and max_err > max_err_tol):
+                return 0.0, t_prep_ms, max_err, False
 
         t_call_ms = _bench_cuda_ms(
             lambda: art.kernel(*exec_args),
@@ -563,6 +577,15 @@ class TileLangOptimizedKernel:
         self.last_artifact = art
         return art
 
+    @staticmethod
+    def _normalize_reuse_key(reuse_R: int | float | None) -> int | float | None:
+        if reuse_R is None:
+            return None
+        val = float(reuse_R)
+        if math.isinf(val):
+            return None
+        return int(val) if val.is_integer() else val
+
     def tune(
         self,
         sample_args: tuple[Any, ...],
@@ -592,16 +615,22 @@ class TileLangOptimizedKernel:
                 (tuple(a.shape), str(a.dtype)) if hasattr(a, "shape") and hasattr(a, "dtype") else (type(a).__name__, str(a))
                 for a in sample_args
             )
+            key_r = self._normalize_reuse_key(self.reuse_R if reuse_R is None else reuse_R)
             key = make_dispatch_key(
-                self._kernel_id, self.arch.name, self.reuse_R,
+                self._kernel_id, self.arch.name, key_r,
                 (arg_specs, tuple(sorted((k, str(v)) for k, v in base_kw.items()))),
             )
+            pf_best = self.instantiate_prim_func({**base_kw, **best_art.plan.tile})
             entry = CachedCompiledEntry(
                 plan_tag=best_art.plan.tag or best_art.plan.layout.tag,
                 compiled_kernel=best_art.kernel,
                 ir_sha256=best_art.ir_sha256,
                 repack_fns=best_art.repack_fns,
-                metadata={"tile": best_art.plan.tile, "arch": self.arch.name},
+                metadata={
+                    "tile": best_art.plan.tile,
+                    "arch": self.arch.name,
+                    "param_names": _prim_func_param_pairs(pf_best),
+                },
             )
             self.cache.put(key, entry)
         return res
@@ -664,39 +693,53 @@ class TileLangOptimizedKernel:
             compiled_kernel=chosen_art.kernel,
             ir_sha256=chosen_art.ir_sha256,
             repack_fns=chosen_art.repack_fns,
-            metadata={"tile": chosen_art.plan.tile, "arch": self.arch.name},
+            metadata={
+                "tile": chosen_art.plan.tile,
+                "arch": self.arch.name,
+                "param_names": _prim_func_param_pairs(pf0),
+            },
         )
         self.cache.put(key, entry)
         return entry
 
-    def __call__(self, *args: Any, factory_kwargs: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+    def __call__(
+        self,
+        *args: Any,
+        factory_kwargs: dict[str, Any] | None = None,
+        reuse_R: int | float | None = None,
+        **kwargs: Any,
+    ) -> Any:
         """Adapter function 3: Runtime dispatch with shape/dtype caching and version-locked PrepackHBM."""
-        if not self._is_prim_func and not args and kwargs:
+        if not self._is_prim_func and not args and (kwargs or reuse_R is not None):
             # Allow calling factory style: kernel(M=..., N=..., K=...) -> returns bound dispatcher
             bound_kw = dict(kwargs)
-            return lambda *t_args, **t_kw: self(*t_args, factory_kwargs=bound_kw, **t_kw)
+            bound_r = reuse_R
+            return lambda *t_args, **t_kw: self(*t_args, factory_kwargs=bound_kw, reuse_R=bound_r, **t_kw)
 
         arg_specs = tuple(
             (tuple(a.shape), str(a.dtype)) if hasattr(a, "shape") and hasattr(a, "dtype") else (type(a).__name__, str(a))
             for a in args
         )
+        key_r = self._normalize_reuse_key(self.reuse_R if reuse_R is None else reuse_R)
         key = make_dispatch_key(
-            self._kernel_id, self.arch.name, self.reuse_R,
+            self._kernel_id, self.arch.name, key_r,
             (arg_specs, tuple(sorted((k, str(v)) for k, v in (factory_kwargs or {}).items()))),
         )
         entry = self.cache.get(key)
         if entry is None:
             entry = self.compile_and_cache(factory_kwargs=factory_kwargs, cache_key=key)
 
-        # Transparent version-locked PrepackHBM weight substitution (match buffer_map name OR param name!)
+        # Transparent version-locked PrepackHBM weight substitution (using cached param names; 0 PrimFunc rebuild)
         exec_args = list(args)
         if entry.repack_fns:
-            pf = self.instantiate_prim_func(factory_kwargs)
-            for idx, p in enumerate(pf.params):
+            param_names = entry.metadata.get("param_names")
+            if param_names is None:
+                param_names = _prim_func_param_pairs(self.instantiate_prim_func(factory_kwargs))
+                entry.metadata["param_names"] = param_names
+            for idx, (bname, pname) in enumerate(param_names):
                 if idx >= len(exec_args):
                     break
-                bname = str(pf.buffer_map[p].name) if p in pf.buffer_map else str(p.name)
-                key_name = bname if bname in entry.repack_fns else (str(p.name) if str(p.name) in entry.repack_fns else None)
+                key_name = bname if bname in entry.repack_fns else (pname if pname in entry.repack_fns else None)
                 if key_name is not None:
                     exec_args[idx] = self.cache.weights.get_or_repack(
                         key_name, exec_args[idx], entry.plan_tag, entry.repack_fns[key_name]

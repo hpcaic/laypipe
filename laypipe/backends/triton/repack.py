@@ -7,8 +7,6 @@ general GF(2) engine `laypipe.runtime.repack` and `SharedLinearLayout` basis gen
 
 from __future__ import annotations
 
-from typing import Any, Callable
-
 from laypipe.core.f2_core import (
     derive_intra_tile_pack_matrix,
     f2_matrix_to_shared_linear_bases,

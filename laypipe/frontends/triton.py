@@ -1037,7 +1037,7 @@ def extract_ttir_graph(
                         "reduce", f"reduce_{rtype}_{lhs.lstrip('%')}",
                         shape=out_shape, dtype=dt, elem_bits=bits,
                         contraction_axes=(axis,), free_axes=free_axes,
-                        attrs={"reduce_type": rtype, "axis": axis, "ssa": lhs},
+                        attrs={"reduce_type": rtype, "axis": axis, "dim": axis, "ssa": lhs},
                     )
                     src = resolve_source(in_ssa)
                     if src:

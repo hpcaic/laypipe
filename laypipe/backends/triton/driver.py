@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import math
 import os
 import re
 import tempfile
@@ -505,6 +506,7 @@ def tune_triton_kernel(
     per_bucket: int = 3,
     max_measure: int = 12,
     verify_fn: Callable[[Callable[..., Any], dict[str, Any]], float] | None = None,
+    max_err_tol: float | None = None,
     args_fn: Callable[[dict[str, int]], tuple[Any, ...]] | None = None,
     cache_dir: str | None = None,
     bench_warmup: int = 8,
@@ -667,20 +669,19 @@ def tune_triton_kernel(
         g_tuple = _grid_for_tile(jp.tile)
         bound = _bind_arg_map(jit_fn, t_args, {**base_ce, **jp.tile})
 
-        # Measure one-time PrepackHBM cost (`t_prep_ms`) if this plan repacks any static weights
+        # Measure steady-state one-time PrepackHBM cost (`t_prep_ms`) after 1 warmup pass
         prepacked: dict[str, Any] = {}
         t_prep_ms = 0.0
         if art.repack_fns:
-            torch.cuda.synchronize()
-            st = torch.cuda.Event(enable_timing=True)
-            ed = torch.cuda.Event(enable_timing=True)
-            st.record()
+            raw_by_name = {pname: _unwrap_tensor(bound[pname]) for pname in art.repack_fns}
             for pname, rfn in art.repack_fns.items():
-                raw_t = _unwrap_tensor(bound[pname])
-                prepacked[pname] = rfn(raw_t)
-            ed.record()
-            torch.cuda.synchronize()
-            t_prep_ms = float(st.elapsed_time(ed))
+                prepacked[pname] = rfn(raw_by_name[pname])
+
+            def _run_repacks() -> None:
+                for pname, rfn in art.repack_fns.items():
+                    rfn(raw_by_name[pname])
+
+            t_prep_ms = _bench_cuda_ms(_run_repacks, warmup=0, rep=3)
 
         launch_fn = (
             art.prepare_launch(*t_args, grid=g_tuple, prepacked=prepacked)
@@ -693,6 +694,8 @@ def tune_triton_kernel(
             launch_fn()
             torch.cuda.synchronize()
             max_err = float(verify_fn(art.kernel, prepacked))
+            if (not math.isfinite(max_err)) or (max_err_tol is not None and max_err > max_err_tol):
+                return 0.0, t_prep_ms, max_err, False
 
         t_call_ms = _bench_cuda_ms(
             launch_fn,

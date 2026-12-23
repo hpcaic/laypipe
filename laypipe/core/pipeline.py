@@ -246,8 +246,8 @@ def check_hard_gates(
         return False, f"Hopper WGMMA requires 4-warp aligned consumer, got {pipe.num_warps}"
     if pipe.warp_specialize and plan.reg_profile is not None:
         prod_r, cons_r = plan.reg_profile
-        # Producer warpgroup = 4 warps (128 threads), Consumer = pipe.num_warps * 32 threads
-        total_regs = 128 * prod_r + (pipe.num_warps * 32) * cons_r
+        # Producer warpgroup = 4 warps, Consumer = pipe.num_warps warps
+        total_regs = (4 * arch.warp_size) * prod_r + (pipe.num_warps * arch.warp_size) * cons_r
         if total_regs > arch.reg_file_per_sm:
             return False, f"Reg file overflow: {total_regs} > {arch.reg_file_per_sm}"
 
@@ -524,7 +524,6 @@ def synthesize_pipelines(
         if b.scope == "shared" and b.is_load_buf and b.loop_id is not None
     ]
     inloop_op_ids = {op.op_id for op in sg.ops.values() if op.loop_id is not None}
-    topo_idx = {n.id: i for i, n in enumerate(graph.topo_order())}
     early_edges = _detect_early_release_bufs(graph, sg)
     early_last_ops = {sg.bufs[b.buf_id].last_use_op for b in inloop_shared_loads if b.edge_id in early_edges}
 

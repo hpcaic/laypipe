@@ -13,9 +13,18 @@ import re
 import pytest
 import torch
 
-from laypipe import A100_SPEC, H100_SPEC, JointPlan, LayoutPlan, PipelinePlan, resource_key, solve_graph_layouts
+from laypipe import (
+    A100_SPEC,
+    H100_SPEC,
+    JointPlan,
+    LayoutPlan,
+    PipelinePlan,
+    compute_warp_partition,
+    resource_key,
+    solve_graph_layouts,
+)
 from laypipe.backends.tilelang import extract_graph, lower_and_compile
-from laypipe.backends.tilelang.lower import _build_ampere_mma_fragment, _compute_ampere_warp_partition
+from laypipe.backends.tilelang.lower import _build_ampere_mma_fragment
 from laypipe.backends.tilelang.pipeline_lower import lower_tilelang_pipeline_plan
 from laypipe.runtime.repack import _pack_subbyte_last_dim
 
@@ -59,7 +68,7 @@ def test_ampere_fragment_builder_matches_tilelang_emitter():
         (128, 64, 128, 8, 1, "int8", "int8", "int32", False, True),
     ]
     for m, n, k, nw, pol, adt, bdt, cdt, ta, tb in cases:
-        part = _compute_ampere_warp_partition(m, n, nw, policy=pol)
+        part = compute_warp_partition(m, n, nw, A100_SPEC, policy=pol)
         assert part is not None
         mw, nwp = part
         bits = 8 if adt == "int8" else 16
