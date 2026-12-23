@@ -2,8 +2,8 @@
 
 > **硬件平台**：NVIDIA H100 PCIe 80GB（SM90a，独享空闲卡 `GPU 1` 执行，零并发干扰）  
 > **软件环境**：PyTorch `2.13.0+cu126`、TileLang `0.1.16`（`TILELANG_DIRTY = 0`）、Triton `3.7.1`（`TRITON_DIRTY = 0`，独立冷编译缓存 `TRITON_CACHE_DIR`）  
-> **复现脚本**：[eval_h100_tilelang.py](file:///home/xiebaokang/projects/laypipe/benchmarks/eval_h100_tilelang.py)、[eval_h100_triton.py](file:///home/xiebaokang/projects/laypipe/benchmarks/eval_h100_triton.py)、[plot_paper_results.py](file:///home/xiebaokang/projects/laypipe/benchmarks/plot_paper_results.py)  
-> **原始数据**：[h100_tilelang_eval.json](file:///home/xiebaokang/projects/laypipe/results/h100_tilelang_eval.json)、[h100_triton_eval.json](file:///home/xiebaokang/projects/laypipe/results/h100_triton_eval.json)
+> **复现脚本**：[eval_h100_tilelang.py](/home/xiebaokang/projects/laypipe/benchmarks/eval_h100_tilelang.py)、[eval_h100_triton.py](/home/xiebaokang/projects/laypipe/benchmarks/eval_h100_triton.py)、[plot_paper_results.py](/home/xiebaokang/projects/laypipe/benchmarks/plot_paper_results.py)  
+> **原始数据**：[h100_tilelang_eval.json](/home/xiebaokang/projects/laypipe/results/h100_tilelang_eval.json)、[h100_triton_eval.json](/home/xiebaokang/projects/laypipe/results/h100_triton_eval.json)
 
 ---
 
@@ -215,5 +215,5 @@
 
 本次全空间压力测试与对比实验同时起到了严格的端到端验证作用，暴露并当场修复了 2 个真实缺陷（已全部补齐回归单测并验证通过）：
 
-1. **Gluon WS Consumer 下 Mech 3 SMEM 桥接的 `mbarrier.arrive` 遗漏死锁**（[pipeline_lower.py](file:///home/xiebaokang/projects/laypipe/laypipe/backends/triton/pipeline_lower.py#L439-L451)）：当某路 TMA 载荷走 Mech 3 SMEM 桥接且 `early_release=False` 时，既未走寄存器早释放也未列入 `smem_wgmma_loads`，导致 `_empty` barrier 缺失 arrive 而在穷举 `fp8_vtrans` 时触发 GPU 死锁。修复后所有 WS Mech 3 组合 100% 通过且零卡死。
-2. **多 Tile 场景下 `stratified_shortlist` 饿死 `WS=True` 主桶**（[tuner.py](file:///home/xiebaokang/projects/laypipe/laypipe/core/tuner.py#L274-L307)）：原先 `primary_n = 4` 在扩展到 4-Tile 搜索空间时被 4 个 `1G (WS=False)` 桶占满，导致 `W8A16 SwiGLU` 的最优 `ws_c_d3_2v` 在 `B=16` 内未被采样（Regret 曾高达 `14.6%`）。改为每个 Tile 均以「最优 1G + 最优 WS」双主桶领衔后，Triton 端 `W8A16 SwiGLU` 从 `0.1970 ms` 提升至 `0.1744 ms`（**1.38×**），Regret 降至 **`0.00%`**。
+1. **Gluon WS Consumer 下 Mech 3 SMEM 桥接的 `mbarrier.arrive` 遗漏死锁**（[pipeline_lower.py](/home/xiebaokang/projects/laypipe/laypipe/backends/triton/pipeline_lower.py#L439-L451)）：当某路 TMA 载荷走 Mech 3 SMEM 桥接且 `early_release=False` 时，既未走寄存器早释放也未列入 `smem_wgmma_loads`，导致 `_empty` barrier 缺失 arrive 而在穷举 `fp8_vtrans` 时触发 GPU 死锁。修复后所有 WS Mech 3 组合 100% 通过且零卡死。
+2. **多 Tile 场景下 `stratified_shortlist` 饿死 `WS=True` 主桶**（[tuner.py](/home/xiebaokang/projects/laypipe/laypipe/core/tuner.py#L274-L307)）：原先 `primary_n = 4` 在扩展到 4-Tile 搜索空间时被 4 个 `1G (WS=False)` 桶占满，导致 `W8A16 SwiGLU` 的最优 `ws_c_d3_2v` 在 `B=16` 内未被采样（Regret 曾高达 `14.6%`）。改为每个 Tile 均以「最优 1G + 最优 WS」双主桶领衔后，Triton 端 `W8A16 SwiGLU` 从 `0.1970 ms` 提升至 `0.1744 ms`（**1.38×**），Regret 降至 **`0.00%`**。
