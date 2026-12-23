@@ -51,7 +51,9 @@ laypipe/
 ├── tests/                           # 47 项单元与 H100 E2E GPU 回归测试
 └── benchmarks/
     ├── bench_layout_only.py         # 4 算子 Layout-Only 三方对比套件（Native TL / LayPipe-Auto / Triton）
-    └── bench_joint_ablation.py      # 4 路阶段顺序消融与 Joint 联合调优套件
+    ├── bench_joint_ablation.py      # 4 路阶段顺序消融与 Joint 联合调优套件
+    ├── bench_triton_gluon_2x2.py    # Triton 同后端 2x2 对比套件（Native Triton vs LayPipe-Gluon）
+    └── bench_tilelang_speedups.py   # 5 个已验证 TileLang best-vs-best ≥1.1x case（CUDA Graph 纯 GPU 计时）
 ```
 
 ---
@@ -280,7 +282,14 @@ python benchmarks/bench_layout_only.py
 
 # 4. 运行 4 路阶段顺序消融与 Joint 联合调优基准（验证 2x2 离散纳什陷阱与 ptxas-First 剪枝）
 python benchmarks/bench_joint_ablation.py
+
+# 5. 运行 5 个已验证 TileLang best-vs-best ≥1.1x case（CUDA Graph 纯 GPU 计时）
+python benchmarks/bench_tilelang_speedups.py --save-json /tmp/tilelang_speedups.json
+# 也可单独复现某个 case：
+python benchmarks/bench_tilelang_speedups.py --only tl_gated_gemm
 ```
+
+> `bench_tilelang_speedups.py` 覆盖 Marlin W8A16 decode/prefill/128、Gated GEMM 与 FP8 Dual-Out 共 5 个 case：Native 与 LayPipe 使用完全相同的朴素 `@T.prim_func` 与输入，各自在候选 `(BM, BN, BK, num_stages, threads)` 上独立选出最快且通过正确性校验的配置，最终以 CUDA Graph 回放的中位纯 GPU kernel 时间计算 `native_best / laypipe_best` speedup（一次性离线权重重排不计入 kernel 计时）。
 
 ### 架构切换（H100 vs A100）
 
