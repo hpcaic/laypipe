@@ -39,6 +39,24 @@ def _gl_dtype(dtype: str) -> str:
     if dtype in _GL_DTYPE:
         return _GL_DTYPE[dtype]
     low = str(dtype).lower()
+    # Strip Triton pointer wrapper, e.g. ``!tt.ptr<i16>`` -> ``i16``.
+    if low.startswith("!tt.ptr<") and low.endswith(">"):
+        inner = low[len("!tt.ptr<"):-1].strip()
+        return _gl_dtype(inner)
+    if low == "i16":
+        return "gl.int16"
+    if low == "i8":
+        return "gl.int8"
+    if low == "i64":
+        return "gl.int64"
+    if low == "u16":
+        return "gl.uint16"
+    if low == "u8":
+        return "gl.uint8"
+    if low == "u32":
+        return "gl.uint32"
+    if low == "u64":
+        return "gl.uint64"
     if low.startswith("f8") or "float8" in low:
         return "gl.float8e4nv"
     if "bf16" in low or "bfloat" in low:
@@ -90,6 +108,8 @@ def _emit_scalar_op(op_name: str, args: list[str], predicate: str | None = None)
         return f"gl.minimum(gl.maximum({args[0]}, {args[1]}), {args[2]})"
     if op_name in ("arith.select", "tt.where") and len(args) >= 3:
         return f"gl.where({args[0]}, {args[1]}, {args[2]})"
+    if op_name in ("arith.andi", "arith.ori", "arith.xori", "arith.shli", "arith.shrsi", "arith.shrui"):
+        args = [a[:-2] if isinstance(a, str) and re.fullmatch(r"-?\d+\.0", a) else a for a in args]
     if op_name in ("arith.andi",) and len(args) >= 2:
         return f"({args[0]} & {args[1]})"
     if op_name in ("arith.ori",) and len(args) >= 2:
@@ -344,7 +364,9 @@ def _ptr_addr_expr(n: Node, layout_var: str | None, layout_spec, layout_to_var) 
         npow = int(shape[0])
         idx = f"gl.arange(0, {npow}, layout={layout_var})"
         start, stride = starts[0], strides[0]
-        if start not in ("0", "0.0"):
+        if "__LP_IDX__" in start:
+            idx = f"({start.replace('__LP_IDX__', idx)})"
+        elif start not in ("0", "0.0"):
             idx = f"(({start}) + {idx})"
         if stride not in ("1", "1.0"):
             idx = f"(({idx}) * ({stride}))"
@@ -359,11 +381,15 @@ def _ptr_addr_expr(n: Node, layout_var: str | None, layout_spec, layout_to_var) 
         col_idx = f"gl.arange(0, {nn}, layout={layout_to_var(sl0)})"
         s0, st0 = starts[0], strides[0]
         s1, st1 = starts[1], strides[1]
-        if s0 not in ("0", "0.0"):
+        if "__LP_IDX__" in s0:
+            row_idx = f"({s0.replace('__LP_IDX__', row_idx)})"
+        elif s0 not in ("0", "0.0"):
             row_idx = f"(({s0}) + {row_idx})"
         if st0 not in ("1", "1.0"):
             row_idx = f"(({row_idx}) * ({st0}))"
-        if s1 not in ("0", "0.0"):
+        if "__LP_IDX__" in s1:
+            col_idx = f"({s1.replace('__LP_IDX__', col_idx)})"
+        elif s1 not in ("0", "0.0"):
             col_idx = f"(({s1}) + {col_idx})"
         if st1 not in ("1", "1.0"):
             col_idx = f"(({col_idx}) * ({st1}))"
@@ -834,89 +860,95 @@ def lower_raw_triton_to_gluon(
 
     indent = "    "
     mma_used = [False]
-    cur_lid: int | None = None
     ind_lvl = 1
-    # Emit structured sequence by original SSA node-id order (preserves loop block order)
-    ordered = sorted(graph.nodes.values(), key=lambda x: x.id)
-    for n in ordered:
-        if n.kind == "phi":
-            continue
-        n_lid = n.loop_id
-        if n_lid != cur_lid:
-            # close current loop
-            if cur_lid is not None:
-                for phi in sorted(phis_by_loop.get(cur_lid, []), key=lambda x: x.id):
-                    backs = [e for e in graph.in_edges(phi.id) if e.is_loop_carried or e.dst_port == "back"]
-                    if backs:
-                        src_nid = backs[0].src_op
-                        if src_nid not in var_of:
-                            raise GluonLoweringUnsupported(f"Phi '{phi.name}' back source {src_nid} not emitted")
-                        val = convert_to_layout(var_of[src_nid], src_nid, phi.id, phi.shape)
-                        body.append(f"{indent * ind_lvl}_v{phi.id} = {val}")
-                ind_lvl -= 1
-                # map exported back-edge source to phi value for epilogue consumers
-                for phi in phis_by_loop.get(cur_lid, []):
-                    backs = [e for e in graph.in_edges(phi.id) if e.is_loop_carried or e.dst_port == "back"]
-                    if backs:
-                        src_nid = backs[0].src_op
-                        if graph.nodes[src_nid].loop_id == cur_lid:
-                            var_of[src_nid] = f"_v{phi.id}"
-                cur_lid = None
-            # open new loop if needed
-            if n_lid is not None:
-                if n_lid not in graph.loops:
-                    raise GluonLoweringUnsupported(f"Unknown loop id {n_lid} for node {n.id}")
-                lb = graph.attrs.get("loop_bounds", {}).get(n_lid, {})
-                ivar = str(lb.get("ivar", f"k_{n_lid}"))
-                lb_expr = str(lb.get("lb_expr", "0"))
-                ub_expr = str(lb.get("ub_expr", "0"))
-                step = int(lb.get("step", graph.loops[n_lid].step or 1))
-                # initialize loop-carried phis before loop header
-                for phi in sorted(phis_by_loop.get(n_lid, []), key=lambda x: x.id):
-                    lv = layout_var_for_node(phi.id)
-                    inits = [e for e in graph.in_edges(phi.id) if (not e.is_loop_carried and e.dst_port != "back")]
-                    if inits and inits[0].src_op in var_of:
-                        src_nid = inits[0].src_op
-                        val = convert_to_layout(var_of[src_nid], src_nid, phi.id, phi.shape)
-                        body.append(f"{indent * ind_lvl}_v{phi.id} = {val}")
-                    else:
-                        init_val = phi.attrs.get("init_val", None)
-                        shape = phi.shape
-                        dt = _gl_dtype(phi.dtype)
-                        if _is_scalar(shape):
-                            if init_val is not None:
-                                init_src = _format_const(init_val)
-                            elif phi.attrs.get("init_expr") is not None:
-                                init_src = str(phi.attrs.get("init_expr"))
-                            else:
-                                init_src = _format_const(0.0)
-                            body.append(f"{indent * ind_lvl}_v{phi.id} = {init_src}")
-                        elif lv is None:
-                            raise GluonLoweringUnsupported(f"Cannot initialize phi '{phi.name}' without layout")
-                        elif init_val is None or init_val == 0.0:
-                            body.append(f"{indent * ind_lvl}_v{phi.id} = gl.zeros({list(shape)}, {dt}, layout={lv})")
-                        else:
-                            body.append(f"{indent * ind_lvl}_v{phi.id} = gl.full({list(shape)}, {_format_const(init_val)}, {dt}, layout={lv})")
-                    var_of[phi.id] = f"_v{phi.id}"
-                body.append(f"{indent * ind_lvl}for {ivar} in range({lb_expr}, {ub_expr}, {step}):")
-                ind_lvl += 1
-                cur_lid = n_lid
+    ordered = [n for n in sorted(graph.nodes.values(), key=lambda x: x.id) if n.kind != "phi"]
+    loop_lids = sorted(graph.loops)
+    if len(loop_lids) > 1:
+        raise GluonLoweringUnsupported(f"Raw Gluon lowering supports at most 1 loop (got {len(loop_lids)})")
+    loop_lid = loop_lids[0] if loop_lids else None
+
+    def _depends_on_loop(nid: int) -> bool:
+        stack = [nid]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            cn = graph.nodes.get(cur)
+            if cn is None:
+                continue
+            if cn.kind == "phi" or cn.loop_id is not None:
+                return True
+            for e in graph.in_edges(cur):
+                stack.append(e.src_op)
+        return False
+
+    pre_nodes = [n for n in ordered if n.loop_id is None and not _depends_on_loop(n.id)]
+    loop_nodes = [n for n in ordered if n.loop_id is not None]
+    post_nodes = [n for n in ordered if n.loop_id is None and _depends_on_loop(n.id)]
+
+    for n in pre_nodes:
         emit_node(n, ind_lvl)
-    # close any trailing loop
-    if cur_lid is not None:
-        for phi in sorted(phis_by_loop.get(cur_lid, []), key=lambda x: x.id):
+
+    if loop_lid is not None:
+        if loop_lid not in graph.loops:
+            raise GluonLoweringUnsupported(f"Unknown loop id {loop_lid}")
+        lb = graph.attrs.get("loop_bounds", {}).get(loop_lid, {})
+        ivar = str(lb.get("ivar", f"k_{loop_lid}"))
+        lb_expr = str(lb.get("lb_expr", "0"))
+        ub_expr = str(lb.get("ub_expr", "0"))
+        step = int(lb.get("step", graph.loops[loop_lid].step or 1))
+        for phi in sorted(phis_by_loop.get(loop_lid, []), key=lambda x: x.id):
+            lv = layout_var_for_node(phi.id)
+            inits = [e for e in graph.in_edges(phi.id) if (not e.is_loop_carried and e.dst_port != "back")]
+            if inits and inits[0].src_op in var_of:
+                src_nid = inits[0].src_op
+                val = convert_to_layout(var_of[src_nid], src_nid, phi.id, phi.shape)
+                body.append(f"{indent * ind_lvl}_v{phi.id} = {val}")
+            else:
+                init_val = phi.attrs.get("init_val", None)
+                shape = phi.shape
+                dt = _gl_dtype(phi.dtype)
+                if _is_scalar(shape):
+                    if init_val is not None:
+                        init_src = _format_const(init_val)
+                    elif phi.attrs.get("init_expr") is not None:
+                        init_src = str(phi.attrs.get("init_expr"))
+                    else:
+                        init_src = _format_const(0.0)
+                    body.append(f"{indent * ind_lvl}_v{phi.id} = {init_src}")
+                elif lv is None:
+                    raise GluonLoweringUnsupported(f"Cannot initialize phi '{phi.name}' without layout")
+                elif init_val is None or init_val == 0.0:
+                    body.append(f"{indent * ind_lvl}_v{phi.id} = gl.zeros({list(shape)}, {dt}, layout={lv})")
+                else:
+                    body.append(f"{indent * ind_lvl}_v{phi.id} = gl.full({list(shape)}, {_format_const(init_val)}, {dt}, layout={lv})")
+            var_of[phi.id] = f"_v{phi.id}"
+        body.append(f"{indent * ind_lvl}for {ivar} in range({lb_expr}, {ub_expr}, {step}):")
+        ind_lvl += 1
+        for n in loop_nodes:
+            if n.loop_id != loop_lid:
+                raise GluonLoweringUnsupported(f"Raw Gluon lowering does not support nested loops (node {n.id} loop {n.loop_id})")
+            emit_node(n, ind_lvl)
+        for phi in sorted(phis_by_loop.get(loop_lid, []), key=lambda x: x.id):
             backs = [e for e in graph.in_edges(phi.id) if e.is_loop_carried or e.dst_port == "back"]
             if backs:
                 src_nid = backs[0].src_op
+                if src_nid not in var_of:
+                    raise GluonLoweringUnsupported(f"Phi '{phi.name}' back source {src_nid} not emitted")
                 val = convert_to_layout(var_of[src_nid], src_nid, phi.id, phi.shape)
                 body.append(f"{indent * ind_lvl}_v{phi.id} = {val}")
         ind_lvl -= 1
-        for phi in phis_by_loop.get(cur_lid, []):
+        for phi in phis_by_loop.get(loop_lid, []):
             backs = [e for e in graph.in_edges(phi.id) if e.is_loop_carried or e.dst_port == "back"]
             if backs:
                 src_nid = backs[0].src_op
-                if graph.nodes[src_nid].loop_id == cur_lid:
+                if graph.nodes[src_nid].loop_id == loop_lid:
                     var_of[src_nid] = f"_v{phi.id}"
+
+    for n in post_nodes:
+        emit_node(n, ind_lvl)
 
     func_name = f"lp_gl_{re.sub(r'[^0-9a-zA-Z_]', '_', graph.name or 'lp_kernel')}"
     sig = ", ".join(runtime_params)

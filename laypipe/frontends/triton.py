@@ -174,12 +174,15 @@ def _trace_ptr_and_strides(
     int_consts: dict[str, int],
     params: dict[str, str],
     tile_shape: tuple[int, ...],
+    ptr_phi_offsets: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[str, tuple[int, ...]]:
     """Trace a TTIR pointer SSA expression backward to recover (base_param_name, per_axis_elem_strides).
 
     Handles arbitrary 2D/ND row-major, column-major, and transposed Triton pointer constructions
     built from tt.make_range + tt.expand_dims + tt.broadcast + arith.muli + tt.addptr + tt.splat.
     """
+    if ptr_phi_offsets and ptr_ssa in ptr_phi_offsets:
+        ptr_ssa = ptr_phi_offsets[ptr_ssa][0]
     ndim = len(tile_shape)
     base_name = ptr_ssa.lstrip("%")
 
@@ -245,6 +248,10 @@ def _trace_ptr_and_strides(
                     res[ax] = -1
                 else:
                     res[ax] = res.get(ax, 0) + st
+        elif d.op in ("arith.remsi", "arith.remui") and d.operands:
+            res = dict(_axis_strides(d.operands[0], depth + 1))
+        elif d.op in ("arith.extsi", "arith.extui", "arith.trunci", "arith.bitcast") and d.operands:
+            res = dict(_axis_strides(d.operands[0], depth + 1))
         elif d.op == "arith.muli" and len(d.operands) >= 2:
             op0, op1 = d.operands[0], d.operands[1]
             c0 = int_consts.get(op0)
@@ -342,6 +349,14 @@ def _trace_scalar_expr(
         return f"{fn}({ax})"
     if d.op in ("arith.extsi", "arith.extui", "arith.trunci", "tt.splat") and d.operands:
         return _trace_scalar_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+    if d.op == "arith.cmpi" and len(d.operands) >= 2:
+        pm = re.search(r"arith\.cmpi\s+(\w+)", d.rhs)
+        if pm:
+            a = _trace_scalar_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+            b = _trace_scalar_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+            ce = _scalar_cmp_expr(pm.group(1), [a, b])
+            if ce is not None:
+                return ce
     if len(d.operands) >= 2:
         a = _trace_scalar_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
         b = _trace_scalar_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
@@ -359,7 +374,68 @@ def _trace_scalar_expr(
             return f"gl.minimum({a}, {b})"
         if d.op in ("arith.maxsi", "arith.maxui"):
             return f"gl.maximum({a}, {b})"
+        if d.op == "arith.andi":
+            return f"({a} & {b})"
+        if d.op == "arith.ori":
+            return f"({a} | {b})"
+        if d.op == "arith.xori":
+            return f"({a} ^ {b})"
     return ssa.lstrip("%")
+
+
+_PTR_IDX_TOKEN = "__LP_IDX__"
+
+
+def _trace_tensor_index_expr(
+    ssa: str,
+    raw_defs: dict[str, _RawDef],
+    int_consts: dict[str, int],
+    params: dict[str, str],
+    loop_ivars: dict[str, str],
+    depth: int = 0,
+) -> str | None:
+    """Trace a 1D elementwise index tensor expression to a template with __LP_IDX__ for its make_range."""
+    if depth > 24:
+        return None
+    if ssa in loop_ivars:
+        return loop_ivars[ssa]
+    if ssa in int_consts:
+        return str(int_consts[ssa])
+    if ssa in params:
+        return ssa.lstrip("%")
+    d = raw_defs.get(ssa)
+    if d is None:
+        return None
+    if "tensor<" not in d.type_str and "tensor<" not in d.rhs:
+        return _trace_scalar_expr(ssa, raw_defs, int_consts, params, loop_ivars)
+    if d.op == "tt.make_range":
+        return _PTR_IDX_TOKEN
+    if d.op in ("arith.extsi", "arith.extui", "arith.trunci", "arith.bitcast"):
+        return _trace_tensor_index_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1) if d.operands else None
+    if d.op in ("tt.splat", "tt.broadcast"):
+        if not d.operands:
+            return None
+        return _trace_tensor_index_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+    if len(d.operands) >= 2:
+        a = _trace_tensor_index_expr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        b = _trace_tensor_index_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        if a is None or b is None:
+            return None
+        if d.op == "arith.addi":
+            return f"({a} + {b})"
+        if d.op == "arith.subi":
+            return f"({a} - {b})"
+        if d.op == "arith.muli":
+            return f"({a} * {b})"
+        if d.op in ("arith.divsi", "arith.divui"):
+            return f"({a} // {b})"
+        if d.op in ("arith.remsi", "arith.remui"):
+            return f"({a} % {b})"
+        if d.op in ("arith.minsi", "arith.minui"):
+            return f"gl.minimum({a}, {b})"
+        if d.op in ("arith.maxsi", "arith.maxui"):
+            return f"gl.maximum({a}, {b})"
+    return None
 
 
 def _trace_1d_ptr_base_offset(
@@ -430,6 +506,71 @@ def _expr_mul(a: str, b: str) -> str:
     if b == "1":
         return a
     return f"({a} * {b})"
+
+
+def _strip_outer_parens(expr: str) -> str:
+    s = expr.strip()
+    while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+        depth = 0
+        balanced = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            if depth == 0 and i < len(s) - 1:
+                balanced = False
+                break
+        if not balanced:
+            break
+        s = s[1:-1].strip()
+    return s
+
+
+def _split_top_level(expr: str, op: str) -> tuple[str, str] | None:
+    depth = 0
+    i = 0
+    while i < len(expr):
+        ch = expr[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and expr.startswith(op, i):
+            return expr[:i].strip(), expr[i + len(op):].strip()
+        i += 1
+    return None
+
+
+def _trace_conditional_increment_offset(
+    delta_expr: str, k_expr: str, lb_expr: str, step: int,
+) -> str | None:
+    """Recognize a loop-carried pointer delta of the form `[((k + 1) % N) == 0]` (unit step).
+
+    For such delayed conditional increments the total offset after `t` iterations is
+    `floor(k / N) - floor(lb / N)`, not `t * delta(k)`.
+    """
+    if step != 1:
+        return None
+    body = _strip_outer_parens(delta_expr)
+    parts = _split_top_level(body, "==")
+    if parts is None:
+        return None
+    lhs, rhs = parts
+    if _strip_outer_parens(rhs) != "0":
+        return None
+    mod_parts = _split_top_level(_strip_outer_parens(lhs), "%")
+    if mod_parts is None:
+        return None
+    dividend, modulus = mod_parts
+    div_norm = re.sub(r"\s+", "", _strip_outer_parens(dividend))
+    k_norm = re.sub(r"\s+", "", k_expr)
+    if div_norm not in (f"{k_norm}+1", f"1+{k_norm}"):
+        return None
+    n = modulus.strip()
+    if not n:
+        return None
+    return f"(({k_expr} // ({n})) - ({lb_expr} // ({n})))"
 
 
 def _scalar_op_expr(op_name: str, args: list[str]) -> str | None:
@@ -608,10 +749,19 @@ def _decompose_affine_ptr(
     params: dict[str, str],
     loop_ivars: dict[str, str],
     depth: int = 0,
+    ptr_phi_offsets: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[str | None, str, dict[int, tuple[str, str]]]:
     """Decompose a pointer/index SSA into (base_param, scalar_offset, {axis: (start_expr, stride_expr)})."""
     if depth > 32:
         return None, "0", {}
+    if ptr_phi_offsets and ssa in ptr_phi_offsets:
+        init_ssa, delta_expr = ptr_phi_offsets[ssa]
+        base, sc, axes = _decompose_affine_ptr(
+            init_ssa, raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets
+        )
+        sc = _expr_add(sc, delta_expr)
+        sc, axes = _absorb_affine_scalar(sc, axes)
+        return base, sc, axes
     if ssa in loop_ivars:
         return None, loop_ivars[ssa], {}
     if ssa in int_consts:
@@ -626,7 +776,7 @@ def _decompose_affine_ptr(
     is_tensor = "tensor<" in d.type_str or "tensor<" in d.rhs
     if not is_tensor:
         if d.op == "tt.addptr" and len(d.operands) >= 2:
-            base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+            base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
             off = _trace_scalar_expr(d.operands[1], raw_defs, int_consts, params, loop_ivars)
             return base, _expr_add(sc, off), axes
         return None, _trace_scalar_expr(ssa, raw_defs, int_consts, params, loop_ivars), {}
@@ -641,20 +791,20 @@ def _decompose_affine_ptr(
     if op == "tt.splat" and d.operands:
         op0 = d.operands[0]
         if _ssa_is_pointer(op0, raw_defs, params):
-            return _decompose_affine_ptr(op0, raw_defs, int_consts, params, loop_ivars, depth + 1)
+            return _decompose_affine_ptr(op0, raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
         val = _trace_scalar_expr(op0, raw_defs, int_consts, params, loop_ivars)
         return None, val, {}
     if op == "tt.expand_dims" and d.operands:
-        base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
         am = _RE_AXIS.search(d.rhs)
         ins_ax = int(am.group(1)) if am else 0
         return base, sc, {
             (ax + 1 if ax >= ins_ax else ax): (st, sd) for ax, (st, sd) in axes.items()
         }
     if op == "tt.broadcast" and d.operands:
-        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
     if op == "tt.trans" and d.operands:
-        base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        base, sc, axes = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
         om = _RE_ORDER.search(d.rhs)
         if om:
             perm = [int(x.strip()) for x in om.group(1).split(",")]
@@ -662,10 +812,10 @@ def _decompose_affine_ptr(
             axes = {inv[ax]: (st, sd) for ax, (st, sd) in axes.items() if ax in inv}
         return base, sc, axes
     if op == "tt.reshape" and d.operands:
-        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
     if op in ("arith.addi", "tt.addptr") and len(d.operands) >= 2:
-        b1, s1, a1 = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
-        b2, s2, a2 = _decompose_affine_ptr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        b1, s1, a1 = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
+        b2, s2, a2 = _decompose_affine_ptr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
         base = b1 or b2
         sc = _expr_add(s1, s2)
         axes = dict(a1)
@@ -678,8 +828,8 @@ def _decompose_affine_ptr(
         sc, axes = _absorb_affine_scalar(sc, axes)
         return base, sc, axes
     if op == "arith.muli" and len(d.operands) >= 2:
-        b1, s1, a1 = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
-        b2, s2, a2 = _decompose_affine_ptr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        b1, s1, a1 = _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
+        b2, s2, a2 = _decompose_affine_ptr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
         if a1 and not a2:
             axes = {ax: (st, _expr_mul(sd, s2)) for ax, (st, sd) in a1.items()}
             sc = _expr_mul(s1, s2)
@@ -693,7 +843,25 @@ def _decompose_affine_ptr(
         if not a1 and not a2:
             return b1 or b2, _expr_mul(s1, s2), {}
     if op in ("arith.extsi", "arith.extui", "arith.trunci", "arith.bitcast") and d.operands:
-        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1)
+        return _decompose_affine_ptr(d.operands[0], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
+    if op in ("arith.remsi", "arith.remui", "arith.divsi", "arith.divui") and len(d.operands) >= 2:
+        # Per-element modulo/division on an affine index tensor, e.g. (pid_m*BM + arange) % M
+        # or ((pid_n*BN + arange) % N) // group_n.
+        # Keep it as a full-axis template; the backend substitutes the layout arange tensor.
+        expr = _trace_tensor_index_expr(ssa, raw_defs, int_consts, params, loop_ivars)
+        if expr is not None and _PTR_IDX_TOKEN in expr:
+            return None, "0", {0: (expr, "1")}
+    if op in ("arith.select", "tt.where") and len(d.operands) >= 3:
+        b1, s1, a1 = _decompose_affine_ptr(d.operands[1], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
+        b2, s2, a2 = _decompose_affine_ptr(d.operands[2], raw_defs, int_consts, params, loop_ivars, depth + 1, ptr_phi_offsets)
+        if a1 and not a2 and s2 in ("0", "0.0"):
+            return b1, s1, a1
+        if a2 and not a1 and s1 in ("0", "0.0"):
+            return b2, s2, a2
+        if a1 and not a2 and s1 in ("0", "0.0"):
+            return b1, s2, a2
+        if a2 and not a1 and s2 in ("0", "0.0"):
+            return b2, s1, a1
     return None, _trace_scalar_expr(ssa, raw_defs, int_consts, params, loop_ivars), {}
 
 
@@ -706,10 +874,13 @@ def _trace_ptr_components(
     tile_shape: tuple[int, ...],
     fallback_base: str,
     fallback_strides: tuple[int, ...],
+    ptr_phi_offsets: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[str, str, tuple[str, ...], tuple[str, ...]]:
     """Return (ptr_param, scalar_offset, axis_start_exprs, axis_stride_exprs) for a raw pointer."""
     ndim = len(tile_shape)
-    base, scalar, axes = _decompose_affine_ptr(ptr_ssa, raw_defs, int_consts, params, loop_ivars)
+    base, scalar, axes = _decompose_affine_ptr(
+        ptr_ssa, raw_defs, int_consts, params, loop_ivars, ptr_phi_offsets=ptr_phi_offsets
+    )
     starts: list[str] = []
     strides: list[str] = []
     default_st = [1] * ndim
@@ -741,7 +912,12 @@ def _fuse_pure_elem_chains(
 
     # Identify pure elem nodes eligible for absorption into their unique/common elem sink
     # Group connected pure elem components sharing (loop_id, phase, shape, dtype) with a SINGLE sink elem node
-    elem_ids = [nid for nid, n in nodes.items() if n.kind == "elem" and not n.attrs.get("is_const_table")]
+    elem_ids = [
+        nid for nid, n in nodes.items()
+        if n.kind == "elem"
+        and not n.attrs.get("is_const_table")
+        and n.attrs.get("op") != "tt.make_range"
+    ]
     if len(elem_ids) < 2:
         return nodes, edges
 
@@ -762,7 +938,7 @@ def _fuse_pure_elem_chains(
                 ok = False
                 break
             dst = nodes[oe.dst_op]
-            if dst.kind != "elem" or dst.loop_id != n.loop_id or dst.phase != n.phase or dst.shape != n.shape or dst.dtype != n.dtype:
+            if dst.kind != "elem" or dst.attrs.get("op") == "tt.make_range" or dst.loop_id != n.loop_id or dst.phase != n.phase or dst.shape != n.shape or dst.dtype != n.dtype:
                 ok = False
                 break
             sinks.add(absorbed_into.get(dst.id, dst.id))
@@ -868,6 +1044,20 @@ def _fuse_pure_elem_chains(
             attrs=new_attrs,
         )
 
+    def _root_node(nid: int) -> int:
+        seen: set[int] = set()
+        while nid in absorbed_into and nid not in seen:
+            seen.add(nid)
+            nid = absorbed_into[nid]
+        return nid
+
+    for nid, n in new_nodes.items():
+        mn = n.attrs.get("mask_node")
+        if isinstance(mn, int) and mn in absorbed_into:
+            fixed = dict(n.attrs)
+            fixed["mask_node"] = _root_node(mn)
+            n.attrs = fixed
+
     return new_nodes, new_edges
 
 
@@ -916,6 +1106,7 @@ def extract_ttir_graph(
     loops: dict[int, LoopInfo] = {}
     loop_bounds: dict[int, dict[str, Any]] = {}
     loop_ivars: dict[str, str] = {}
+    ptr_phi_offsets: dict[str, tuple[str, str]] = {}
 
     raw_defs: dict[str, _RawDef] = {}
     int_consts: dict[str, int] = {}
@@ -945,7 +1136,7 @@ def extract_ttir_graph(
     loop_stack: list[tuple[int, str | None, list[tuple[str, int, tuple[int, ...], str, int]]]] = []
     # Explicit brace stack ("for" | "if" | "other", optional result prefix) so scf.if inside scf.for
     # never pops loop_stack and scf.if return values remain wired into dataflow!
-    brace_stack: list[tuple[str, str | None]] = []
+    brace_stack: list[tuple[str, Any]] = []
     seen_loop = False
 
     def cur_loop_id() -> int | None:
@@ -989,6 +1180,7 @@ def extract_ttir_graph(
             "lazy_expand_defs": dict(lazy_expand_defs),
             "lazy_broadcast_defs": dict(lazy_broadcast_defs),
             "loop_ivars": dict(loop_ivars),
+            "ptr_phi_offsets": dict(ptr_phi_offsets),
             "exported": {},
         }
 
@@ -997,6 +1189,7 @@ def extract_ttir_graph(
             "raw_defs", "int_consts", "float_consts", "bool_consts", "scalar_exprs",
             "ssa_to_node", "view_aliases", "pending_expand", "make_range_defs",
             "lazy_elem_defs", "lazy_expand_defs", "lazy_broadcast_defs", "loop_ivars",
+            "ptr_phi_offsets",
         ):
             target = {
                 "raw_defs": raw_defs, "int_consts": int_consts, "float_consts": float_consts,
@@ -1004,7 +1197,7 @@ def extract_ttir_graph(
                 "view_aliases": view_aliases, "pending_expand": pending_expand,
                 "make_range_defs": make_range_defs, "lazy_elem_defs": lazy_elem_defs,
                 "lazy_expand_defs": lazy_expand_defs, "lazy_broadcast_defs": lazy_broadcast_defs,
-                "loop_ivars": loop_ivars,
+                "loop_ivars": loop_ivars, "ptr_phi_offsets": ptr_phi_offsets,
             }[name]
             target.clear()
             target.update(frame[name])
@@ -1342,7 +1535,7 @@ def extract_ttir_graph(
         if op_ssa in float_consts:
             return ("const", float_consts[op_ssa])
         if op_ssa in int_consts:
-            return ("const", float(int_consts[op_ssa]))
+            return ("const", int(int_consts[op_ssa]))
         if op_ssa in scalar_exprs:
             return ("const", scalar_exprs[op_ssa])
         expr = scalar_value_expr(op_ssa)
@@ -1400,9 +1593,51 @@ def extract_ttir_graph(
         # --- Closing brace (or `} else {`) of scf.for / scf.if / function ---
         if raw.startswith("}"):
             if raw.endswith("{"):
-                # `} else {` stays inside the same scf.if scope
+                # `} else {` switches the active branch of the innermost scf.if frame
+                if "else" in raw and brace_stack and brace_stack[-1][0] == "if" and isinstance(brace_stack[-1][1], dict):
+                    brace_stack[-1][1]["in_else"] = True
                 continue
-            kind_closed, _ = brace_stack.pop() if brace_stack else ("other", None)
+            kind_closed, payload_closed = brace_stack.pop() if brace_stack else ("other", None)
+            if kind_closed == "if" and isinstance(payload_closed, dict):
+                frame_i = payload_closed
+                if frame_i.get("res") is not None and frame_i["then"] and frame_i["else"]:
+                    cond_expr = scalar_value_expr(frame_i["cond"]) if frame_i.get("cond") else None
+                    if cond_expr is not None:
+                        for res_idx, t_entry in frame_i["then"].items():
+                            e_entry = frame_i["else"].get(res_idx)
+                            if e_entry is None:
+                                continue
+                            t_key, _t_ssa, t_src = t_entry
+                            _e_key, _e_ssa, e_src = e_entry
+                            if t_src[0] == e_src[0]:
+                                continue
+                            sel_shape = t_src[1]
+                            if not sel_shape:
+                                continue
+                            sel_node = add_node(
+                                "elem",
+                                f"select_{t_key.lstrip('%')}",
+                                shape=sel_shape,
+                                dtype=t_src[2],
+                                elem_bits=t_src[3],
+                                free_axes=tuple(range(len(sel_shape))),
+                                attrs={
+                                    "op": "arith.select",
+                                    "ssa": t_key,
+                                    "expr_operands": [("const", cond_expr), ("in", 0), ("in", 1)],
+                                },
+                            )
+                            add_edge(
+                                t_src[0], sel_node.id, "in",
+                                shape=t_src[1], dtype=t_src[2], elem_bits=t_src[3],
+                                view_matrix=t_src[4], view_perm=t_src[5], buffer_name=t_src[6],
+                            )
+                            add_edge(
+                                e_src[0], sel_node.id, "in",
+                                shape=e_src[1], dtype=e_src[2], elem_bits=e_src[3],
+                                view_matrix=e_src[4], view_perm=e_src[5], buffer_name=e_src[6],
+                            )
+                            ssa_to_node[t_key] = (sel_node.id, sel_shape, t_src[2], t_src[3])
             if kind_closed == "for" and loop_stack:
                 loop_stack.pop()
                 if loop_scope_stack:
@@ -1412,10 +1647,16 @@ def extract_ttir_graph(
             continue
 
         # --- scf.if inside or outside scf.for: track brace depth and optional result prefix ---
-        if_m = re.match(r"^(?:(%[\w$]+(?::\d+)?)\s*=\s*)?scf\.if\b", raw)
+        if_m = re.match(r"^(?:(%[\w$]+(?::\d+)?)\s*=\s*)?scf\.if\b\s*(%[\w$]+)?", raw)
         if if_m and raw.endswith("{"):
             if_res = if_m.group(1).split(":")[0] if if_m.group(1) else None
-            brace_stack.append(("if", if_res))
+            brace_stack.append(("if", {
+                "res": if_res,
+                "cond": if_m.group(2),
+                "then": {},
+                "else": {},
+                "in_else": False,
+            }))
             continue
 
         # --- scf.yield: close loop-carried back-edges for scf.for, or bind result SSA for scf.if ---
@@ -1445,13 +1686,18 @@ def extract_ttir_graph(
                             ssa_to_node[out_key] = (src_nid, shape, dt, bits)
                             if scope_frame is not None:
                                 scope_frame["exported"][out_key] = (src_nid, shape, dt, bits)
-            elif brace_stack and brace_stack[-1][0] == "if" and brace_stack[-1][1] is not None:
-                if_res = brace_stack[-1][1]
-                for idx, y_ssa in enumerate(yield_vals):
-                    src = resolve_source(y_ssa)
-                    if src is not None:
-                        out_key = f"{if_res}#{idx}" if len(yield_vals) > 1 else if_res
-                        ssa_to_node.setdefault(out_key, (src[0], src[1], src[2], src[3]))
+            elif brace_stack and brace_stack[-1][0] == "if" and isinstance(brace_stack[-1][1], dict):
+                frame_i = brace_stack[-1][1]
+                if_res = frame_i.get("res")
+                if if_res is not None:
+                    branch_key = "else" if frame_i.get("in_else") else "then"
+                    for idx, y_ssa in enumerate(yield_vals):
+                        src = resolve_source(y_ssa)
+                        if src is not None:
+                            out_key = f"{if_res}#{idx}" if len(yield_vals) > 1 else if_res
+                            frame_i[branch_key][idx] = (out_key, y_ssa, src)
+                            if branch_key == "then":
+                                ssa_to_node.setdefault(out_key, (src[0], src[1], src[2], src[3]))
             continue
 
         # --- scf.for loop header ---
@@ -1487,7 +1733,7 @@ def extract_ttir_graph(
             phi_entries: list[tuple[str, int, tuple[int, ...], str, int]] = []
             im = _RE_ITER_ARGS.search(rest)
             ret_types_part = rest.split("->")[-1] if "->" in rest else ""
-            ret_types = re.findall(r"tensor<[^>]+>|i\d+|f\d+", ret_types_part)
+            ret_types = re.findall(r"tensor<(?:[^<>]|<[^<>]*>)+>|!tt\.ptr<[^<>]*>|i\d+|f\d+", ret_types_part)
             pairs = [p.strip() for p in im.group(1).split(",") if "=" in p] if im else []
 
             # Look ahead inside this loop body for scalar iter_arg updates (before they are parsed in the main pass).
@@ -1603,6 +1849,29 @@ def extract_ttir_graph(
                         continue
                     shape, dt, bits, is_ptr = parsed
                     if is_ptr:
+                        y_ssa_p = body_yield_vals[idx] if idx < len(body_yield_vals) else None
+                        if y_ssa_p is not None and probe_defs is not None:
+                            delta_p = _trace_iter_delta(
+                                y_ssa_p, iter_ssa, probe_defs, int_consts, params, loop_ivars
+                            )
+                            if delta_p is not None:
+                                st_p = int(st or 1)
+                                k_expr_p = loop_ivars.get(ivar, f"k_{lid}")
+                                lb_expr_p = loop_bounds[lid]["lb_expr"]
+                                cond_off = _trace_conditional_increment_offset(
+                                    delta_p, k_expr_p, lb_expr_p, st_p
+                                )
+                                if delta_p == "0":
+                                    off_expr_p = "0"
+                                elif cond_off is not None:
+                                    off_expr_p = cond_off
+                                elif st_p == 1 and lb_expr_p == "0":
+                                    off_expr_p = _expr_mul(k_expr_p, delta_p)
+                                elif lb_expr_p == "0":
+                                    off_expr_p = _expr_mul(f"({k_expr_p} // {st_p})", delta_p)
+                                else:
+                                    off_expr_p = _expr_mul(f"(({k_expr_p} - {lb_expr_p}) // {st_p})", delta_p)
+                                ptr_phi_offsets[iter_ssa] = (init_ssa, off_expr_p)
                         phi_entries.append(None)
                         continue
                     is_const_init = init_ssa in const_data_ssas
@@ -1670,9 +1939,9 @@ def extract_ttir_graph(
                 parsed = _parse_tensor_type(type_str)
                 if parsed is not None:
                     shape, dt, bits, _ = parsed
-                    bname, strides = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, shape)
+                    bname, strides = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, shape, ptr_phi_offsets)
                     p_param, p_scalar, p_starts, p_strides = _trace_ptr_components(
-                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, shape, bname, strides
+                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, shape, bname, strides, ptr_phi_offsets
                     )
                     hb = HbmBoundary(
                         tensor_name=bname, dtype=dt, elem_bits=bits,
@@ -1706,9 +1975,9 @@ def extract_ttir_graph(
                     else:
                         pm_s = _RE_PTR_ELEM.search(type_str)
                         dt_s, bits_s = _dtype_bits(pm_s.group(1)) if pm_s else ("float32", 32)
-                    bname_s, _ = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, ())
+                    bname_s, _ = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, (), ptr_phi_offsets)
                     p_param_s, p_scalar_s, _, _ = _trace_ptr_components(
-                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, (), bname_s, ()
+                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, (), bname_s, (), ptr_phi_offsets
                     )
                     hb_s = HbmBoundary(
                         tensor_name=bname_s, dtype=dt_s, elem_bits=bits_s,
@@ -1871,9 +2140,9 @@ def extract_ttir_graph(
                     has_mask_s = len(rd.operands) >= 2
                     pm_l = _RE_PTR_ELEM.search(rd.type_str)
                     dt_l, bits_l = _dtype_bits(pm_l.group(1)) if pm_l else ("float32", 32)
-                    bname_l, _ = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, ())
+                    bname_l, _ = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, (), ptr_phi_offsets)
                     p_param_l, p_scalar_l, _, _ = _trace_ptr_components(
-                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, (), bname_l, ()
+                        ptr_ssa, raw_defs, int_consts, params, loop_ivars, (), bname_l, (), ptr_phi_offsets
                     )
                     mut_l = "static_weight" if bname_l in static_set else "dynamic"
                     hb_l = HbmBoundary(
@@ -1920,9 +2189,9 @@ def extract_ttir_graph(
             else:
                 ptr_ssa = rd.operands[0]
                 has_mask = len(rd.operands) >= 2
-                bname, strides = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, shape)
+                bname, strides = _trace_ptr_and_strides(ptr_ssa, raw_defs, int_consts, params, shape, ptr_phi_offsets)
                 p_param, p_scalar, p_starts, p_strides = _trace_ptr_components(
-                    ptr_ssa, raw_defs, int_consts, params, loop_ivars, shape, bname, strides
+                    ptr_ssa, raw_defs, int_consts, params, loop_ivars, shape, bname, strides, ptr_phi_offsets
                 )
                 extra_load_attrs["ptr_param"] = p_param
                 extra_load_attrs["ptr_scalar_offset"] = p_scalar
@@ -1975,9 +2244,9 @@ def extract_ttir_graph(
                 "fmin": "min", "min": "min", "minnumf": "min",
             }
             atomic_op = atomic_map.get(raw_atom, raw_atom)
-            bname_a, strides_a = _trace_ptr_and_strides(ptr_ssa_a, raw_defs, int_consts, params, shape_a)
+            bname_a, strides_a = _trace_ptr_and_strides(ptr_ssa_a, raw_defs, int_consts, params, shape_a, ptr_phi_offsets)
             p_param_a, p_scalar_a, p_starts_a, p_strides_a = _trace_ptr_components(
-                ptr_ssa_a, raw_defs, int_consts, params, loop_ivars, shape_a, bname_a, strides_a
+                ptr_ssa_a, raw_defs, int_consts, params, loop_ivars, shape_a, bname_a, strides_a, ptr_phi_offsets
             )
             hb_a = HbmBoundary(
                 tensor_name=bname_a, dtype=dt_a, elem_bits=bits_a,

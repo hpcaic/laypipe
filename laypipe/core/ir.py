@@ -573,12 +573,18 @@ def compact_graph_ids(
     for old_id, new_id in old_to_new.items():
         n = nodes[old_id]
         new_meta = tuple(old_to_new[m] for m in n.linked_meta if m in old_to_new)
+        new_attrs = n.attrs
+        if "mask_node" in new_attrs and isinstance(new_attrs["mask_node"], int):
+            mapped_mask = old_to_new.get(new_attrs["mask_node"])
+            if mapped_mask is not None and mapped_mask != new_attrs["mask_node"]:
+                new_attrs = dict(new_attrs)
+                new_attrs["mask_node"] = mapped_mask
         new_nodes[new_id] = Node(
             id=new_id, kind=n.kind, name=n.name, loop_id=n.loop_id, phase=n.phase,
             shape=n.shape, dtype=n.dtype, elem_bits=n.elem_bits,
             contraction_axes=n.contraction_axes, free_axes=n.free_axes,
             hbm_boundary=n.hbm_boundary, linked_meta=new_meta,
-            allow_reduce_reorder=n.allow_reduce_reorder, attrs=n.attrs,
+            allow_reduce_reorder=n.allow_reduce_reorder, attrs=new_attrs,
         )
     new_edges: dict[int, Edge] = {}
     for new_eid, old_eid in enumerate(sorted(edges.keys())):

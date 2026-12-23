@@ -298,8 +298,24 @@ def _emit_scalar_elem_op(op_name: str, args: list[str], predicate: str | None = 
     raise GluonLoweringUnsupported(f"Unsupported elementwise op in Gluon lowering: {op_name!r} (args={args})")
 
 
-def _emit_elem_node_lines(node: Node, in_vars: list[str], out_var: str, indent: str) -> list[str]:
+def _emit_elem_node_lines(
+    node: Node,
+    in_vars: list[str],
+    out_var: str,
+    indent: str,
+    ctx: "_LowerContext | None" = None,
+) -> list[str]:
     """Emit Python lines computing a single or fused `elem` node."""
+    ivar = ctx.loop_ivar if (ctx is not None and node.loop_id is not None) else ""
+    irepl = ""
+    if ivar:
+        irepl = f"(_ki * {ctx.loop_step})" if ctx.loop_lb == "0" else f"(({ctx.loop_lb}) + _ki * {ctx.loop_step})"
+
+    def _fmt(v: Any) -> str:
+        if isinstance(v, str) and ivar:
+            v = _subst_ivar(v, ivar, irepl)
+        return _format_const(v)
+
     fused = node.attrs.get("fused_ops")
     if fused:
         lines: list[str] = []
@@ -307,7 +323,7 @@ def _emit_elem_node_lines(node: Node, in_vars: list[str], out_var: str, indent: 
         for idx, step in enumerate(fused):
             tvar = out_var if idx == len(fused) - 1 else f"{out_var}_t{idx}"
             args_str = [
-                _format_const(val_tok) if kind_tok == "const"
+                _fmt(val_tok) if kind_tok == "const"
                 else tmp_vars[int(val_tok)] if kind_tok == "tmp"
                 else in_vars[int(val_tok)]
                 for kind_tok, val_tok in step["args"]
@@ -319,7 +335,7 @@ def _emit_elem_node_lines(node: Node, in_vars: list[str], out_var: str, indent: 
     op_name = str(node.attrs.get("op", "arith.mulf"))
     raw_ops = node.attrs.get("expr_operands")
     args_str = (
-        [_format_const(v) if k == "const" else in_vars[int(v)] for k, v in raw_ops]
+        [_fmt(v) if k == "const" else in_vars[int(v)] for k, v in raw_ops]
         if raw_ops is not None
         else list(in_vars)
     )
@@ -691,7 +707,15 @@ def _assign_reg_layouts_and_phis(
             if len(eff_sh) == 2:
                 node_reg_layout[n.id] = lreg.get_blocked(eff_sh, n.elem_bits)
         else:
-            inherited = next((node_reg_layout[ie.src_op] for ie in graph.in_edges(n.id) if ie.src_op in node_reg_layout), None)
+            inherited = next(
+                (
+                    node_reg_layout[ie.src_op]
+                    for ie in graph.in_edges(n.id)
+                    if ie.src_op in node_reg_layout
+                    and len(graph.nodes[ie.src_op].shape) == len(n.shape)
+                ),
+                None,
+            )
             if inherited is not None:
                 node_reg_layout[n.id] = inherited
             elif len(n.shape) == 2:
@@ -712,6 +736,34 @@ def _assign_reg_layouts_and_phis(
             lv = lreg.get_blocked((int(n.shape[0]), int(n.shape[1])), n.elem_bits)
         if lv is not None:
             node_reg_layout[n.id] = lv
+
+    # Propagate raw-store layout backward through its epilogue mask subgraph so all
+    # elementwise/broadcast mask operands are layout-consistent with the stored value.
+    for n in topo_nodes:
+        if n.kind != "store" or n.attrs.get("is_descriptor"):
+            continue
+        lv = node_reg_layout.get(n.id)
+        mn = n.attrs.get("mask_node")
+        if lv is None or mn is None:
+            continue
+        srank = len(n.shape)
+        stack = [int(mn)]
+        seen: set[int] = set()
+        while stack:
+            u = stack.pop()
+            if u in seen:
+                continue
+            seen.add(u)
+            un = graph.nodes.get(u)
+            if un is None or un.loop_id is not None:
+                continue
+            if len(un.shape) != srank:
+                continue
+            node_reg_layout[u] = lv
+            for ie in graph.in_edges(u):
+                sn = graph.nodes[ie.src_op]
+                if sn.loop_id is None and len(sn.shape) == srank and sn.kind in ("elem", "cast", "broadcast", "reduce"):
+                    stack.append(ie.src_op)
 
     phis: dict[int, _PhiInfo] = {}
     for n in topo_nodes:
@@ -835,6 +887,9 @@ def _analyze_loads_and_stores(
             continue
         if n.loop_id is None and len(n.shape) == 1 and not n.attrs.get("is_descriptor"):
             prologue_1d_loads[n.id] = n
+            continue
+        if len(n.shape) == 0 and not n.attrs.get("is_descriptor"):
+            # Scalar pointer load (e.g. per-tensor FP8 scale); emitted inline in the consumer region.
             continue
         if not n.attrs.get("is_descriptor") or len(n.shape) != 2:
             raise GluonLoweringUnsupported(f"Load '{n.name}' (desc={n.attrs.get('is_descriptor')}, shape={n.shape}) unsupported")
@@ -984,7 +1039,7 @@ def _analyze_loads_and_stores(
             (node_reg_layout[boe.dst_op] for boe in graph.out_edges(bcast_n.id) if boe.dst_op in node_reg_layout),
             next(iter(wgmmas.values())).dot_a_layout_var,
         )
-        orig_ax = int(bcast_n.attrs.get("expanded_axis", 0))
+        orig_ax = int(bcast_n.attrs.get("expanded_axis") or 0)
         sl_var = lreg.get_slice((1 - orig_ax) if node_transposed.get(bcast_n.id, False) else orig_ax, parent_lv)
         node_reg_layout[lid] = sl_var
         for oe in outs:
@@ -992,8 +1047,8 @@ def _analyze_loads_and_stores(
                 node_reg_layout[oe.dst_op] = sl_var
 
     for n in topo_nodes:
-        if n.kind == "broadcast" and n.id in node_reg_layout:
-            orig_ax = int(n.attrs.get("expanded_axis", 0))
+        if n.kind == "broadcast" and n.id in node_reg_layout and n.attrs.get("expanded_axis") is not None:
+            orig_ax = int(n.attrs.get("expanded_axis"))
             lreg.get_slice((1 - orig_ax) if node_transposed.get(n.id, False) else orig_ax, node_reg_layout[n.id])
 
     store_nodes = [n for n in topo_nodes if n.kind == "store"]
@@ -1014,6 +1069,12 @@ def _analyze_loads_and_stores(
             # Raw pointer store (e.g. 1D LSE `store_M`) emitted in epilogue alongside TMA output store.
             if len(sn.shape) not in (1, 2):
                 raise GluonLoweringUnsupported(f"Raw output store '{sn.name}' rank {len(sn.shape)} unsupported")
+            if len(sn.shape) == 2:
+                slv = node_reg_layout.get(sn.id)
+                if slv is None:
+                    raise GluonLoweringUnsupported(f"Raw output store '{sn.name}' has no register layout")
+                lreg.get_slice(0, slv)
+                lreg.get_slice(1, slv)
 
     return inloop_loads, prologue_2d_loads, prologue_1d_loads, gf2_layout_vars, desc_specs, repack_fns
 
@@ -1181,14 +1242,21 @@ def _emit_phi_inits(ctx: _LowerContext, pro_vars: dict[int, str], indent: str) -
 
 
 def _emit_broadcast_expr(ctx: _LowerContext, node: Node, src_node_id: int, src_expr: str) -> str:
-    """Emit `[:, None]` or `[None, :]` with automatic `gl.convert_layout` if `SliceLayout` parents differ (`BK != D`)."""
-    orig_ax = int(node.attrs.get("expanded_axis", 0))
-    eff_ax = (1 - orig_ax) if ctx.node_transposed.get(node.id, False) else orig_ax
-    dst_2d_lv = ctx.node_reg_layout.get(node.id)
+    """Emit `[:, None]` / `[None, :]` (expand_dims) or `.broadcast_to(shape)` (same-rank broadcast)."""
+    dst_lv = ctx.node_reg_layout.get(node.id)
     src_lv = ctx.node_reg_layout.get(src_node_id)
+    exp_axis_attr = node.attrs.get("expanded_axis")
+    if exp_axis_attr is None:
+        shape = tuple(int(x) for x in node.shape)
+        expr = f"{src_expr}.broadcast_to({shape!r})"
+        if dst_lv is not None and src_lv is not None and src_lv != dst_lv:
+            expr = f"gl.convert_layout({expr}, {dst_lv})"
+        return expr
+    orig_ax = int(exp_axis_attr)
+    eff_ax = (1 - orig_ax) if ctx.node_transposed.get(node.id, False) else orig_ax
     use_expr = src_expr
-    if dst_2d_lv is not None:
-        want_sl = ctx.slice_cache.get((eff_ax, dst_2d_lv))
+    if dst_lv is not None:
+        want_sl = ctx.slice_cache.get((eff_ax, dst_lv))
         if want_sl is not None and src_lv is not None and src_lv != want_sl:
             use_expr = f"gl.convert_layout({src_expr}, {want_sl})"
     return f"{use_expr}[:, None]" if eff_ax == 1 else f"{use_expr}[None, :]"
@@ -1213,7 +1281,20 @@ def _emit_epilogue(
     epi_br_cache: dict[int, str] = {}
 
     for n in ctx.graph.topo_order():
-        if n.loop_id is not None or n.id in val_of or n.kind in ("load", "phi", "wgmma", "mma"):
+        if n.loop_id is not None or n.id in val_of or n.kind in ("phi", "wgmma", "mma"):
+            continue
+        if n.kind == "load":
+            if len(n.shape) == 0 and not n.attrs.get("is_descriptor"):
+                a = n.attrs
+                hb = n.hbm_boundary
+                param = a.get("ptr_param") or (hb.tensor_name if hb is not None else None)
+                if not param:
+                    raise GluonLoweringUnsupported(f"Scalar epilogue load '{n.name}' missing ptr_param")
+                scalar = a.get("ptr_scalar_offset") or a.get("ptr_base_expr") or "0"
+                addr = str(param) if scalar in ("0", "0.0") else f"({param} + ({scalar}))"
+                out_v = f"_v{n.id}"
+                lines.append(f"{indent}{out_v} = gl.load({addr})")
+                val_of[n.id] = out_v
             continue
         ins = ctx.graph.in_edges(n.id)
         if n.kind == "store" and not n.attrs.get("is_descriptor"):
@@ -1242,8 +1323,17 @@ def _emit_epilogue(
                 addr = f"{addr} + ({idx})"
             else:
                 m, nn = int(n.shape[0]), int(n.shape[1])
-                r_idx = f"gl.arange(0, {m}, layout={lv})"
-                addr = f"{addr} + ({r_idx})[:, None] * ({strides[0]}) + gl.arange(0, {nn}, layout={lv})[None, :] * ({strides[1]})"
+                sl_row = ctx.slice_cache.get((1, lv))
+                sl_col = ctx.slice_cache.get((0, lv))
+                if sl_row is None or sl_col is None:
+                    raise GluonLoweringUnsupported(f"Raw output store '{n.name}' missing SliceLayouts for layout {lv}")
+                r_idx = f"gl.arange(0, {m}, layout={sl_row})"
+                c_idx = f"gl.arange(0, {nn}, layout={sl_col})"
+                if starts[0] not in ("0", "0.0"):
+                    r_idx = f"(({starts[0]}) + {r_idx})"
+                if starts[1] not in ("0", "0.0"):
+                    c_idx = f"(({starts[1]}) + {c_idx})"
+                addr = f"{addr} + ({r_idx})[:, None] * ({strides[0]}) + ({c_idx})[None, :] * ({strides[1]})"
             if n.dtype and ctx.graph.nodes[ie.src_op].dtype != n.dtype:
                 src_v = f"({src_v}).to({_gl_dtype(n.dtype)})"
             mask_v = None
@@ -1326,7 +1416,7 @@ def _emit_epilogue(
         elif n.kind == "reduce":
             lines.append(f"{indent}{out_v} = gl.{n.attrs.get('reduce_type', 'sum')}({in_exprs[0]}, axis={int(n.attrs.get('axis', 1))})")
         elif n.kind == "elem":
-            lines.extend(_emit_elem_node_lines(n, in_exprs, out_v, indent))
+            lines.extend(_emit_elem_node_lines(n, in_exprs, out_v, indent, ctx))
         else:
             raise GluonLoweringUnsupported(f"Unsupported epilogue node kind: {n.kind} ({n.name})")
         val_of[n.id] = out_v
@@ -1536,7 +1626,7 @@ def _emit_inloop_compute_body(
         elif n.kind == "reduce":
             lines.append(f"{indent}{out_v} = gl.{n.attrs.get('reduce_type', 'sum')}({in_exprs[0]}, axis={int(n.attrs.get('axis', 1))})")
         elif n.kind == "elem":
-            lines.extend(_emit_elem_node_lines(n, in_exprs, out_v, indent))
+            lines.extend(_emit_elem_node_lines(n, in_exprs, out_v, indent, ctx))
         else:
             raise GluonLoweringUnsupported(f"Unsupported in-loop node kind: {n.kind} ({n.name})")
         val_of[n.id] = out_v

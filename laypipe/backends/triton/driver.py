@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import inspect
 import os
 import re
 import tempfile
@@ -117,6 +118,12 @@ def _bind_arg_map(
             bound[arg_names[i]] = val
     if constexprs:
         bound.update(constexprs)
+    for p in getattr(jit_fn, "params", ()):
+        name = getattr(p, "name", None)
+        if name is not None and name not in bound:
+            default = getattr(p, "default", inspect.Parameter.empty)
+            if default is not inspect.Parameter.empty and not getattr(p, "is_constexpr", False):
+                bound[name] = default
     return bound
 
 
@@ -234,6 +241,11 @@ def _make_gluon_launcher(
     that pre-constructs `GlTensorDesc` wrappers ONCE outside benchmark loops."""
     arg_names = list(getattr(jit_fn, "arg_names", ()))
     name_to_pos = {name: i for i, name in enumerate(arg_names)}
+    param_defaults = {}
+    for _p in getattr(jit_fn, "params", ()):
+        _d = getattr(_p, "default", inspect.Parameter.empty)
+        if _d is not inspect.Parameter.empty and not getattr(_p, "is_constexpr", False):
+            param_defaults[getattr(_p, "name", "")] = _d
     param_plan = [
         (pname, name_to_pos.get(pname, -1), res.desc_specs.get(pname), res.repack_fns.get(pname))
         for pname in res.runtime_params
@@ -255,6 +267,8 @@ def _make_gluon_launcher(
                 val = call_args[pos_i]
             elif pname in call_kwargs:
                 val = call_kwargs[pname]
+            elif pname in param_defaults:
+                val = param_defaults[pname]
             else:
                 raise KeyError(f"Missing runtime argument '{pname}' for Gluon kernel '{res.func_name}'")
             if spec is not None:
