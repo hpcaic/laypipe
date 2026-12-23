@@ -273,12 +273,23 @@ def stratified_shortlist(
     native_buckets: list[list[JointPlan]] = []
     for tkey in tile_keys:
         t_lp = [
-            (sc, cands)
+            (sc, bk[2], cands)
             for bk, (sc, cands) in bucket_entries.items()
             if bk[0] == tkey and bk[1] != "native"
         ]
         t_lp.sort(key=lambda x: x[0])
-        lp_by_tile.append([cands for _, cands in t_lp])
+        # Lead each tile with its best 1G (WS=False) AND best WS (WS=True) buckets so multi-tile spaces
+        # never starve Hopper WS / Asymmetric Early_Release behind secondary 1G layout families!
+        lead: list[list[JointPlan]] = []
+        rest: list[list[JointPlan]] = []
+        seen_ws: set[bool] = set()
+        for _sc, ws_flag, cands in t_lp:
+            if ws_flag not in seen_ws:
+                seen_ws.add(ws_flag)
+                lead.append(cands)
+            else:
+                rest.append(cands)
+        lp_by_tile.append(lead + rest)
         nat = bucket_entries.get((tkey, "native", False))
         if nat is not None:
             native_buckets.append(nat[1])
@@ -291,11 +302,11 @@ def stratified_shortlist(
                 ordered_lp.append(lst[idx])
 
     # 3-Tier round-robin:
-    # Tier 1: top primary LayPipe buckets (up to 4) get ranks 0 & 1 (`s=2` + `s=3` / asym Early_Release)
-    # Tier 2: mandatory Native safety floor gets rank 0 (always sampled within default budget=16!)
+    # Tier 1: top primary LayPipe buckets (best 1G + best WS per tile) get ranks 0 & 1 (`s=2` + `s=3` / asym Early_Release)
+    # Tier 2: mandatory Native safety floor gets rank 0 (always sampled within default budget!)
     # Tier 3: top primary LayPipe buckets get rank 2 (`s=4` / deep stages, monotonic after `s=2,3` for ptxas pruning!)
     # Tier 4: remaining tail LayPipe buckets get rank 0, then remaining ranks across all.
-    primary_n = min(len(ordered_lp), 4)
+    primary_n = min(len(ordered_lp), max(4, 2 * len(tile_keys)))
     primary = ordered_lp[:primary_n]
     tail_lp = ordered_lp[primary_n:]
 

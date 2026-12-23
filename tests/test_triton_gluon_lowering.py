@@ -487,12 +487,15 @@ def test_fp8_vtrans_dynamic_dual_and_mech3_bridge():
     art_asym = lower_and_compile(_fp8_vtrans_jit, JointPlan(ce, lp_dual, p_ws_asym), graph=g, sample_args=args, constexprs=ce, grid=grid)
     assert art_asym.ledger.smem_bytes < art_sym.ledger.smem_bytes
 
-    # Also verify non-dual Mech 3 SMEM transpose scratch bridge compiles and matches reference!
-    c.zero_()
-    art_m3 = lower_and_compile(_fp8_vtrans_jit, JointPlan(ce, lp_mech3, PipelinePlan(num_stages=2, num_warps=4)), graph=g, sample_args=args, constexprs=ce, grid=grid)
-    art_m3.kernel(*args, grid=grid)
-    torch.cuda.synchronize()
-    assert (c - ref).abs().max().item() < 0.1
+    # Also verify non-dual Mech 3 SMEM transpose scratch bridge compiles and matches reference under BOTH 1G & WS!
+    m3_pipes = synthesize_pipelines(g, lp_mech3, H100_SPEC, max_stages=2)
+    p_m3_ws = next(p for p in m3_pipes if p.warp_specialize and p.prep_mode == "consumer")
+    for pipe_m3 in (PipelinePlan(num_stages=2, num_warps=4), p_m3_ws):
+        c.zero_()
+        art_m3 = lower_and_compile(_fp8_vtrans_jit, JointPlan(ce, lp_mech3, pipe_m3), graph=g, sample_args=args, constexprs=ce, grid=grid)
+        art_m3.kernel(*args, grid=grid)
+        torch.cuda.synchronize()
+        assert (c - ref).abs().max().item() < 0.1
 
 
 @pytest.mark.skipif(not _is_h100(), reason="Requires Hopper H100 GPU")

@@ -440,10 +440,15 @@ def emit_ws_consumer_kernel(ctx: _LowerContext, func_name: str) -> str:
         lines.append(f"{cbi}if _ki > 0:")
         for lb in smem_wgmma_loads:
             lines.append(f"{cbi}    mbarrier.arrive(_empty_{lb.node_id}.index(_ps_{lb.node_id}), count=1)")
+        for lb in loads:
+            if (not lb.early_release) and (lb.node_id not in smem_wgmma_ids):
+                s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+                lines.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
     else:
-        for lb in smem_wgmma_loads:
-            s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
-            lines.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
+        for lb in loads:
+            if not lb.early_release:
+                s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+                lines.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
 
     for lb in loads:
         pvar = f"_ps_{lb.node_id}" if (use_delayed_async and lb.node_id in smem_wgmma_ids) else None
