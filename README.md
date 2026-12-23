@@ -300,11 +300,12 @@ best-vs-best 比值；要求跨配置比值 >= 1.1x、未被后续复测否定�
 
 当前筛选结果（快照见 `benchmarks/best_vs_best_screening.json`）：
 
-- **合格的新独立 case 数为 0**。全部 88 条 CUDA Graph 记录中，仅旧 5 个 TileLang case
-  单配置/套件口径 >= 1.1x（`tl_gated_gemm` 6.028x、`tl_fp8_dual_out` 3.437x、
+- **合格的新独立 case 数为 0**。全部 88 条 CUDA Graph 记录中，满足全部筛选条件且
+  >= 1.1x 的只有旧 5 个 TileLang case（`tl_gated_gemm` 6.028x、`tl_fp8_dual_out` 3.437x、
   `tl_marlin_w8a16_decode` 2.129x、`tl_marlin_w8a16_prefill` 1.552x、
   `tl_marlin_w8a16_128` 1.342x），但它们与 `bench_layout_only.py` /
-  `bench_joint_ablation.py` / `bench_triton_gluon_2x2.py` 重合，已从本 PR 撤回，不进入新套件。
+  `bench_joint_ablation.py` / `bench_triton_gluon_2x2.py` 重合，已从本 PR 撤回，不进入新套件；
+  其余单配置 >= 1.1x 的记录均因跨配置公平性、superseded 或重合而被排除（见下）。
 - `test_convert` 4096² 单配置 1.2867x，但 5 配置跨配置 best-vs-best 仅 **0.9914x**
   （native best `bn64_bk128` 0.0499955ms / laypipe best 同配置 0.0504275ms）；
   8192² 单配置 1.1559x，但 4 配置跨配置仅 **0.9968x**
