@@ -51,7 +51,10 @@ laypipe/
 ├── tests/                           # 47 项单元与 H100 E2E GPU 回归测试
 └── benchmarks/
     ├── bench_layout_only.py         # 4 算子 Layout-Only 三方对比套件（Native TL / LayPipe-Auto / Triton）
-    └── bench_joint_ablation.py      # 4 路阶段顺序消融与 Joint 联合调优套件
+    ├── bench_joint_ablation.py      # 4 路阶段顺序消融与 Joint 联合调优套件
+    ├── bench_triton_gluon_2x2.py    # Triton/Gluon 2x2 基准（与 TileLang flagship workload 对照）
+    ├── bench_best_vs_best_suite.py  # 统一 best-vs-best 套件：公平性策略门 + 筛选快照报告
+    └── best_vs_best_screening.json  # 所有 CUDA Graph 复测记录快照（无手写计时；当前合格 case 为空）
 ```
 
 ---
@@ -280,7 +283,39 @@ python benchmarks/bench_layout_only.py
 
 # 4. 运行 4 路阶段顺序消融与 Joint 联合调优基准（验证 2x2 离散纳什陷阱与 ptxas-First 剪枝）
 python benchmarks/bench_joint_ablation.py
+
+# 5. 运行统一 best-vs-best 套件策略门（TileLang + Triton/Gluon；CPU-only 校验筛选快照）
+python benchmarks/bench_best_vs_best_suite.py
+python benchmarks/bench_best_vs_best_suite.py --json
+python benchmarks/bench_best_vs_best_suite.py --backend triton --top 10
 ```
+
+### Best-vs-Best 统一套件口径与当前结论
+
+`benchmarks/bench_best_vs_best_suite.py` 对 TileLang 与 Triton/Gluon 使用同一套筛选门槛：
+CUDA Graph kernel-only 计时、正确性通过、Native 与 LayPipe 使用相同确定性输入、
+两侧各自在全部已测 layout plans 中取最优、并在**全部已测配置**上分别取最优后计算跨配置
+best-vs-best 比值；要求跨配置比值 >= 1.1x、未被后续复测否定、且不与现有 benchmark 重合。
+单配置收益不能替代跨配置公平性，固定单配置结果不能冒充公平 best-vs-best。
+
+当前筛选结果（快照见 `benchmarks/best_vs_best_screening.json`）：
+
+- **合格的新独立 case 数为 0**。全部 88 条 CUDA Graph 记录中，仅旧 5 个 TileLang case
+  单配置/套件口径 >= 1.1x（`tl_gated_gemm` 6.028x、`tl_fp8_dual_out` 3.437x、
+  `tl_marlin_w8a16_decode` 2.129x、`tl_marlin_w8a16_prefill` 1.552x、
+  `tl_marlin_w8a16_128` 1.342x），但它们与 `bench_layout_only.py` /
+  `bench_joint_ablation.py` / `bench_triton_gluon_2x2.py` 重合，已从本 PR 撤回，不进入新套件。
+- `test_convert` 4096² 单配置 1.2867x，但 5 配置跨配置 best-vs-best 仅 **0.9914x**
+  （native best `bn64_bk128` 0.0499955ms / laypipe best 同配置 0.0504275ms）；
+  8192² 单配置 1.1559x，但 4 配置跨配置仅 **0.9968x**
+  （native best `bn64_bk128` 0.14338ms / laypipe best 同配置 0.143839ms），均被排除。
+- `matmul_decorator` 5 配置跨配置最佳仅 1.0798x；`mha_bwd_b1h8s1024d64` 单配置
+  1.1743x 已被完整 `(block, stages, plans)` 扫描与 preprocess/bwd/postprocess 端到端复测否定；
+  `mla_decode_b1h128kv8192d512` 事件计时 1.111x 已被 CUDA Graph `lower_failed` 否定；
+  varlen/backward preprocess 与 Triton/Gluon external 记录均 < 1.1x（或失败）。
+- 可检索的全量候选索引位于配套调研目录 `layout_test/results/layout_candidate_index.json`，
+  由 `layout_test/scripts/build_candidate_index.py` 生成，支持按 backend/source/op/冲突数/
+  plans/speedup/计时口径/是否重合/verdict 过滤。
 
 ### 架构切换（H100 vs A100）
 
