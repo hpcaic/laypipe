@@ -295,7 +295,13 @@ def lower_and_compile(
     has_g2r = has_inloop_global_to_frag_copy(target_func)
     eff_pipe = plan.pipeline
     if (has_g2r or not spec.supports_ws) and eff_pipe.warp_specialize:
-        eff_pipe = replace(eff_pipe, sync_edges=(), warp_specialize=False)
+        eff_pipe = replace(
+            eff_pipe,
+            sync_edges=(),
+            warp_specialize=False,
+            num_consumer_groups=1,
+            ping_pong=False,
+        )
     target_func, used_ws_sched = lower_tilelang_pipeline_plan(
         target_func, eff_pipe, reg_profile=plan.reg_profile, arch=spec
     )

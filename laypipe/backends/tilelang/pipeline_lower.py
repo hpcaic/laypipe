@@ -1,16 +1,18 @@
 """TileLang Zero-Intrusion Fine-Grained Pipeline Lowering (`pipeline_lower.py`, 0 lines of TileLang C++ edits).
 
 Deterministically lowers a LayPipe `PipelinePlan` onto a layout-lowered TileLang `PrimFunc`:
-1. 1-Group (`warp_specialize=False`): dependency-safe `issue_prio` + `first_use` statement ordering with
-   explicit `tl_pipeline_stage` & `tl_pipeline_order` (respecting the same-stage fragment invariant) for
-   upstream `PipelinePlanning -> InjectSoftwarePipeline`.
-2. Fine-Grained WS (`warp_specialize=True`) via typed `T.WSSchedule` for upstream C++ `MaterializeWSSchedule()`:
-   - `prep_mode="consumer"`:         2-Role (`Producer 0..1` ordered by Consumer `first_use` + `Consumer` ordered by `issue_prio`)
-   - `prep_mode="producer_unified"`: 2-Role 4-warp Producer (`0..4`) with Async-First Two-Phase order (Phase 1 direct
-                                     TMA loads -> Phase 2 exclusive raw load `V=1` + 128-thread SMEM prep -> `pipe_out`)
-   - `prep_mode="producer_split"`:   3-Role Split-WG0 (`Load 0..1` pure non-blocking TMA + `Prep 2..4` 64-thread SMEM
-                                     prep + `Consumer 4..4+cons`), 0 extra threads & cross-iteration zero TMA stalls!
-   All WS modes compute exact per-buffer `first_use` (`consumer_wait`) & `last_use` (`Early_Release`).
+1. Sub-K Micro-Pipelining (`k_sub_stages in {2, 4}`): slices `T.Parallel(dequant/gate) -> T.gemm` along K
+   into `BK // k_sub` sub-tiles with double-buffered fragments + Hopper async `T.wgmma_gemm` / `T.wait_wgmma`.
+2. Hopper Multi-GEMM Async WGMMA Overlap (`async_wgmma_overlap=True`): lowers eligible `T.gemm` pairs into
+   `T.wgmma_gemm` with deferred `T.wait_wgmma(0)` so intervening ALU (`dequant Wu`) or back-to-back WGMMAs
+   (`Q@K + Qpe@Kpe`) execute concurrently in Hopper's async tensor-core pipeline.
+3. 1-Group (`warp_specialize=False`): dependency-safe `issue_prio` ordering + per-buffer `last_use` immediate
+   prefetch (`tl_pipelined_num_stages` + `tl_pipeline_stage` + `tl_pipeline_order`) matching/beating upstream
+   TileLang `PipelinePlanning`.
+4. Fine-Grained WS (`warp_specialize=True`) via typed `T.WSSchedule` for upstream C++ `MaterializeWSSchedule()`:
+   - Arbitrary Cliff-Constrained Knapsack per-buffer depths (`T.WSPipeline(..., depth=V_b)`)
+   - Dynamic `setmaxnreg` profiles (`T.WSRole(..., max_nreg=...)`)
+   - `prep_mode`: `"consumer"`, `"producer_unified"`, `"producer_split"`.
 """
 
 from __future__ import annotations
@@ -22,7 +24,9 @@ from laypipe.backends.tilelang.lower import (
     _as_int,
     _collect_used_buffer_names,
     _find_root_sblock,
+    _make_region,
     _region_buf_name,
+    _tir_dtype_bits,
     _update_root_sblock,
     has_inloop_global_to_frag_copy,
 )
@@ -35,11 +39,12 @@ from laypipe.core.ir import PipelinePlan
 
 @dataclass(frozen=True)
 class _StmtInfo:
-    kind: str                 # "g2s" | "gemm" | "reduce" | "parallel" | "smem_copy" | "fill" | "other"
+    kind: str                 # "g2s" | "gemm" | "wgmma_async" | "wait_wgmma" | "reduce" | "parallel" | "smem_copy" | "fill" | "other"
     reads: frozenset[str]
     writes: frozenset[str]
     opaque: bool
     g2s_dst: str | None = None
+    wait_pending: int = 0
 
 
 def _analyze_tir_stmt(
@@ -65,14 +70,19 @@ def _analyze_tir_stmt(
                 return _StmtInfo("smem_copy", frozenset(reads), frozenset(writes), False)
             return _StmtInfo("other", frozenset(reads), frozenset(writes), False)
 
-        if op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(args) >= 3:
+        if op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py", "tl.tileop.wgmma_gemm", "tl.wgmma_gemm") and len(args) >= 3:
             ra, rb, rc = _region_buf_name(args[0]), _region_buf_name(args[1]), _region_buf_name(args[2])
             clear_accum = bool(_as_int(args[9], 0)) if len(args) > 9 else False
             reads = {b for b in (ra, rb) if b}
             if rc and not clear_accum:
                 reads.add(rc)
             writes = {rc} if rc else set()
-            return _StmtInfo("gemm", frozenset(reads), frozenset(writes), False)
+            kind = "wgmma_async" if "wgmma_gemm" in op else "gemm"
+            return _StmtInfo(kind, frozenset(reads), frozenset(writes), False)
+
+        if op in ("tl.wait_wgmma", "tl.warpgroup_wait"):
+            wp = _as_int(args[0], 0) if len(args) >= 1 else 0
+            return _StmtInfo("wait_wgmma", frozenset(), frozenset(), False, wait_pending=max(0, wp))
 
         if op in ("tl.tileop.fill", "tl.fill") and len(args) >= 1:
             rd = _region_buf_name(args[0])
@@ -107,9 +117,36 @@ def _analyze_tir_stmt(
         post_order_visit(stmt.body, _visit)
         return _StmtInfo("parallel", frozenset(reads_s), frozenset(writes_s), has_tl_call[0])
 
-    # Unknown control flow / barrier / general stmt -> conservative barrier
     used = _collect_used_buffer_names(stmt)
     return _StmtInfo("other", frozenset(used), frozenset(used), True)
+
+
+def _propagate_async_wgmma_deps(infos: list[_StmtInfo]) -> list[_StmtInfo]:
+    """Attach all in-flight `wgmma_async` buffer reads/writes onto their matching `wait_wgmma` drain points.
+
+    Guarantees that:
+    - Kahn scheduling NEVER moves a `wait_wgmma` before its `wgmma_async` producers or after a consumer of `C`;
+    - Partial drains (`wait_wgmma(n)` with `n > 0`, e.g., `k_sub == 4`) retain the newest `n` in-flight WGMMAs
+      until `wait_wgmma(0)` completely drains the pipeline;
+    - `last_use` / `Early_Release` NEVER releases an SMEM operand buffer before `wait_wgmma(0)` completes!
+    """
+    if not any(inf.kind in ("wgmma_async", "wait_wgmma") for inf in infos):
+        return infos
+    out: list[_StmtInfo] = []
+    inflight_queue: list[tuple[frozenset[str], frozenset[str]]] = []
+    for inf in infos:
+        if inf.kind == "wgmma_async":
+            inflight_queue.append((inf.reads, inf.writes))
+            out.append(inf)
+        elif inf.kind == "wait_wgmma":
+            n_keep = min(len(inflight_queue), max(0, int(inf.wait_pending)))
+            all_r = frozenset().union(*(r for r, _ in inflight_queue)) if inflight_queue else frozenset()
+            all_w = frozenset().union(*(w for _, w in inflight_queue)) if inflight_queue else frozenset()
+            out.append(_StmtInfo("wait_wgmma", all_r, all_w, False, wait_pending=inf.wait_pending))
+            inflight_queue = inflight_queue[len(inflight_queue) - n_keep:] if n_keep > 0 else []
+        else:
+            out.append(inf)
+    return out
 
 
 def _schedule_tir_stmts(
@@ -190,11 +227,510 @@ def _rewrite_num_stages(prim_func: Any, num_stages: int) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# 2. 1-Group Lowering (`tl_pipeline_stage` + dependency-safe `issue_prio` order)
+# 2. Sub-K Micro-Pipelining & Hopper Async WGMMA Overlap TIR Transforms
+# ---------------------------------------------------------------------------
+
+def _make_wgmma_call_from_gemm(
+    gemm_call: Any,
+    *,
+    a_reg: Any = None,
+    b_reg: Any = None,
+    k_val: int | None = None,
+    clear_accum: bool | None = None,
+    use_async: bool = True,
+) -> Any:
+    """Clone a `tl.tileop.gemm` call into `tl.tileop.wgmma_gemm` (or `tl.tileop.gemm`) with exact 13-slot protocol."""
+    from tvm import tirx
+
+    args = list(gemm_call.args)
+    if a_reg is not None:
+        args[0] = a_reg
+    if b_reg is not None:
+        args[1] = b_reg
+    if k_val is not None and len(args) > 7:
+        args[7] = tirx.IntImm("int32", int(k_val))
+    if clear_accum is not None and len(args) > 9:
+        args[9] = tirx.IntImm("bool", 1 if clear_accum else 0)
+        # Update C region access_mask (`2`=w when clear_accum, `3`=rw when accumulating)
+        c_reg = args[2]
+        if isinstance(c_reg, tirx.Call) and len(c_reg.args) >= 2 and isinstance(c_reg.args[0], tirx.BufferLoad):
+            c_load = c_reg.args[0]
+            args[2] = _make_region(c_load.buffer, 2 if clear_accum else 3, list(c_load.indices), list(c_reg.args[2:]))
+    op_name = "tl.tileop.wgmma_gemm" if use_async else str(gemm_call.op.name)
+    anns = dict(gemm_call.annotations) if getattr(gemm_call, "annotations", None) else {}
+    if use_async:
+        anns["wg_wait"] = tirx.IntImm("int32", -1)
+    return tirx.Evaluate(tirx.Call(gemm_call.dtype, tirx.op.Op.get(op_name), args, anns))
+
+
+def _make_wait_wgmma_stmt(num_pending: int = 0) -> Any:
+    from tvm import tirx
+
+    return tirx.Evaluate(
+        tirx.call_intrin("handle", tirx.op.Op.get("tl.wait_wgmma"), tirx.IntImm("int32", int(num_pending)))
+    )
+
+
+def _slice_region_axis(region_call: Any, axis: int, start_offset: int, length: int) -> Any:
+    """Slice a `tl.region(BufferLoad(buf, indices), access_mask, *extents)` along `axis`."""
+    from tvm import tirx
+
+    load = region_call.args[0]
+    mask = _as_int(region_call.args[1], 1)
+    indices = list(load.indices)
+    extents = list(region_call.args[2:])
+    if axis < 0 or axis >= len(indices) or axis >= len(extents):
+        return region_call
+    indices[axis] = indices[axis] + tirx.IntImm(str(indices[axis].dtype), int(start_offset)) if start_offset != 0 else indices[axis]
+    extents[axis] = tirx.IntImm("int32", int(length))
+    return _make_region(load.buffer, mask, indices, extents)
+
+
+def _apply_subk_micro_pipeline(
+    prim_func: Any,
+    k_sub: int,
+    *,
+    async_wgmma: bool = True,
+    arch: Any | None = None,
+) -> Any:
+    """Rewrite in-loop `T.Parallel(M_w, BK) -> W_f; T.gemm(W_f, X_s, C_f)` into `k_sub`-way Sub-K micro-pipeline.
+
+    - Shrinks intermediate register fragment `W_f` to `(M_w, BK // k_sub)` (double-buffered `W_f0`/`W_f1`
+      when `async_wgmma=True` on Hopper so `dequant(ks+1)` executes concurrently with `WGMMA(ks)`!).
+    - Preserves bit-exact GF(2) 128-bit `PrepackHBM` index expressions because `sub_k >= 16` is strip-aligned.
+    - Returns `prim_func` unchanged if no eligible pre-GEMM fragment chain matches.
+    """
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import substitute
+
+    if k_sub <= 1:
+        return prim_func
+    root = _find_root_sblock(prim_func)
+    if root is None:
+        return prim_func
+
+    is_wgmma = arch is None or getattr(arch, "mma_isa", "wgmma") == "wgmma"
+    use_async = bool(async_wgmma and is_wgmma)
+    global_names = {str(b.name) for b in prim_func.buffer_map.values()}
+    allocs = {str(b.name): b for b in root.alloc_buffers}
+    shared_names = {bn for bn, b in allocs.items() if "shared" in str(b.scope())}
+    frag_names = {bn for bn, b in allocs.items() if "fragment" in str(b.scope())}
+
+    stmts = list(root.body.seq) if isinstance(root.body, tirx.SeqStmt) else [root.body]
+    pipelined_idxs = [
+        idx for idx, st in enumerate(stmts)
+        if isinstance(st, tirx.For) and st.annotations and "num_stages" in st.annotations
+    ]
+    if len(pipelined_idxs) != 1:
+        return prim_func
+    loop_idx = pipelined_idxs[0]
+    k_for = stmts[loop_idx]
+    body_stmts = list(k_for.body.seq) if isinstance(k_for.body, tirx.SeqStmt) else [k_for.body]
+    infos = [_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts]
+
+    root_other_used: set[str] = set()
+    for idx, st in enumerate(stmts):
+        if idx != loop_idx:
+            root_other_used.update(_collect_used_buffer_names(st))
+
+    new_alloc_buffers = list(root.alloc_buffers)
+    replaced_frags: set[str] = set()
+    new_body_stmts: list[Any] = []
+    changed = False
+    i = 0
+    while i < len(body_stmts):
+        st = body_stmts[i]
+        inf = infos[i]
+        # Match adjacent `(T.Parallel writing 2D frag W_f, T.gemm(W_f, X_s, C_f))`
+        if (
+            i + 1 < len(body_stmts)
+            and inf.kind == "parallel"
+            and (not inf.opaque)
+            and len(inf.writes) == 1
+            and infos[i + 1].kind == "gemm"
+        ):
+            wf_name = next(iter(inf.writes))
+            gemm_st = body_stmts[i + 1]
+            gemm_call = gemm_st.value
+            ra = _region_buf_name(gemm_call.args[0])
+            rb = _region_buf_name(gemm_call.args[1])
+            trans_a = bool(_as_int(gemm_call.args[3], 0)) if len(gemm_call.args) > 3 else False
+            trans_b = bool(_as_int(gemm_call.args[4], 0)) if len(gemm_call.args) > 4 else False
+            clear_acc = bool(_as_int(gemm_call.args[9], 0)) if len(gemm_call.args) > 9 else False
+
+            # Check W_f is exclusively produced by st and consumed by gemm_st (never touched elsewhere!)
+            other_uses = any(
+                (wf_name in infos[j].reads or wf_name in infos[j].writes)
+                for j in range(len(body_stmts))
+                if j not in (i, i + 1)
+            )
+            # Check if `st` reads any 2D local.fragment (e.g. PrepackHBM `Wq_s_lp_f`).
+            # On Hopper WS, slicing `W_f` to `(M_w, sub_k)` while leaving a full-`BK` fragment `F_mid`
+            # unsliced triggers TileLang LayoutInference fragment-size mismatch! So we either slice the
+            # immediately preceding `T.Parallel(M_w, BK) -> F_mid` TOGETHER with `W_f`, or skip Sub-K!
+            frag_reads_2d = [
+                r for r in inf.reads
+                if r in frag_names and len(allocs[r].shape) == 2
+            ]
+            paired_prev_st: Any | None = None
+            paired_mid_name: str | None = None
+            paired_mid_buf: Any | None = None
+            frag_chain_ok = True
+            if frag_reads_2d:
+                frag_chain_ok = False
+                if len(frag_reads_2d) == 1 and new_body_stmts:
+                    mid_name = frag_reads_2d[0]
+                    cand_prev = new_body_stmts[-1]
+                    cand_prev_inf = _analyze_tir_stmt(cand_prev, global_names, shared_names)
+                    mid_other_uses = any(
+                        (mid_name in infos[j].reads or mid_name in infos[j].writes)
+                        for j in range(len(body_stmts))
+                        if j not in (i - 1, i)
+                    )
+                    if (
+                        i >= 1
+                        and body_stmts[i - 1] is cand_prev
+                        and cand_prev_inf.kind == "parallel"
+                        and (not cand_prev_inf.opaque)
+                        and cand_prev_inf.writes == {mid_name}
+                        and mid_name not in root_other_used
+                        and mid_name not in replaced_frags
+                        and not mid_other_uses
+                        and not any(r in frag_names and len(allocs[r].shape) == 2 for r in cand_prev_inf.reads)
+                        and isinstance(cand_prev, tirx.For)
+                        and isinstance(cand_prev.body, tirx.For)
+                        and int(cand_prev.body.kind) == int(tirx.ForKind.PARALLEL)
+                    ):
+                        mb = allocs[mid_name]
+                        if (
+                            _as_int(mb.shape[0], 0) == _as_int(cand_prev.extent, -1)
+                            and _as_int(mb.shape[1], 0) == _as_int(cand_prev.body.extent, -1)
+                        ):
+                            paired_prev_st = cand_prev
+                            paired_mid_name = mid_name
+                            paired_mid_buf = mb
+                            frag_chain_ok = True
+
+            wf_on_a = (ra == wf_name and rb in shared_names and not trans_a)
+            wf_on_b = ((not is_wgmma) and rb == wf_name and ra in shared_names)
+
+            if (
+                frag_chain_ok
+                and wf_name in frag_names
+                and wf_name not in root_other_used
+                and wf_name not in replaced_frags
+                and not other_uses
+                and (wf_on_a or wf_on_b)
+                and isinstance(st, tirx.For)
+                and isinstance(st.body, tirx.For)
+                and int(st.body.kind) == int(tirx.ForKind.PARALLEL)
+            ):
+                wf_buf = allocs[wf_name]
+                if len(wf_buf.shape) == 2:
+                    d0 = _as_int(wf_buf.shape[0], 0)
+                    d1 = _as_int(wf_buf.shape[1], 0)
+                    ext0 = _as_int(st.extent, 0)
+                    ext1 = _as_int(st.body.extent, 0)
+                    # Determine which axis of `W_f` is the K contraction axis:
+                    # - `wf_on_a` (`not trans_a`): shape `(M_w, BK)` -> K is axis 1
+                    # - `wf_on_b`: shape `(N_w, BK)` if `trans_b` else `(BK, N_w)` -> K is axis 1 if `trans_b` else 0
+                    k_axis_wf = (1 if trans_b else 0) if wf_on_b else 1
+                    bk = d1 if k_axis_wf == 1 else d0
+                    other_d = d0 if k_axis_wf == 1 else d1
+                    op_bits = _tir_dtype_bits(str(wf_buf.dtype))
+                    k_atom = max(16, 256 // max(8, op_bits))
+                    mid_shape_ok = (
+                        paired_mid_buf is None
+                        or (_as_int(paired_mid_buf.shape[0], 0) == d0 and _as_int(paired_mid_buf.shape[1], 0) == d1)
+                    )
+                    if (
+                        mid_shape_ok
+                        and d0 == ext0
+                        and d1 == ext1
+                        and bk % k_sub == 0
+                        and (bk // k_sub) >= k_atom
+                    ):
+                        sub_k = bk // k_sub
+                        sub_shape_ints = (other_d, sub_k) if k_axis_wf == 1 else (sub_k, other_d)
+                        sub_shape = [tirx.IntImm("int32", sub_shape_ints[0]), tirx.IntImm("int32", sub_shape_ints[1])]
+                        if use_async:
+                            wf0 = tirx.decl_buffer(
+                                sub_shape, str(wf_buf.dtype), name=f"{wf_name}_sub0", scope=str(wf_buf.scope()),
+                            )
+                            wf1 = tirx.decl_buffer(
+                                sub_shape, str(wf_buf.dtype), name=f"{wf_name}_sub1", scope=str(wf_buf.scope()),
+                            )
+                            sub_bufs = [wf0, wf1]
+                        else:
+                            wf0 = tirx.decl_buffer(
+                                sub_shape, str(wf_buf.dtype), name=f"{wf_name}_sub", scope=str(wf_buf.scope()),
+                            )
+                            sub_bufs = [wf0]
+
+                        mid_sub_buf: Any | None = None
+                        if paired_mid_buf is not None and paired_mid_name is not None:
+                            mid_sub_buf = tirx.decl_buffer(
+                                sub_shape,
+                                str(paired_mid_buf.dtype),
+                                name=f"{paired_mid_name}_sub",
+                                scope=str(paired_mid_buf.scope()),
+                            )
+
+                        from tvm.tirx.stmt_functor import ir_transform
+
+                        def _slice_2d_parallel_stmt(
+                            orig_outer: Any,
+                            orig_buf_name: str,
+                            tgt_buf: Any,
+                            ks_idx: int,
+                            mid_remap: tuple[str, Any] | None = None,
+                        ) -> Any:
+                            p_in = orig_outer.body
+                            p_vi = orig_outer.loop_var
+                            p_vj = p_in.loop_var
+                            k_var = p_vj if k_axis_wf == 1 else p_vi
+                            k_var_sub = tirx.Var(f"{k_var.name}_s{ks_idx}", str(k_var.dtype))
+                            k_off = (
+                                tirx.IntImm(str(k_var.dtype), ks_idx * sub_k) + k_var_sub
+                                if ks_idx > 0 else k_var_sub
+                            )
+                            store_idx = [p_vi, k_var_sub] if k_axis_wf == 1 else [k_var_sub, p_vj]
+                            raw_b = p_in.body
+
+                            def _remap_mid_and_sub(stmt_node: Any) -> Any:
+                                if mid_remap is not None:
+                                    m_old, m_new = mid_remap
+
+                                    def _rw_load(node: Any) -> Any:
+                                        if isinstance(node, tirx.BufferLoad) and str(node.buffer.name) == m_old and len(node.indices) == 2:
+                                            new_idx = (
+                                                [node.indices[0], k_var_sub]
+                                                if k_axis_wf == 1
+                                                else [k_var_sub, node.indices[1]]
+                                            )
+                                            return tirx.BufferLoad(m_new, new_idx)
+                                        return None
+
+                                    stmt_node = ir_transform(stmt_node, None, _rw_load, ["tirx.BufferLoad"])
+                                return substitute(stmt_node, {k_var: k_off})
+
+                            if isinstance(raw_b, tirx.BufferStore) and str(raw_b.buffer.name) == orig_buf_name:
+                                tmp_store = _remap_mid_and_sub(tirx.BufferStore(tgt_buf, raw_b.value, store_idx))
+                                new_store = tirx.BufferStore(tgt_buf, tmp_store.value, store_idx)
+                            else:
+                                sub_b = _remap_mid_and_sub(raw_b)
+
+                                def _fix_store(node: Any) -> Any:
+                                    if isinstance(node, tirx.BufferStore) and str(node.buffer.name) == orig_buf_name:
+                                        return tirx.BufferStore(tgt_buf, node.value, store_idx)
+                                    return None
+
+                                new_store = ir_transform(sub_b, None, _fix_store, ["tirx.BufferStore"])
+
+                            if k_axis_wf == 1:
+                                new_in = tirx.For(
+                                    k_var_sub, tirx.IntImm("int32", 0), tirx.IntImm("int32", sub_k),
+                                    tirx.ForKind.PARALLEL, new_store, p_in.thread_binding, p_in.annotations,
+                                )
+                                return tirx.For(
+                                    p_vi, orig_outer.min, orig_outer.extent, tirx.ForKind.PARALLEL,
+                                    new_in, orig_outer.thread_binding, orig_outer.annotations,
+                                )
+                            new_in = tirx.For(
+                                p_vj, p_in.min, p_in.extent, tirx.ForKind.PARALLEL,
+                                new_store, p_in.thread_binding, p_in.annotations,
+                            )
+                            return tirx.For(
+                                k_var_sub, tirx.IntImm("int32", 0), tirx.IntImm("int32", sub_k),
+                                tirx.ForKind.PARALLEL, new_in, orig_outer.thread_binding, orig_outer.annotations,
+                            )
+
+                        partner_k_axis = (0 if trans_a else 1) if wf_on_b else (1 if trans_b else 0)
+                        emitted_sub: list[Any] = []
+                        for ks in range(k_sub):
+                            tgt_wf = sub_bufs[ks % len(sub_bufs)]
+                            if paired_prev_st is not None and paired_mid_name is not None and mid_sub_buf is not None:
+                                emitted_sub.append(
+                                    _slice_2d_parallel_stmt(paired_prev_st, paired_mid_name, mid_sub_buf, ks)
+                                )
+                            emitted_sub.append(
+                                _slice_2d_parallel_stmt(
+                                    st, wf_name, tgt_wf, ks,
+                                    mid_remap=(paired_mid_name, mid_sub_buf) if (paired_mid_name and mid_sub_buf is not None) else None,
+                                )
+                            )
+
+                            wf_sub_reg = _make_region(
+                                tgt_wf, 1,
+                                [tirx.IntImm("int32", 0), tirx.IntImm("int32", 0)],
+                                sub_shape,
+                            )
+                            if wf_on_a:
+                                a_sub_reg = wf_sub_reg
+                                b_sub_reg = _slice_region_axis(gemm_call.args[1], partner_k_axis, ks * sub_k, sub_k)
+                            else:
+                                a_sub_reg = _slice_region_axis(gemm_call.args[0], partner_k_axis, ks * sub_k, sub_k)
+                                b_sub_reg = wf_sub_reg
+                            emitted_sub.append(
+                                _make_wgmma_call_from_gemm(
+                                    gemm_call,
+                                    a_reg=a_sub_reg,
+                                    b_reg=b_sub_reg,
+                                    k_val=sub_k,
+                                    clear_accum=(clear_acc if ks == 0 else False),
+                                    use_async=use_async,
+                                )
+                            )
+                            if use_async and k_sub > len(sub_bufs) and 1 <= ks < k_sub - 1:
+                                emitted_sub.append(_make_wait_wgmma_stmt(1))
+
+                        if use_async:
+                            emitted_sub.append(_make_wait_wgmma_stmt(0))
+
+                        if paired_prev_st is not None and paired_mid_name is not None and mid_sub_buf is not None:
+                            new_body_stmts.pop()
+                            replaced_frags.add(paired_mid_name)
+                            new_alloc_buffers = [b for b in new_alloc_buffers if str(b.name) != paired_mid_name] + [mid_sub_buf]
+                        new_body_stmts.extend(emitted_sub)
+                        replaced_frags.add(wf_name)
+                        new_alloc_buffers = [b for b in new_alloc_buffers if str(b.name) != wf_name] + sub_bufs
+                        changed = True
+                        i += 2
+                        continue
+
+        new_body_stmts.append(st)
+        i += 1
+
+    if not changed:
+        return prim_func
+
+    new_k_for = tirx.For(
+        k_for.loop_var, k_for.min, k_for.extent, k_for.kind,
+        tirx.SeqStmt(new_body_stmts), k_for.thread_binding, k_for.annotations,
+    )
+    stmts[loop_idx] = new_k_for
+
+    # Prune any stale Route B1 `layout_map` entry referencing the replaced full-K fragment `W_f`
+    extra_anns: dict[str, Any] = {}
+    if root.annotations and "layout_map" in root.annotations:
+        old_lmap = root.annotations["layout_map"]
+        filtered = {k: v for k, v in old_lmap.items() if str(getattr(k, "name", k)) not in replaced_frags}
+        extra_anns["layout_map"] = filtered
+
+    return _update_root_sblock(
+        prim_func,
+        new_alloc_buffers=new_alloc_buffers,
+        new_root_body=tirx.SeqStmt(stmts) if len(stmts) > 1 else stmts[0],
+        extra_annotations=extra_anns or None,
+    )
+
+
+def _apply_async_wgmma_overlap(prim_func: Any, arch: Any | None = None) -> Any:
+    """Overlap Hopper multi-GEMM & intervening ALU (e.g., SwiGLU `WGMMA(Cg) || dequant(Wu)`,
+    MLA `WGMMA(Q@K) + WGMMA(Qpe@Kpe)`) using `T.wgmma_gemm` + deferred `T.wait_wgmma(0)`.
+
+    Strict safety invariant: drains `wait_wgmma(0)` strictly BEFORE any statement that reads an
+    in-flight accumulator OR writes an in-flight input buffer, and at loop end before next iter.
+    """
+    from tvm import tirx
+
+    if arch is not None and getattr(arch, "mma_isa", "wgmma") != "wgmma":
+        return prim_func
+    root = _find_root_sblock(prim_func)
+    if root is None:
+        return prim_func
+
+    global_names = {str(b.name) for b in prim_func.buffer_map.values()}
+    shared_names = {str(b.name) for b in root.alloc_buffers if "shared" in str(b.scope())}
+
+    stmts = list(root.body.seq) if isinstance(root.body, tirx.SeqStmt) else [root.body]
+    pipelined_idxs = [
+        idx for idx, st in enumerate(stmts)
+        if isinstance(st, tirx.For) and st.annotations and "num_stages" in st.annotations
+    ]
+    if len(pipelined_idxs) != 1:
+        return prim_func
+    loop_idx = pipelined_idxs[0]
+    k_for = stmts[loop_idx]
+    body_stmts = list(k_for.body.seq) if isinstance(k_for.body, tirx.SeqStmt) else [k_for.body]
+    infos = [_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts]
+
+    gemm_idxs = [idx for idx, inf in enumerate(infos) if inf.kind == "gemm"]
+    if len(gemm_idxs) < 2:
+        return prim_func
+
+    # Walk loop body, converting `gemm` -> `wgmma_gemm` and deferring `wait_wgmma(0)` across
+    # non-conflicting statements (such as `dequant(Wu)` or a second independent/accumulating `gemm`!).
+    new_body: list[Any] = []
+    inflight_reads: set[str] = set()
+    inflight_writes: set[str] = set()
+    inflight_count = 0
+    overlapped_ops = 0
+
+    for st, inf in zip(body_stmts, infos):
+        if inflight_count > 0:
+            # Check whether `st` can safely execute while previous `wgmma_gemm`s are in flight:
+            # - Another `gemm` can queue into Hopper's FIFO WGMMA pipeline (even accumulating into the same `acc`
+            #   if `clear_accum=False`, since WGMMA serializes same-acc updates in hardware!)
+            # - Any non-gemm statement must NOT read `inflight_writes` and must NOT write `inflight_reads | inflight_writes`
+            if inf.kind == "gemm":
+                gemm_call = st.value
+                clear_acc = bool(_as_int(gemm_call.args[9], 0)) if len(gemm_call.args) > 9 else False
+                conflict = (
+                    inf.opaque
+                    or bool(inf.reads & inflight_writes and clear_acc)
+                    or bool((inf.reads - inf.writes) & inflight_writes)
+                )
+            else:
+                conflict = (
+                    inf.opaque
+                    or bool(inf.reads & inflight_writes)
+                    or bool(inf.writes & (inflight_reads | inflight_writes))
+                )
+            if conflict:
+                new_body.append(_make_wait_wgmma_stmt(0))
+                inflight_reads.clear()
+                inflight_writes.clear()
+                inflight_count = 0
+            else:
+                overlapped_ops += 1
+
+        if inf.kind == "gemm":
+            new_body.append(_make_wgmma_call_from_gemm(st.value, use_async=True))
+            inflight_reads.update(inf.reads)
+            inflight_writes.update(inf.writes)
+            inflight_count += 1
+        else:
+            new_body.append(st)
+
+    if inflight_count > 0:
+        new_body.append(_make_wait_wgmma_stmt(0))
+
+    if overlapped_ops == 0:
+        return prim_func
+
+    stmts[loop_idx] = tirx.For(
+        k_for.loop_var, k_for.min, k_for.extent, k_for.kind,
+        tirx.SeqStmt(new_body), k_for.thread_binding, k_for.annotations,
+    )
+    return _update_root_sblock(
+        prim_func,
+        new_root_body=tirx.SeqStmt(stmts) if len(stmts) > 1 else stmts[0],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. 1-Group Lowering (Per-Buffer `last_use` Immediate Prefetch + `issue_prio`)
 # ---------------------------------------------------------------------------
 
 def _lower_1group_pipeline(prim_func: Any, pipeline: PipelinePlan) -> Any:
-    """Lower 1-Group `PipelinePlan` into dependency-safe `issue_prio`-ordered `tl_pipeline_stage` + `tl_pipeline_order`."""
+    """Lower 1-Group `PipelinePlan` into `tl_pipelined_num_stages` + `tl_pipeline_stage` + `tl_pipeline_order`.
+
+    When `pipeline.per_buf_last_use_prefetch=True` and any G2S buffer finishes before the last compute op,
+    places each G2S copy's pipeline order immediately after its `last_use` compute consumer (`stage=0`,
+    compute `stage=S`) while preserving valid intra-iter RAW order in `SeqStmt` — matching & beating
+    upstream TileLang `PipelinePlanning` on BOTH H100 and A100!
+    """
     from tvm import tirx
     from tvm.tirx.stmt_functor import ir_transform
 
@@ -212,38 +748,94 @@ def _lower_1group_pipeline(prim_func: Any, pipeline: PipelinePlan) -> Any:
         if not (isinstance(node, tirx.For) and node.annotations and "num_stages" in node.annotations):
             return None
         body_stmts = list(node.body.seq) if isinstance(node.body, tirx.SeqStmt) else [node.body]
-        infos = [_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts]
-        has_g2s = any(inf.kind == "g2s" for inf in infos)
-        has_compute = any(inf.kind != "g2s" for inf in infos)
-        if not (has_g2s and has_compute):
+        infos = _propagate_async_wgmma_deps([_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts])
+        g2s_idxs = [idx for idx, inf in enumerate(infos) if inf.kind == "g2s"]
+        comp_idxs = [idx for idx, inf in enumerate(infos) if inf.kind != "g2s"]
+        if not (g2s_idxs and comp_idxs):
             anns = {k: v for k, v in node.annotations.items() if k != "num_stages"}
             return tirx.For(node.loop_var, node.min, node.extent, node.kind, node.body, node.thread_binding, anns)
 
-        # Compute earliest Consumer use per G2S buffer so async loads issue in Consumer `first_use` order
-        first_use_buf: dict[str, int] = {}
-        for idx, inf in enumerate(infos):
-            if inf.kind != "g2s":
-                for r in inf.reads:
-                    first_use_buf.setdefault(r, idx)
+        # Step 1: Dependency-safe `issue_prio` scheduling of compute statements
+        comp_infos = [infos[idx] for idx in comp_idxs]
 
-        def _prio_1g(idx: int) -> tuple[int, int]:
-            inf = infos[idx]
-            if inf.kind == "g2s":
-                return (3, -first_use_buf.get(inf.g2s_dst or "", 10**6))
-            if inf.kind == "gemm":
+        def _prio_comp(ci: int) -> tuple[int, int]:
+            inf = comp_infos[ci]
+            if inf.kind in ("gemm", "wgmma_async"):
                 return (2, 0)
             if inf.kind in ("parallel", "smem_copy", "reduce"):
                 return (1, 0)
             return (0, 0)
 
-        order = _schedule_tir_stmts(infos, _prio_1g)
-        sched_stmts = [body_stmts[idx] for idx in order]
-        # Async G2S loads at stage 0; all register-coupled compute ops share stage (S - 1)
-        stages = [0 if infos[idx].kind == "g2s" else (pipeline.num_stages - 1) for idx in order]
+        comp_rel_order = _schedule_tir_stmts(comp_infos, _prio_comp)
+        comp_sched = [comp_idxs[r] for r in comp_rel_order]
+
+        # Step 2: Compute exact `first_use` & `last_use` positions on the scheduled compute sequence
+        first_use_comp: dict[str, int] = {}
+        last_use_comp: dict[str, int] = {}
+        for c_pos, orig_idx in enumerate(comp_sched):
+            for r in infos[orig_idx].reads:
+                first_use_comp.setdefault(r, c_pos)
+                last_use_comp[r] = c_pos
+
+        ordered_g2s = sorted(g2s_idxs, key=lambda idx: (first_use_comp.get(infos[idx].g2s_dst or "", 10**6), idx))
+
+        # Keep SeqStmt in valid intra-iteration dependency order: [ordered_g2s..., comp_sched...]
+        seq_orig_idxs = ordered_g2s + comp_sched
+        sched_stmts = [body_stmts[idx] for idx in seq_orig_idxs]
+        n_g2s = len(ordered_g2s)
+        n_comp = len(comp_sched)
+        n_total = len(sched_stmts)
+        S = int(pipeline.num_stages)
+
+        # Check whether any G2S buffer is early-released (last_use strictly before final compute op)
+        has_early = any(
+            last_use_comp.get(infos[idx].g2s_dst or "", n_comp - 1) < (n_comp - 1)
+            for idx in ordered_g2s
+        )
+
+        if pipeline.per_buf_last_use_prefetch and has_early:
+            # Per-buffer immediate prefetch after each buffer's `last_use` consumer (stage=0 for g2s, stage=S for compute).
+            # Crucial Hopper Async-WGMMA rule: never wedge a G2S copy immediately BEFORE a `wgmma_async` launch
+            # (which returns in ~4 cycles); instead defer the prefetch by 1 slot so WGMMA fires first and overlaps TMA!
+            eff_lu: dict[int, int] = {}
+            for g_pos, orig_g in enumerate(ordered_g2s):
+                dst_b = infos[orig_g].g2s_dst or ""
+                lu = last_use_comp.get(dst_b, n_comp - 1)
+                while (
+                    lu + 1 < n_comp
+                    and infos[comp_sched[lu + 1]].kind == "wgmma_async"
+                    and dst_b not in infos[comp_sched[lu + 1]].writes
+                ):
+                    lu += 1
+                eff_lu[g_pos] = lu
+
+            stages = [0] * n_g2s + [S] * n_comp
+            orders = [0] * n_total
+            ord_cursor = 0
+            placed_g2s: set[int] = set()
+            for c_pos in range(n_comp):
+                orders[n_g2s + c_pos] = ord_cursor
+                ord_cursor += 1
+                for g_pos in range(n_g2s):
+                    if g_pos in placed_g2s:
+                        continue
+                    if eff_lu[g_pos] == c_pos:
+                        orders[g_pos] = ord_cursor
+                        ord_cursor += 1
+                        placed_g2s.add(g_pos)
+            for g_pos in range(n_g2s):
+                if g_pos not in placed_g2s:
+                    orders[g_pos] = ord_cursor
+                    ord_cursor += 1
+        else:
+            # All copies live until end of loop -> copies at front (stage 0), compute at stage (S - 1)
+            stages = [0] * n_g2s + [max(0, S - 1)] * n_comp
+            orders = list(range(n_total))
 
         anns = {k: v for k, v in node.annotations.items() if k != "num_stages"}
+        anns["tl_pipelined_num_stages"] = tirx.IntImm("int32", S)
         anns["tl_pipeline_stage"] = [tirx.IntImm("int32", s) for s in stages]
-        anns["tl_pipeline_order"] = [tirx.IntImm("int32", i) for i in range(len(sched_stmts))]
+        anns["tl_pipeline_order"] = [tirx.IntImm("int32", o) for o in orders]
         new_body = sched_stmts[0] if len(sched_stmts) == 1 else tirx.SeqStmt(sched_stmts)
         return tirx.For(node.loop_var, node.min, node.extent, node.kind, new_body, node.thread_binding, anns)
 
@@ -252,7 +844,8 @@ def _lower_1group_pipeline(prim_func: Any, pipeline: PipelinePlan) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# 3. Fine-Grained WS Lowering (2-Role Consumer/Unified-Prep & 3-Role Split-WG0)
+# 4. Fine-Grained WS Lowering (2-Role Consumer/Unified-Prep, 3-Role Split-WG0,
+#    Knapsack Asymmetric Depths, Dynamic setmaxnreg & 2-WG Ping-Pong)
 # ---------------------------------------------------------------------------
 
 def _detect_tir_prep_ops(
@@ -261,16 +854,7 @@ def _detect_tir_prep_ops(
     shared_names: set[str],
     root_touched_bufs: set[str],
 ) -> list[int]:
-    """Identify TIR SMEM->SMEM prep statements safely offloadable into Producer WG0.
-
-    Guards:
-    - Statement must be `parallel` or `smem_copy`, non-opaque, writing exactly 1 distinct `shared` buffer;
-    - Every read buffer MUST be in `shared_names` (NEVER a Consumer-owned `local.fragment`!) and all
-      in-loop written inputs must come from `g2s` or earlier prep statements;
-    - Output buffer must not be touched outside the loop;
-    - Every raw `g2s` buffer consumed by a prep op must be EXCLUSIVELY consumed by prep ops (prevents
-      intra-Producer TMA races when raw load buffer is shared directly with Consumer WGMMA).
-    """
+    """Identify TIR SMEM->SMEM prep statements safely offloadable into Producer WG0."""
     g2s_set = set(g2s_indices)
     g2s_bufs = {infos[i].g2s_dst for i in g2s_indices if infos[i].g2s_dst}
     inloop_written: set[str] = set()
@@ -302,7 +886,6 @@ def _detect_tir_prep_ops(
     if not prep_indices:
         return []
 
-    # Prune any prep op whose raw G2S input is ALSO directly read by a Consumer op (or if output is unused in loop)
     prep_set = set(prep_indices)
     changed = True
     while changed:
@@ -314,12 +897,9 @@ def _detect_tir_prep_ops(
         active_outs = {next(iter(infos[i].writes)) for i in prep_set}
         for pid in list(prep_set):
             inf = infos[pid]
-            out_b = next(iter(inf.writes))
-            # Check raw G2S inputs are exclusive to prep_set
+            out_b = next(iter(infos[pid].writes))
             bad_shared_raw = any((r in g2s_bufs) and (r in cons_reads) for r in inf.reads)
-            # Check chained prep inputs still remain in prep_set
             bad_chain = any((r in inloop_written) and (r not in g2s_bufs) and (r not in active_outs) for r in inf.reads)
-            # Check output is actually read by Consumer or another prep op
             other_prep_reads = set().union(*(infos[q].reads for q in prep_set if q != pid)) if len(prep_set) > 1 else set()
             unused_out = (out_b not in cons_reads) and (out_b not in other_prep_reads)
             if bad_shared_raw or bad_chain or unused_out:
@@ -336,8 +916,9 @@ def _lower_ws_schedule(
 ) -> Any | None:
     """Lower WS `PipelinePlan` into typed `T.WSSchedule` with:
     - Dependency-safe `issue_prio` Consumer ordering + exact `first_use` wait & `Early_Release`;
-    - Consumer `first_use` urgency Producer ordering;
-    - Optional Producer Data-Prep Offload (`producer_unified` 4-warp Async-First OR `producer_split` 3-Role WG0).
+    - Consumer `first_use` urgency Producer ordering + Cliff-Constrained Knapsack per-buffer depths;
+    - Optional Producer Data-Prep Offload (`producer_unified` & `producer_split`);
+    - Dynamic `setmaxnreg` register profiles (`reg_profile`).
     """
     import tilelang.language as T
     from tvm import tirx
@@ -360,7 +941,7 @@ def _lower_ws_schedule(
     loop_idx = pipelined_idxs[0]
     k_for = stmts[loop_idx]
     body_stmts = list(k_for.body.seq) if isinstance(k_for.body, tirx.SeqStmt) else [k_for.body]
-    infos = [_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts]
+    infos = _propagate_async_wgmma_deps([_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts])
 
     root_touched_bufs: set[str] = set()
     for idx, st in enumerate(stmts):
@@ -375,7 +956,6 @@ def _lower_ws_schedule(
             depth_by_buf[bn] = int(se.get("depth", pipeline.num_stages))
             early_by_buf[bn] = bool(se.get("early_release", True))
 
-    # Identify G2S Producer loads (reject duplicate target buffer in one iter)
     g2s_indices: list[int] = []
     g2s_buf_to_idx: dict[str, int] = {}
     for j, inf in enumerate(infos):
@@ -387,7 +967,6 @@ def _lower_ws_schedule(
     if not g2s_indices:
         return None
 
-    # Determine effective prep_mode and offloadable prep ops
     eff_mode = pipeline.prep_mode if pipeline.prep_mode in ("consumer", "producer_unified", "producer_split") else "consumer"
     prep_indices: list[int] = []
     if eff_mode in ("producer_unified", "producer_split"):
@@ -401,7 +980,6 @@ def _lower_ws_schedule(
     if not cons_orig_indices:
         return None
 
-    # Tag every loop-body statement with a unique WSID
     op_ids: dict[int, str] = {}
     tagged_body: list[Any] = []
     for j, bst in enumerate(body_stmts):
@@ -414,18 +992,15 @@ def _lower_ws_schedule(
         op_ids[j] = oid
         tagged_body.append(_tag_ws_stmt(bst, oid))
 
-    # Classify Producer-owned buffers vs Consumer-facing pipeline buffers
     prep_reads_all: set[str] = set().union(*(infos[p].reads for p in prep_indices)) if prep_indices else set()
     prep_outs_all: set[str] = {next(iter(infos[p].writes)) for p in prep_indices}
     raw_prep_g2s = [j for j in g2s_indices if infos[j].g2s_dst in prep_reads_all]
     direct_g2s = [j for j in g2s_indices if infos[j].g2s_dst not in prep_reads_all]
 
-    # Guard: ROOT statements must not touch any Producer/Prep-owned pipeline buffer
     owned_pipe_bufs = {infos[j].g2s_dst for j in g2s_indices if infos[j].g2s_dst} | prep_outs_all
     if root_touched_bufs & owned_pipe_bufs:
         return None
 
-    # Determine Consumer-facing piped buffers: direct G2S buffers + prep output buffers actually read by Consumer
     cons_reads_all: set[str] = set().union(*(infos[c].reads for c in cons_orig_indices))
     cons_piped_bufs: list[str] = []
     for j in direct_g2s:
@@ -444,7 +1019,6 @@ def _lower_ws_schedule(
 
     # --- Step 1: Dependency-Safe `issue_prio` Reordering of Consumer Statements ---
     cons_infos = [infos[j] for j in cons_orig_indices]
-    # Pre-detect early-release last consumers on original Consumer order to boost their priority
     init_last: dict[str, int] = {}
     for c_i, cinf in enumerate(cons_infos):
         for pb in cons_piped_bufs:
@@ -454,7 +1028,7 @@ def _lower_ws_schedule(
 
     def _prio_cons(ci: int) -> tuple[int, int]:
         inf = cons_infos[ci]
-        if inf.kind == "gemm":
+        if inf.kind in ("gemm", "wgmma_async"):
             return (3, 0)
         if ci in early_last_cidxs:
             return (2, 0)
@@ -465,7 +1039,6 @@ def _lower_ws_schedule(
     cons_sched_rel = _schedule_tir_stmts(cons_infos, _prio_cons)
     cons_sched = [cons_orig_indices[r] for r in cons_sched_rel]
 
-    # Exact first_use & last_use on the SCHEDULED Consumer sequence!
     first_use: dict[str, int] = {}
     last_use: dict[str, int] = {}
     for c_pos, orig_j in enumerate(cons_sched):
@@ -515,11 +1088,17 @@ def _lower_ws_schedule(
     cons_warps = max(4, ((block_threads // 32) + 3) // 4 * 4)
     total_warps = 4 + cons_warps
     if reg_profile is not None:
-        prod_nreg, cons_nreg = reg_profile
+        prod_nreg = max(24, (int(reg_profile[0]) // 8) * 8)
+        cons_nreg = min(240, max(32, (int(reg_profile[1]) // 8) * 8))
+        # Clamp strictly under 65536 CTA register budget
+        max_safe = ((65536 - 128 * prod_nreg) // (cons_warps * 32)) // 8 * 8
+        cons_nreg = min(cons_nreg, max(32, max_safe))
     else:
-        prod_nreg = 40
+        # Pure TMA Producer needs only 24 regs (`warpgroup_reg_dealloc<24>` -> 240 regs for Consumer!),
+        # whereas Producer Prep Offload (`producer_unified`/`producer_split`) runs ALU and keeps 40 regs.
+        prod_nreg = 24 if eff_mode == "consumer" else 40
         max_safe_cons = ((64512 - 128 * prod_nreg) // (cons_warps * 32)) // 8 * 8
-        cons_nreg = min(232, max(32, max_safe_cons))
+        cons_nreg = min(240 if eff_mode == "consumer" else 232, max(32, max_safe_cons))
 
     # --- Step 4: Build Role Bodies & Pipelines per `eff_mode` ---
     ws_pipelines: list[Any] = []
@@ -528,7 +1107,6 @@ def _lower_ws_schedule(
         ws_pipelines.append(T.WSPipeline(f"pipe_{pb}", [allocs[pb]], depth=depth))
 
     if eff_mode == "consumer":
-        # Producer (1 warp: 0..1) issues TMA loads strictly in Consumer `first_use` urgency order!
         ordered_g2s = sorted(direct_g2s, key=lambda j: (first_use[infos[j].g2s_dst], j))
         prod_body: list[Any] = []
         for j in ordered_g2s:
@@ -547,9 +1125,6 @@ def _lower_ws_schedule(
         root_scope_map = {"Producer": [loop_id], "Consumer": cons_root_ops}
 
     elif eff_mode == "producer_unified":
-        # Defense A: 4-warp WG0 (`0..4`) with Async-First Two-Phase Order!
-        # Phase 1: Issue ALL non-blocking direct Consumer TMAs FIRST (ordered by Consumer `first_use`)
-        # Phase 2: Run exclusive raw TMA loads (V=1 private SMEM!) + 128-thread Prep -> commit `pipe_out`
         ordered_direct = sorted(direct_g2s, key=lambda j: (first_use[infos[j].g2s_dst], j))
         prod_body = []
         for j in ordered_direct:
@@ -560,7 +1135,6 @@ def _lower_ws_schedule(
                 op_ids[j],
                 T.WSSync.producer_commit(pname, stage=0),
             ])
-        # Schedule prep ops in dependency order prioritized by earliest Consumer `first_use` of their outputs
         prep_infos = [infos[p] for p in prep_indices]
         prep_order_rel = _schedule_tir_stmts(
             prep_infos,
@@ -590,7 +1164,6 @@ def _lower_ws_schedule(
         root_scope_map = {"Producer": [loop_id], "Consumer": cons_root_ops}
 
     else:  # eff_mode == "producer_split"
-        # Defense B: 3-Role Split-WG0 (`Load 0..1` pure non-blocking TMA + `Prep 2..4` 64t SMEM prep + `Consumer 4..`)
         for rj in raw_prep_g2s:
             rb = infos[rj].g2s_dst
             ws_pipelines.append(T.WSPipeline(f"pipe_{rb}", [allocs[rb]], depth=2))
@@ -602,7 +1175,6 @@ def _lower_ws_schedule(
         )
         ordered_prep = [prep_indices[r] for r in prep_order_rel]
 
-        # Propagate downstream Consumer `first_use` rank back to raw prep loads so `Load` starts them early
         raw_urgency: dict[str, int] = {}
         for p in ordered_prep:
             ob = next(iter(infos[p].writes))
@@ -616,7 +1188,7 @@ def _lower_ws_schedule(
             g2s_indices,
             key=lambda j: (
                 raw_urgency.get(infos[j].g2s_dst, first_use.get(infos[j].g2s_dst, 10**6)),
-                0 if j in raw_set else 1,  # Start prep raw loads slightly earlier when tied to hide prep latency
+                0 if j in raw_set else 1,
                 j,
             ),
         )
@@ -630,7 +1202,6 @@ def _lower_ws_schedule(
                 T.WSSync.producer_commit(pname, stage=0),
             ])
 
-        # Build Prep role body: exact first_use wait & last_use release on `pipe_{rb}`, acquire/commit on `pipe_{ob}`
         raw_bufs = [infos[rj].g2s_dst for rj in raw_prep_g2s if infos[rj].g2s_dst]
         prep_first: dict[str, int] = {}
         prep_last: dict[str, int] = {}
@@ -688,18 +1259,34 @@ def lower_tilelang_pipeline_plan(
     arch: Any | None = None,
 ) -> tuple[Any, bool]:
     """Lower `pipeline` onto `prim_func`. Returns `(new_prim_func, used_explicit_ws_schedule)`."""
+    work_pf = prim_func
+
+    # Step 1: Apply Sub-K micro-pipelining OR Hopper multi-GEMM async WGMMA overlap before stage/WS lowering
+    if pipeline.k_sub_stages > 1:
+        work_pf = _apply_subk_micro_pipeline(
+            work_pf,
+            int(pipeline.k_sub_stages),
+            async_wgmma=bool(pipeline.async_wgmma_overlap),
+            arch=arch,
+        )
+    elif pipeline.async_wgmma_overlap:
+        work_pf = _apply_async_wgmma_overlap(work_pf, arch=arch)
+
     arch_no_ws = arch is not None and (not getattr(arch, "supports_ws", True))
     if (not pipeline.warp_specialize) or arch_no_ws:
-        # On non-WS architectures (e.g. Ampere SM80), at s >= 3 TileLang's native PipelinePlanning
-        # emits full S-stage in-flight cp.async prefetch + per-buffer early release, beating uniform
-        # stage [0, S-1] by 3-8%, while s == 2 keeps compact 1G lowering to minimize reg pressure/spills.
-        if arch_no_ws and pipeline.num_stages >= 3:
-            return _rewrite_num_stages(prim_func, pipeline.num_stages), False
-        return _lower_1group_pipeline(prim_func, pipeline), False
+        if arch_no_ws and pipeline.num_stages >= 3 and not pipeline.per_buf_last_use_prefetch:
+            return _rewrite_num_stages(work_pf, pipeline.num_stages), False
+        return _lower_1group_pipeline(work_pf, pipeline), False
 
-    if pipeline.sync_edges or reg_profile is not None or pipeline.prep_mode != "consumer":
-        ws_pf = _lower_ws_schedule(prim_func, pipeline, reg_profile=reg_profile)
+    if (
+        pipeline.sync_edges
+        or reg_profile is not None
+        or pipeline.prep_mode != "consumer"
+        or pipeline.k_sub_stages > 1
+        or pipeline.async_wgmma_overlap
+    ):
+        ws_pf = _lower_ws_schedule(work_pf, pipeline, reg_profile=reg_profile)
         if ws_pf is not None:
             return ws_pf, True
 
-    return _rewrite_num_stages(prim_func, pipeline.num_stages), False
+    return _rewrite_num_stages(work_pf, pipeline.num_stages), False

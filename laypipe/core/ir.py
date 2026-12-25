@@ -780,10 +780,18 @@ class PipelinePlan:
     num_warps: int = 4
     warp_specialize: bool = False
     prep_mode: str = "consumer"         # "consumer" | "producer_unified" | "producer_split"
+    num_consumer_groups: int = 1        # 1 (standard) | 2 (Hopper 2-Consumer Split-M WS)
+    ping_pong: bool = False             # Cross-WG mbarrier TC/SFU Ping-Pong token handoff (requires num_consumer_groups==2)
+    k_sub_stages: int = 1               # 1 | 2 | 4 Sub-K micro-pipelining factor (ALU(sub+1) || MMA(sub))
+    async_wgmma_overlap: bool = False   # Hopper async WGMMA (`wgmma_gemm` + deferred `wait_wgmma`) overlapping ALU/multi-GEMM
+    per_buf_last_use_prefetch: bool = False  # 1-Group per-buffer prefetch right after each buffer's last_use
 
     @property
     def num_groups(self) -> int:
-        return len(set(self.groups.values())) if self.groups else (2 if self.warp_specialize else 1)
+        if self.groups:
+            base = len(set(self.groups.values()))
+            return max(base, 1 + self.num_consumer_groups) if self.warp_specialize else base
+        return (1 + self.num_consumer_groups) if self.warp_specialize else 1
 
 
 @dataclass(frozen=True)

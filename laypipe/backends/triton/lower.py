@@ -23,6 +23,7 @@ from typing import Any, Callable
 from laypipe.backends.triton.pipeline_lower import (
     emit_1group_kernel,
     emit_ampere_1group_kernel,
+    emit_ws_2consumer_kernel,
     emit_ws_consumer_kernel,
     emit_ws_prep_offload_kernel,
 )
@@ -464,6 +465,7 @@ class _LowerContext:
     reg_profile: tuple[int, int] | None = None
     arch: ArchSpec = H100_SPEC
     pointer_params: tuple[str, ...] = ()
+    sub_k_wgmmas: dict[int, tuple[int, tuple[int, ...], str]] = field(default_factory=dict)
 
 
 class _LayoutRegistry:
@@ -1164,6 +1166,109 @@ def _analyze_loads_and_stores(
     return inloop_loads, prologue_2d_loads, prologue_1d_loads, gf2_layout_vars, desc_specs, repack_fns
 
 
+def _detect_gluon_subk_wgmmas(
+    graph: Graph,
+    loop_id: int | None,
+    pipeline_plan: PipelinePlan,
+    wgmmas: dict[int, _WgmmaInfo],
+    inloop_loads: dict[int, _LoadBufPlan],
+    prologue_2d_loads: dict[int, _LoadBufPlan],
+    scratch_bridges: dict[int, _ScratchBridge],
+    arch: ArchSpec,
+) -> dict[int, tuple[int, tuple[int, ...], str]]:
+    """Identify Hopper WGMMA & Ampere `mma_v2` nodes lowerable as Sub-K micro-pipelines (`for _ks in gl.static_range(k_sub)`).
+
+    - Hopper WGMMA (`arch.mma_isa == "wgmma"`): pre-GEMM register ALU chain on A (`side="a"`), SMEM B.
+    - Ampere `mma_v2` (`arch.mma_isa == "mma.sync"`): pre-GEMM register ALU chain on A (`side="a"`) OR B (`side="b"`),
+      shrinking register pressure 2x-4x on Marlin/SwiGLU/Gated-GEMM!
+    Returns `{wgmma_id: (sub_k, topo_chain_node_ids, side)}` and sets `wi.can_be_async = False`.
+    """
+    k_sub = int(pipeline_plan.k_sub_stages)
+    if k_sub <= 1 or arch.mma_isa not in ("wgmma", "mma.sync") or loop_id is None:
+        return {}
+
+    all_loads = {**prologue_2d_loads, **inloop_loads}
+    topo_pos = {n.id: i for i, n in enumerate(graph.topo_order())}
+    subk_map: dict[int, tuple[int, tuple[int, ...], str]] = {}
+    claimed_chain_nodes: set[int] = set()
+
+    for wid, wi in wgmmas.items():
+        if wi.paired_k_rw is not None:
+            continue
+        k_atom = max(16, 256 // max(8, wi.operand_bits))
+        if wi.k_dim % k_sub != 0 or (wi.k_dim // k_sub) < k_atom:
+            continue
+        sub_k = wi.k_dim // k_sub
+
+        # Hopper WGMMA: only A operand is register ALU; Ampere mma_v2: either A or B can be register ALU!
+        cand_sides: list[tuple[str, Edge, Edge]] = []
+        if not wi.a_is_smem:
+            cand_sides.append(("a", wi.a_edge, wi.b_edge))
+        if wi.use_ampere_mma:
+            cand_sides.append(("b", wi.b_edge, wi.a_edge))
+
+        for side, chain_edge, partner_edge in cand_sides:
+            if partner_edge.id in scratch_bridges or partner_edge.src_op not in all_loads:
+                continue
+            chain_src = graph.nodes[chain_edge.src_op]
+            if chain_src.loop_id != loop_id or chain_src.kind not in ("elem", "cast"):
+                continue
+
+            chain: set[int] = set()
+            stack = [chain_src.id]
+            chain_ok = True
+            has_inloop_load = False
+            while stack:
+                u = stack.pop()
+                if u in chain:
+                    continue
+                if u in claimed_chain_nodes:
+                    chain_ok = False
+                    break
+                un = graph.nodes[u]
+                if un.kind not in ("elem", "cast", "broadcast"):
+                    chain_ok = False
+                    break
+                chain.add(u)
+                for ie in graph.in_edges(u):
+                    if ie.is_loop_carried:
+                        chain_ok = False
+                        break
+                    sn = graph.nodes[ie.src_op]
+                    if sn.loop_id != loop_id:
+                        continue
+                    if sn.kind == "load":
+                        if sn.id not in inloop_loads:
+                            chain_ok = False
+                            break
+                        has_inloop_load = True
+                    else:
+                        stack.append(sn.id)
+                if not chain_ok:
+                    break
+
+            if not (chain_ok and has_inloop_load and chain):
+                continue
+
+            for cid in chain:
+                for oe in graph.out_edges(cid):
+                    if oe.dst_op != wid and oe.dst_op not in chain:
+                        chain_ok = False
+                        break
+                if not chain_ok:
+                    break
+            if not chain_ok:
+                continue
+
+            ordered_chain = tuple(sorted(chain, key=lambda x: topo_pos.get(x, x)))
+            subk_map[wid] = (sub_k, ordered_chain, side)
+            claimed_chain_nodes.update(chain)
+            wi.can_be_async = False
+            break
+
+    return subk_map
+
+
 def _analyze_lowering(
     graph: Graph,
     layout_plan: LayoutPlan,
@@ -1223,6 +1328,10 @@ def _analyze_lowering(
         graph, topo_nodes, layout_plan, pipeline_plan, wgmmas, node_transposed,
         node_reg_layout, scratch_bridges, prep_ops, paired_k_rhs_edges, lreg, arch=arch,
     )
+    sub_k_wgmmas = _detect_gluon_subk_wgmmas(
+        graph, loop_id, pipeline_plan, wgmmas, inloop_loads, prologue_2d_loads,
+        scratch_bridges, arch,
+    )
 
     ptr_params = tuple(p for p, sp in desc_specs.items() if sp.is_pointer)
     return _LowerContext(
@@ -1235,7 +1344,7 @@ def _analyze_lowering(
         scratch_bridges=scratch_bridges, prep_ops=prep_ops, prep_out_edges=prep_out_edges,
         prep_out_depths=prep_out_depths, layout_defs=lreg.defs, gf2_layout_vars=gf2_layout_vars,
         desc_specs=desc_specs, repack_fns=repack_fns, reg_profile=reg_profile,
-        arch=arch, pointer_params=ptr_params,
+        arch=arch, pointer_params=ptr_params, sub_k_wgmmas=sub_k_wgmmas,
     )
 
 
@@ -1263,7 +1372,13 @@ def _wgmma_smem_operand_expr(lb: _LoadBufPlan, slot_expr: str, edge: Edge, wi: _
     return f"{slot_expr}.permute((1, 0))" if need_perm else slot_expr
 
 
-def _emit_prologue_1d(ctx: _LowerContext, indent: str) -> tuple[list[str], dict[int, str]]:
+def _emit_prologue_1d(
+    ctx: _LowerContext,
+    indent: str,
+    *,
+    m_row_offset: str | None = None,
+    m_split_full: int = 0,
+) -> tuple[list[str], dict[int, str]]:
     """Emit prologue 1D scale/bias loads (and any prologue 1D casts)."""
     lines: list[str] = []
     var_of: dict[int, str] = {}
@@ -1271,9 +1386,17 @@ def _emit_prologue_1d(ctx: _LowerContext, indent: str) -> tuple[list[str], dict[
         pname = str(ln.attrs.get("ptr_param", ln.hbm_boundary.tensor_name if ln.hbm_boundary else ln.name))
         base = str(ln.attrs.get("ptr_base_expr", "0"))
         n_elem = int(ln.shape[0])
+        is_m_split = bool(m_row_offset and m_split_full > 0 and n_elem == m_split_full)
+        eff_n = (m_split_full // 2) if is_m_split else n_elem
         sl_var = ctx.node_reg_layout[lid]
         vname = f"_v{lid}"
-        addr = f"{pname} + ({base}) + gl.arange(0, {n_elem}, layout={sl_var})" if base != "0" else f"{pname} + gl.arange(0, {n_elem}, layout={sl_var})"
+        off_parts = []
+        if base != "0":
+            off_parts.append(f"({base})")
+        if is_m_split:
+            off_parts.append(f"({m_row_offset})")
+        off_parts.append(f"gl.arange(0, {eff_n}, layout={sl_var})")
+        addr = f"{pname} + " + " + ".join(off_parts)
         lines.append(f"{indent}{vname} = gl.load({addr})")
         var_of[lid] = vname
         for oe in ctx.graph.out_edges(lid):
@@ -1350,6 +1473,10 @@ def _emit_epilogue(
     phi_vars: dict[int, str],
     pro_vars: dict[int, str],
     indent: str,
+    *,
+    m_row_offset: str | None = None,
+    m_split_full: int = 0,
+    reuse_smem_by_key: dict[tuple[tuple[int, int], str, int], str] | None = None,
 ) -> list[str]:
     """Emit epilogue elem/cast/broadcast/reduce/store sequence with hoisted transpose at TMA store."""
     lines: list[str] = []
@@ -1360,7 +1487,7 @@ def _emit_epilogue(
         if pinfo is not None and pinfo.back_edge is not None:
             val_of[pinfo.back_edge.src_op] = pvar
 
-    epi_smem_cache: dict[tuple[tuple[int, int], str, int], str] = {}
+    epi_smem_cache: dict[tuple[tuple[int, int], str, int], str] = dict(reuse_smem_by_key or {})
     epi_br_cache: dict[int, str] = {}
 
     for n in ctx.graph.topo_order():
@@ -1373,14 +1500,17 @@ def _emit_epilogue(
                 n.hbm_boundary.tensor_name if n.hbm_boundary is not None else n.name
             )
             spec = ctx.desc_specs[sname]
-            coords = tuple(str(x) for x in n.attrs.get("coord_exprs", ("0", "0")))
+            raw_coords = tuple(str(x) for x in n.attrs.get("coord_exprs", ("0", "0")))
+            is_m_split_st = bool(m_row_offset and m_split_full > 0 and int(n.shape[0]) == m_split_full)
+            st_shape = (m_split_full // 2, int(spec.block_shape[1])) if is_m_split_st else tuple(spec.block_shape)
+            coords = (f"({raw_coords[0]}) + ({m_row_offset})", raw_coords[1]) if is_m_split_st else raw_coords
             src_v = val_of[ie.src_op]
             store_val = f"gl.permute({src_v}, (1, 0))" if ctx.node_transposed.get(ie.src_op, False) else src_v
             if spec.is_pointer:
-                bh, bw = int(spec.block_shape[0]), int(spec.block_shape[1])
+                bh, bw = int(st_shape[0]), int(st_shape[1])
                 idx = len(epi_smem_cache)
                 blk_v = f"_epi_blk_{idx}"
-                epi_smem_cache[(spec.block_shape, n.dtype, idx)] = blk_v
+                epi_smem_cache[(st_shape, n.dtype, idx)] = blk_v
                 lines.append(f"{indent}{blk_v}: gl.constexpr = {_ampere_blocked_layout_expr((bh, bw), spec.elem_bits, ctx.num_warps)}")
                 lines.append(f"{indent}_st_v_{idx} = gl.convert_layout({store_val}, {blk_v})")
                 b_off = str(n.attrs.get("ptr_batch_offset", "0"))
@@ -1398,7 +1528,7 @@ def _emit_epilogue(
                 else:
                     lines.append(f"{indent}gl.store(_st_p_{idx}, _st_v_{idx})")
                 continue
-            s_key = (spec.block_shape, n.dtype, spec.swizzle_bytes)
+            s_key = (st_shape, n.dtype, spec.swizzle_bytes)
             if s_key not in epi_smem_cache:
                 idx = len(epi_smem_cache)
                 sl_v, sm_v = f"_epi_sl{idx}", f"_epi_smem{idx}"
@@ -1407,7 +1537,7 @@ def _emit_epilogue(
                     f"swizzle_byte_width={spec.swizzle_bytes}, element_bitwidth={spec.elem_bits}, rank=2, transposed=False)"
                 )
                 lines.append(
-                    f"{indent}{sm_v} = gl.allocate_shared_memory({_gl_dtype(n.dtype)}, [{spec.block_shape[0]}, {spec.block_shape[1]}], {sl_v})"
+                    f"{indent}{sm_v} = gl.allocate_shared_memory({_gl_dtype(n.dtype)}, [{st_shape[0]}, {st_shape[1]}], {sl_v})"
                 )
                 epi_smem_cache[s_key] = sm_v
             sm_v = epi_smem_cache[s_key]
@@ -1458,6 +1588,68 @@ def _emit_epilogue(
     return lines
 
 
+def _scheduled_inloop_nodes(
+    ctx: _LowerContext,
+    skip_nodes: set[int] = frozenset(),
+) -> list[Node]:
+    """Return the exact dependency-safe execution order of in-loop compute nodes honoring `PipelinePlan.orders`."""
+    subk_chain_skip: set[int] = set()
+    for _, chain_ids, _ in ctx.sub_k_wgmmas.values():
+        subk_chain_skip.update(chain_ids)
+    eff_skip = set(skip_nodes) | subk_chain_skip
+    raw_inloop = [
+        n for n in ctx.graph.topo_order()
+        if n.loop_id == ctx.loop_id and n.kind not in ("load", "phi") and n.id not in eff_skip
+    ]
+    orders = ctx.pipeline_plan.orders
+    if not (orders and len(raw_inloop) > 1):
+        return raw_inloop
+
+    inloop_ids = {n.id for n in raw_inloop}
+    topo_idx = {n.id: i for i, n in enumerate(raw_inloop)}
+    indeg = {n.id: 0 for n in raw_inloop}
+    adj: dict[int, list[int]] = {n.id: [] for n in raw_inloop}
+    for n in raw_inloop:
+        for ie in ctx.graph.in_edges(n.id):
+            if (not ie.is_loop_carried) and ie.src_op in inloop_ids and ie.src_op != n.id:
+                adj[ie.src_op].append(n.id)
+                indeg[n.id] += 1
+    ready = [nid for nid, d in indeg.items() if d == 0]
+    out: list[Node] = []
+    while ready:
+        ready.sort(key=lambda nid: (orders.get(nid, 10**6), topo_idx[nid]))
+        u = ready.pop(0)
+        out.append(ctx.graph.nodes[u])
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                ready.append(v)
+    return out
+
+
+def _scheduled_load_use_positions(
+    ctx: _LowerContext,
+    sched_nodes: list[Node],
+) -> dict[int, list[tuple[int, int]]]:
+    """Map each in-loop load node ID -> sorted list of `(sched_pos, consumer_node_id)` in actual execution order."""
+    pos_by_nid = {n.id: idx for idx, n in enumerate(sched_nodes)}
+    # Map Sub-K chain nodes to their owning WGMMA's scheduled position
+    chain_owner: dict[int, int] = {}
+    for wid, (_, chain_ids, _) in ctx.sub_k_wgmmas.items():
+        for cid in chain_ids:
+            chain_owner[cid] = wid
+    uses: dict[int, list[tuple[int, int]]] = {}
+    for lid in ctx.inloop_loads:
+        ul: list[tuple[int, int]] = []
+        for oe in ctx.graph.out_edges(lid):
+            eff_dst = chain_owner.get(oe.dst_op, oe.dst_op)
+            if eff_dst in pos_by_nid:
+                ul.append((pos_by_nid[eff_dst], eff_dst))
+        ul.sort(key=lambda x: x[0])
+        uses[lid] = ul
+    return uses
+
+
 def _emit_inloop_compute_body(
     ctx: _LowerContext,
     *,
@@ -1470,13 +1662,16 @@ def _emit_inloop_compute_body(
     prep_out_wait: dict[int, list[str]] | None = None,
     is_async_wgmma: bool = True,
     skip_nodes: set[int] = frozenset(),
+    before_node: dict[int, list[str]] | None = None,
+    after_node: dict[int, list[str]] | None = None,
 ) -> tuple[list[str], dict[int, str]]:
-    """Emit the Consumer in-loop DAG (S2R loads, Early_Release, reduce/elem/cast/bcast, paired_k, WGMMAs)."""
+    """Emit the Consumer in-loop DAG (S2R loads, Early_Release, Sub-K micro-pipelines, reduce/elem/cast/bcast, WGMMAs)."""
     lines: list[str] = []
     val_of: dict[int, str] = {**pro_vars, **{pid: p.var_name for pid, p in ctx.phis.items()}}
     all_loads: dict[int, _LoadBufPlan] = {**ctx.prologue_2d_loads, **ctx.inloop_loads}
     waited_loads: set[int] = set()
     waited_prep_outs: set[int] = set()
+
     reg_uses_rem = {
         lid: sum(1 for oe in ctx.graph.out_edges(lid) if oe.dst_op not in skip_nodes)
         for lid, lb in ctx.inloop_loads.items()
@@ -1495,37 +1690,128 @@ def _emit_inloop_compute_body(
                 lines.extend(arrive_after_reg_load[lid])
 
     prep_out_by_eid = {e.id: e for e in ctx.prep_out_edges}
-    raw_inloop = [
-        n for n in ctx.graph.topo_order()
-        if n.loop_id == ctx.loop_id and n.kind not in ("load", "phi") and n.id not in skip_nodes
-    ]
-    orders = ctx.pipeline_plan.orders
-    if orders and len(raw_inloop) > 1:
-        # Dependency-safe Kahn list scheduling honoring `PipelinePlan.orders` (preserving all RAW edges!)
-        inloop_ids = {n.id for n in raw_inloop}
-        topo_idx = {n.id: i for i, n in enumerate(raw_inloop)}
-        indeg = {n.id: 0 for n in raw_inloop}
-        adj: dict[int, list[int]] = {n.id: [] for n in raw_inloop}
-        for n in raw_inloop:
-            for ie in ctx.graph.in_edges(n.id):
-                if (not ie.is_loop_carried) and ie.src_op in inloop_ids and ie.src_op != n.id:
-                    adj[ie.src_op].append(n.id)
-                    indeg[n.id] += 1
-        ready = [nid for nid, d in indeg.items() if d == 0]
-        inloop_nodes: list[Node] = []
-        while ready:
-            ready.sort(key=lambda nid: (orders.get(nid, 10**6), topo_idx[nid]))
-            u = ready.pop(0)
-            inloop_nodes.append(ctx.graph.nodes[u])
-            for v in adj[u]:
-                indeg[v] -= 1
-                if indeg[v] == 0:
-                    ready.append(v)
-    else:
-        inloop_nodes = raw_inloop
+    inloop_nodes = _scheduled_inloop_nodes(ctx, skip_nodes)
 
     for n in inloop_nodes:
+        if before_node and n.id in before_node:
+            lines.extend(before_node[n.id])
         ins = ctx.graph.in_edges(n.id)
+        if n.kind in ("wgmma", "mma") and n.id in ctx.sub_k_wgmmas:
+            wi = ctx.wgmmas[n.id]
+            sub_k, chain_ids, side = ctx.sub_k_wgmmas[n.id]
+            k_sub = wi.k_dim // sub_k
+            chain_edge = wi.a_edge if side == "a" else wi.b_edge
+            partner_edge = wi.b_edge if side == "a" else wi.a_edge
+
+            # Wait for every in-loop load feeding the pre-GEMM chain + partner operand BEFORE the Sub-K loop
+            chain_load_ids: list[int] = []
+            for cid in chain_ids:
+                for cie in ctx.graph.in_edges(cid):
+                    if cie.src_op in ctx.inloop_loads:
+                        _ensure_load_waited(cie.src_op)
+                        chain_load_ids.append(cie.src_op)
+            if partner_edge.src_op in ctx.inloop_loads:
+                _ensure_load_waited(partner_edge.src_op)
+
+            acc_in = (
+                f"gl.zeros(({wi.m_dim}, {wi.n_dim}), dtype={_gl_dtype(wi.acc_dtype)}, layout={wi.mma_layout_var})"
+                if (wi.clear_accum or wi.acc_edge is None)
+                else val_of[wi.acc_edge.src_op]
+            )
+            acc_w = f"_acc_subk_{n.id}"
+            if wi.use_ampere_mma:
+                lines.append(f"{indent}{acc_w} = {acc_in}")
+            else:
+                lines.append(f"{indent}{acc_w} = hopper.warpgroup_mma_init({acc_in})")
+            lines.append(f"{indent}for _ks in gl.static_range({k_sub}):")
+            si = indent + "    "
+            sub_val: dict[int, str] = dict(val_of)
+            for cid in chain_ids:
+                cn = ctx.graph.nodes[cid]
+                c_dst_lv = ctx.node_reg_layout[cid]
+                c_in_exprs: list[str] = []
+                # Determine which axis of `eff_sh(cid)` is the contraction axis K
+                c_flip = (chain_edge.view_perm == (1, 0)) ^ ctx.node_transposed.get(cid, False) ^ wi.is_dual
+                k_ax_eff = (0 if c_flip else 1) if side == "a" else (1 if c_flip else 0)
+                for cie in ctx.graph.in_edges(cid):
+                    if cie.src_op in all_loads:
+                        lb = all_loads[cie.src_op]
+                        need_t = (cie.view_perm == (1, 0)) ^ lb.hbm_transpose ^ ctx.node_transposed.get(cid, False)
+                        s_base = slot_expr_for_load[lb.node_id]
+                        if lb.use_gf2_128b:
+                            f2_var = ctx.gf2_layout_vars[lb.node_id]
+                            desc_e = f"{s_base}._reinterpret({_gl_dtype(lb.dtype)}, [{lb.phys_shape[0]}, {lb.phys_shape[1]}], {f2_var})"
+                        else:
+                            desc_e = s_base
+                        # Always `.permute((1, 0))` BEFORE `.slice(..., dim=k_ax_eff)` — Gluon's `memdesc_trans`
+                        # rejects transposing an already-sliced `SharedLinearLayout`!
+                        if need_t:
+                            ld_expr = f"{desc_e}.permute((1, 0)).slice(_ks * {sub_k}, {sub_k}, dim={k_ax_eff}).load({c_dst_lv})"
+                        else:
+                            ld_expr = f"{desc_e}.slice(_ks * {sub_k}, {sub_k}, dim={k_ax_eff}).load({c_dst_lv})"
+                        rv = f"_sub_ld_{cie.id}"
+                        lines.append(f"{si}{rv} = {ld_expr}")
+                        c_in_exprs.append(rv)
+                    else:
+                        c_in_exprs.append(sub_val[cie.src_op])
+                cov = f"_sub_v{cid}"
+                if cn.kind == "cast":
+                    lines.append(f"{si}{cov} = {c_in_exprs[0]}.to({_gl_dtype(cn.dtype)})")
+                elif cn.kind == "broadcast":
+                    lines.append(f"{si}{cov} = {_emit_broadcast_expr(ctx, cn, ctx.graph.in_edges(cid)[0].src_op, c_in_exprs[0])}")
+                elif cn.kind == "elem":
+                    lines.extend(_emit_elem_node_lines(cn, c_in_exprs, cov, si))
+                else:
+                    raise GluonLoweringUnsupported(f"Unsupported Sub-K chain node: {cn.kind}")
+                sub_val[cid] = cov
+
+            chain_sub = sub_val[chain_edge.src_op]
+            want_chain_lv = wi.dot_a_layout_var if side == "a" else wi.dot_b_layout_var
+            if ctx.node_reg_layout.get(chain_edge.src_op) != want_chain_lv:
+                need_tc = (chain_edge.view_perm == (1, 0)) ^ ctx.node_transposed.get(chain_edge.src_op, False) ^ wi.is_dual
+                c_t = f"gl.permute({chain_sub}, (1, 0))" if need_tc else chain_sub
+                lines.append(f"{si}_wc_sub_{n.id} = gl.convert_layout({c_t}, {want_chain_lv})")
+                chain_sub = f"_wc_sub_{n.id}"
+
+            lb_p = all_loads[partner_edge.src_op]
+            need_perm_p = (partner_edge.view_perm == (1, 0)) ^ lb_p.hbm_transpose ^ wi.is_dual
+            p_k_eff = 0 if side == "a" else 1
+            p_base = slot_expr_for_load[lb_p.node_id]
+            if lb_p.use_gf2_128b:
+                f2_p = ctx.gf2_layout_vars[lb_p.node_id]
+                p_desc = f"{p_base}._reinterpret({_gl_dtype(lb_p.dtype)}, [{lb_p.phys_shape[0]}, {lb_p.phys_shape[1]}], {f2_p})"
+            else:
+                p_desc = p_base
+
+            if wi.use_ampere_mma:
+                partner_lv = wi.dot_b_layout_var if side == "a" else wi.dot_a_layout_var
+                p_sl = (
+                    f"{p_desc}.permute((1, 0)).slice(_ks * {sub_k}, {sub_k}, dim={p_k_eff})"
+                    if need_perm_p
+                    else f"{p_desc}.slice(_ks * {sub_k}, {sub_k}, dim={p_k_eff})"
+                )
+                p_var = f"_wp_sub_{n.id}"
+                lines.append(f"{si}{p_var} = {p_sl}.load({partner_lv})")
+                a_sub, b_sub = (chain_sub, p_var) if side == "a" else (p_var, chain_sub)
+                lines.append(f"{si}{acc_w} = ampere.mma_v2({a_sub}, {b_sub}, {acc_w})")
+                out_v = acc_w
+            else:
+                p_k_phys = (1 if need_perm_p else 0) if side == "a" else (0 if need_perm_p else 1)
+                b_sl = f"{p_desc}.slice(_ks * {sub_k}, {sub_k}, dim={p_k_phys})"
+                b_sub = f"{b_sl}.permute((1, 0))" if need_perm_p else b_sl
+                lines.append(f"{si}{acc_w} = hopper.warpgroup_mma({chain_sub}, {b_sub}, {acc_w}, is_async=True)")
+                out_v = f"_v{n.id}"
+                lines.append(f"{indent}{out_v} = hopper.warpgroup_mma_wait(num_outstanding=0, deps=({acc_w},))")
+
+            for clid in chain_load_ids:
+                _maybe_early_release(clid)
+            if wi.use_ampere_mma and partner_edge.src_op in ctx.inloop_loads:
+                _maybe_early_release(partner_edge.src_op)
+            val_of[n.id] = out_v
+            if after_node and n.id in after_node:
+                lines.extend(after_node[n.id])
+            continue
+
         if n.kind in ("wgmma", "mma"):
             wi = ctx.wgmmas[n.id]
             for op_edge in (wi.a_edge, wi.b_edge):
@@ -1676,6 +1962,8 @@ def _emit_inloop_compute_body(
             else:
                 lines.append(f"{indent}{out_v} = hopper.warpgroup_mma({a_expr}, {b_expr}, {val_of[wi.acc_edge.src_op]}, is_async={async_str})")
             val_of[n.id] = out_v
+            if after_node and n.id in after_node:
+                lines.extend(after_node[n.id])
             continue
 
         in_exprs: list[str] = []
@@ -1713,6 +2001,8 @@ def _emit_inloop_compute_body(
         else:
             raise GluonLoweringUnsupported(f"Unsupported in-loop node kind: {n.kind} ({n.name})")
         val_of[n.id] = out_v
+        if after_node and n.id in after_node:
+            lines.extend(after_node[n.id])
 
     return lines, val_of
 
@@ -1768,8 +2058,12 @@ def lower_triton_to_gluon(
     ctx = _analyze_lowering(graph, lp, pp, reg_profile=rp, arch=arch)
     func_name = f"lp_gl_{re.sub(r'[^0-9a-zA-Z_]', '_', graph.name or 'lp_kernel')}"
 
+    out_desc_specs = dict(ctx.desc_specs)
+    launch_num_warps = ctx.num_warps
     if not arch.supports_tma:
         src = emit_ampere_1group_kernel(ctx, func_name)
+    elif pp.warp_specialize and pp.num_consumer_groups == 2 and ctx.inloop_loads:
+        src, out_desc_specs, launch_num_warps = emit_ws_2consumer_kernel(ctx, func_name)
     elif pp.warp_specialize and ctx.inloop_loads:
         if pp.prep_mode in ("producer_unified", "producer_split") and ctx.prep_ops:
             src = emit_ws_prep_offload_kernel(ctx, func_name)
@@ -1783,17 +2077,22 @@ def lower_triton_to_gluon(
         source_sha256=hashlib.sha256(src.encode("utf-8")).hexdigest(),
         func_name=func_name,
         runtime_params=ctx.runtime_params,
-        desc_specs=ctx.desc_specs,
+        desc_specs=out_desc_specs,
         repack_fns=ctx.repack_fns,
-        num_warps=ctx.num_warps,
+        num_warps=launch_num_warps,
         pointer_params=ctx.pointer_params,
         metadata={
             "warp_specialize": bool(pp.warp_specialize and arch.supports_ws),
             "prep_mode": pp.prep_mode,
+            "num_consumer_groups": int(pp.num_consumer_groups),
+            "ping_pong": bool(pp.ping_pong),
+            "k_sub_stages": int(pp.k_sub_stages),
+            "per_buf_last_use_prefetch": bool(pp.per_buf_last_use_prefetch),
             "num_stages": pp.num_stages,
             "dual_wgmmas": sorted(ctx.dual_wgmmas),
             "paired_k_wgmmas": sorted(ctx.paired_k_by_op.keys()),
             "gf2_128b_loads": sorted(ctx.gf2_layout_vars.keys()),
+            "sub_k_wgmmas": sorted(ctx.sub_k_wgmmas.keys()),
             "prologue_2d_loads": sorted(ctx.prologue_2d_loads.keys()),
             "early_release_loads": sorted(lb.node_id for lb in ctx.inloop_loads.values() if lb.early_release),
             "load_depths": {lb.param_name: lb.depth for lb in ctx.inloop_loads.values()},

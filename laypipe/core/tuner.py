@@ -3,8 +3,8 @@
 Solves the Layout x Pipeline 2x2 discrete Nash trap without blind Cartesian blowup:
 1. Expands each capability-partitioned Pareto layout Phi into ONLY its contract-legal conditional pipelines P(Phi)
 2. Filters via 4 deterministic hard gates (`check_hard_gates`) at 0 GPU cost
-3. Builds a stratified shortlist across `(tile, layout_family, warp_specialize)` using loop-weighted analytical scoring
-4. Deduplicates lowered IRs by SHA-256 and runs `ptxas`-First hardware-cliff pruning (spill & fake-async dead-family kills)
+3. Builds a stratified shortlist across `(tile, layout_family, pipe_mode)` using Roofline-aware loop-weighted scoring
+4. Deduplicates lowered IRs by SHA-256 and runs `ptxas`-First hardware-cliff pruning + dynamic `setmaxnreg` feedback
 5. Selects optimal `(u*, Phi*, P*)` under reuse-R amortization `J(R) = t_call + t_prep / R` (plus piecewise R table).
 """
 
@@ -89,8 +89,28 @@ def layout_family_tag(layout: LayoutPlan) -> str:
     return "+".join(parts)
 
 
+def pipeline_mode_tag(pipe: PipelinePlan) -> str:
+    """Compact human-readable structural tag for a `PipelinePlan`."""
+    if pipe.warp_specialize:
+        pm_short = {"consumer": "c", "producer_unified": "pu", "producer_split": "ps"}.get(pipe.prep_mode, "c")
+        n_v = len(set(pipe.versions.values())) if pipe.versions else 1
+        base = f"ws_{pm_short}_d{pipe.num_stages}_{n_v}v"
+        if pipe.num_consumer_groups == 2:
+            base += "_pp" if pipe.ping_pong else "_2c"
+    else:
+        n_v = len(set(pipe.versions.values())) if pipe.versions else 1
+        base = f"1g_s{pipe.num_stages}" + (f"_{n_v}v" if n_v > 1 else "")
+        if pipe.per_buf_last_use_prefetch:
+            base += "_lu"
+    if pipe.k_sub_stages > 1:
+        base += f"_k{pipe.k_sub_stages}"
+    elif pipe.async_wgmma_overlap:
+        base += "_aw"
+    return base
+
+
 # ---------------------------------------------------------------------------
-# 2. Loop-Weighted Analytical Scoring & Stratified Shortlist
+# 2. Roofline-Aware Loop-Weighted Analytical Scoring & Dynamic setmaxnreg
 # ---------------------------------------------------------------------------
 
 def loop_weighted_score(
@@ -98,36 +118,86 @@ def loop_weighted_score(
     plan: JointPlan,
     arch: ArchSpec = H100_SPEC,
 ) -> tuple[float, ...]:
-    """Zero-magic-number loop-frequency weighted score (lower is better).
+    """Roofline-aware loop-frequency weighted score (lower is better).
 
-    Prioritizes:
-    1. Minimal in-loop runtime bottleneck (`extra_smem`, `gmem_sectors`, `shfl_words`, `bar_ops`) weighted by
-       real loop trip count (defaults to 32 if dynamic) vs 1 for prologue/epilogue;
+    Preserves strict monotonic `s=2 < s=3 < s=4` ordering within identical pipeline mode so
+    `ptxas`-First spill/fake-async monotonicity pruning stays 100% sound, while rewarding:
+    1. Minimal in-loop layout conflict overhead (`extra_smem`, `gmem_sectors`, `shfl_words`, `bar_ops`);
     2. Avoiding the 2-CTA/SM SMEM occupancy cliff (`smem > arch.smem_2cta_cliff_bytes`);
-    3. Out-of-loop one-shot cost as tie-breaker.
+    3. True compute-compute overlap: 2-Consumer Split-M / Ping-Pong on heavy-SFU 8-warp loops,
+       Async WGMMA overlap & Sub-K on pre-GEMM ALU / multi-GEMM loops, and Knapsack asymmetric depths!
     """
-    sg = materialize_sched_graph(graph, plan.layout)
-    smem = estimate_plan_smem_bytes(sg, plan.pipeline)
-    over_2cta_cliff = 1 if smem > arch.smem_2cta_cliff_bytes else 0
+    sg = materialize_sched_graph(graph, plan.layout, arch)
+    pipe = plan.pipeline
+    smem = estimate_plan_smem_bytes(sg, pipe)
+    # 8-warp+ WS (`4 prod + 8+ cons >= 12` warps = 384+ threads) is register-file-capped at 1 CTA/SM,
+    # so the 2-CTA SMEM cliff only affects 1-Group kernels and 4-warp WS kernels (`<= 256` total threads).
+    can_2cta_regs = not (pipe.warp_specialize and pipe.num_warps >= 8)
+    over_2cta_cliff = 1 if (can_2cta_regs and smem > arch.smem_2cta_cliff_bytes) else 0
 
     in_smem, in_sec, in_shfl, in_bar, in_bc, out_smem, out_sec, out_shfl, out_bar = resource_key(plan.layout)
     trips = [lp.trip_count_est for lp in graph.loops.values() if lp.trip_count_est is not None]
     t_est = float(min(trips)) if trips else 32.0
 
-    # Hopper hardware physics: CTA barrier + SMEM round-trip (~256 cyc) >> single warp shfl word (~2 cyc).
-    # Prefer shallower stages first within the same occupancy tier so monotonic ptxas-First spill/fake-async
-    # pruning kills deeper stages zero-compile; prefer consumer WS over WG0 prep offload unless offload drops
-    # SMEM below the 2-CTA occupancy cliff (which already wins via `over_2cta_cliff`).
-    stage_tiebreak = 0.05 * min(4, max(1, plan.pipeline.num_stages))
+    # Keep stage progression strictly monotonic (`0.05 * s`) within each structural pipeline mode
+    stage_tiebreak = 0.05 * min(4, max(1, pipe.num_stages))
     prep_tiebreak = {"consumer": 0.0, "producer_unified": 0.5, "producer_split": 0.6}.get(
-        plan.pipeline.prep_mode, 0.0
+        pipe.prep_mode, 0.0
     )
-    # Within identical resource_key + stage, prefer layouts that eliminate in-loop transpose
-    # (`ldsm_trans` -> offline `prepack`) and prepack all eligible static weights rather than a subset.
-    # Magnitude (< 0.05) stays strictly below `stage_tiebreak` so monotonic s=2 < s=3 < s=4 order holds.
+
+    # Roofline overlap adjustments (magnitude strictly < 0.04 so stage monotonicity & layout dominance hold!)
+    roofline_bonus = 0.0
+    if pipe.warp_specialize and pipe.num_consumer_groups == 2:
+        # 2-Consumer Split-M eliminates cross-WG sync and overlaps TC with SFU on heavy-SFU workloads
+        if sg.has_heavy_sfu:
+            roofline_bonus -= 0.032 if not pipe.ping_pong else 0.028
+        else:
+            roofline_bonus -= 0.012
+    has_inloop_mech3 = any(c.loop_depth > 0 and "mech3" in c.call_action for c in plan.layout.contracts.values())
+    if pipe.async_wgmma_overlap and sg.can_async_wgmma_overlap and pipe.k_sub_stages == 1:
+        # Multi-GEMM async WGMMA overlap (`WGMMA(Cg) || dequant(Wu)`, `Q@K + Qpe@Kpe`) beats Sub-K on multi-GEMM!
+        alu_ratio = min(1.0, sg.alu_cycles / max(1.0, sg.tc_cycles))
+        roofline_bonus -= 0.024 + 0.010 * alu_ratio
+    elif pipe.k_sub_stages > 1 and sg.sub_k_candidates:
+        # Sub-K shrinks W_f register pressure & overlaps ALU(sub+1) || MMA(sub) most effectively when
+        # 2-CTA occupancy / spill pressure is tight (`can_2cta_regs`, i.e. 1G or 4w WS at `s >= 3`)
+        # or on large K-tiles (`BK >= 128`) without `mech3` SMEM-transpose barrier splitting.
+        bk_tile = int(plan.tile.get("BK", 64))
+        if (can_2cta_regs and pipe.num_stages >= 3) or (bk_tile >= 128 and not has_inloop_mech3):
+            roofline_bonus -= 0.016 if pipe.k_sub_stages == 2 else 0.010
+    if len(set(pipe.versions.values())) >= 2 and over_2cta_cliff == 0 and can_2cta_regs:
+        # Knapsack asymmetric depths that keep SMEM under 2-CTA cliff while deepening critical buffers
+        roofline_bonus -= 0.008
+    if (not pipe.warp_specialize) and pipe.per_buf_last_use_prefetch and (not has_inloop_mech3) and graph.frontend != "tilelang":
+        # Per-buffer `last_use` prefetch hides TMA latency in 1G loops without scratch-bridge reg pressure
+        roofline_bonus -= 0.006
+    if pipe.warp_specialize and any(bool(se.get("early_release", False)) for se in pipe.sync_edges):
+        # Reward explicit Early_Release sync scheduling (on TileLang, reserve for 2-CTA-eligible asymmetric
+        # depths so 8-warp WS 2-buffer GEMMs prefer the lighter fused-barrier WS schedule when symmetric fits).
+        if graph.frontend != "tilelang" or (len(set(pipe.versions.values())) >= 2 and can_2cta_regs):
+            roofline_bonus -= 0.004
+    elif (
+        graph.frontend == "tilelang"
+        and pipe.warp_specialize
+        and (not pipe.sync_edges)
+        and pipe.prep_mode == "consumer"
+        and pipe.k_sub_stages == 1
+        and (not pipe.async_wgmma_overlap)
+    ):
+        roofline_bonus -= 0.003
+    if (not can_2cta_regs) and pipe.versions:
+        # 8-warp+ WS is already register-bound to 1 CTA/SM up to 227KB SMEM; when both fit,
+        # prefer fuller ring depths (e.g. `(3,3,3)` over needlessly shrunk `(3,2,2)`) to hide TMA latency.
+        mean_v = sum(pipe.versions.values()) / float(len(pipe.versions))
+        roofline_bonus -= 0.0005 * min(4.0, mean_v)
+
     in_trans_ops = sum(
         1 for c in plan.layout.contracts.values()
         if c.loop_depth > 0 and "trans" in c.call_action
+    )
+    in_scalar_lds = sum(
+        1 for c in plan.layout.contracts.values()
+        if c.loop_depth > 0 and "scalar_lds" in c.call_action
     )
     in_prep_ops = sum(
         1 for c in plan.layout.contracts.values()
@@ -138,6 +208,7 @@ def loop_weighted_score(
         in_shfl * 2.0
         + in_bar * 256.0
         + (in_bc - 1) * 128.0
+        + in_scalar_lds * 512.0
         + in_sec * 0.5
         + in_smem / 4096.0
     )
@@ -145,9 +216,66 @@ def loop_weighted_score(
     return (
         1 if plan.layout.native_equivalent else 0,
         over_2cta_cliff,
-        in_cost + out_cost + stage_tiebreak + prep_tiebreak + layout_tiebreak,
+        in_cost + out_cost + stage_tiebreak + prep_tiebreak + roofline_bonus + layout_tiebreak,
         float(smem),
     )
+
+
+def suggest_ws_reg_profile(
+    plan: JointPlan,
+    ledger: PtxasLedger,
+    arch: ArchSpec = H100_SPEC,
+    *,
+    mode: str = "rescue",
+) -> tuple[int, int] | None:
+    """`ptxas`-Feedback Dynamic `setmaxnreg` Solver (Upgrade 5, 100% DSL-agnostic).
+
+    Given a compiled WS plan and its observed `PtxasLedger`, computes a tight 8-register-aligned
+    `(prod_nreg, cons_nreg)` satisfying `128 * prod_r + (num_warps * 32) * cons_r <= reg_budget`:
+    - `mode="rescue"`: When a WS plan spilled (`spill_bytes > max_tolerable`), donate Producer down
+      to `24` regs and grant Consumers maximum legal register headroom (e.g., `(24, 240)` / `(24, 232)`).
+    - `mode="occupancy"`: When a non-spilling WS plan is stuck at `cta_per_sm == 1` even though
+      `smem_bytes <= arch.smem_2cta_cliff_bytes`, tighten `cons_nreg` around `regs_per_thread` so
+      `total_cta_regs <= arch.reg_file_per_sm // 2` — unlocking `2 CTA/SM`!
+    """
+    pipe = plan.pipeline
+    if not (arch.supports_ws and pipe.warp_specialize and pipe.prep_mode == "consumer"):
+        return None
+    cons_threads = pipe.num_warps * arch.warp_size
+    prod_threads = 4 * arch.warp_size
+    if cons_threads <= 0:
+        return None
+
+    if mode == "rescue":
+        prod_r = 24
+        max_cons = ((arch.reg_file_per_sm - prod_threads * prod_r) // cons_threads) // 8 * 8
+        cons_r = min(240, max(64, max_cons))
+        cand = (prod_r, cons_r)
+        if plan.reg_profile == cand:
+            return None
+        return cand
+
+    if mode == "occupancy":
+        if ledger.spill_bytes > 0 or ledger.cta_per_sm >= 2:
+            return None
+        if ledger.smem_bytes > arch.smem_2cta_cliff_bytes:
+            return None
+        if ledger.regs_per_thread <= 0:
+            return None
+        # Need total CTA regs <= reg_file_per_sm // 2 to co-schedule 2 CTAs/SM
+        half_file = arch.reg_file_per_sm // 2
+        prod_r = 24
+        max_2cta_cons = ((half_file - prod_threads * prod_r) // cons_threads) // 8 * 8
+        need_cons = ((ledger.regs_per_thread + 7) // 8) * 8
+        if need_cons > max_2cta_cons or max_2cta_cons < 48:
+            return None
+        cons_r = max(48, min(max_2cta_cons, max(need_cons, 96)))
+        cand = (prod_r, cons_r)
+        if plan.reg_profile == cand:
+            return None
+        return cand
+
+    return None
 
 
 def build_conditional_joint_pool(
@@ -169,7 +297,6 @@ def build_conditional_joint_pool(
 
         for lp in cands_layouts:
             if lp.native_equivalent:
-                # Native baseline sweeps legal (stages, WS) under the same arch gates for fair floor comparison
                 pipes = [
                     PipelinePlan(num_stages=s, num_warps=n_warps, warp_specialize=ws)
                     for s in range(2, max_stages + 1)
@@ -178,19 +305,13 @@ def build_conditional_joint_pool(
             else:
                 pipes = synthesize_pipelines(g, lp, arch, max_stages=max_stages, num_warps=n_warps)
 
-            sg = materialize_sched_graph(g, lp)
+            sg = materialize_sched_graph(g, lp, arch)
             for pipe in pipes:
                 profiles: list[tuple[int, int] | None] = [None]
                 if include_ws_profiles and pipe.warp_specialize and pipe.sync_edges and arch.ws_reg_profiles:
-                    # Add 1 balanced register profile alongside default (40, 232) to avoid explosion
                     profiles.append(arch.ws_reg_profiles[1] if len(arch.ws_reg_profiles) > 1 else arch.ws_reg_profiles[0])
                 for rp in profiles:
-                    pm_short = {"consumer": "c", "producer_unified": "pu", "producer_split": "ps"}.get(pipe.prep_mode, "c")
-                    mode_tag = (
-                        f"ws_{pm_short}_d{pipe.num_stages}_{len(set(pipe.versions.values()))}v"
-                        if pipe.warp_specialize
-                        else f"1g_s{pipe.num_stages}"
-                    )
+                    mode_tag = pipeline_mode_tag(pipe)
                     if rp is not None:
                         mode_tag += f"_r{rp[0]}_{rp[1]}"
                     jp = JointPlan(
@@ -198,7 +319,7 @@ def build_conditional_joint_pool(
                         layout=lp,
                         pipeline=pipe,
                         reg_profile=rp,
-                        tag=f"{lp.tag[:48]}|{mode_tag}",
+                        tag=f"{lp.tag[:44]}|{mode_tag}",
                     )
                     ok, _ = check_hard_gates(g, jp, arch, sgraph=sg)
                     if ok:
@@ -215,8 +336,8 @@ def stratified_shortlist(
     max_total: int = 32,
 ) -> list[JointPlan]:
     """Stratify by `(tile, layout_family, warp_specialize)` in tile-interleaved analytical score order
-    so every primary diagonal basin (`RS`/`SS`, `Dual`/`Paired`/`Prepack`, `1-Group`/`2-Group WS`) gets
-    sampled at both `s=2` and `s=3` without alphabetical bias or native/tail-family starvation.
+    so every primary diagonal basin (`RS`/`SS`, `Dual`/`Paired`/`Prepack`, `1-Group`/`WS`/`2-Consumer`/`Sub-K`)
+    gets sampled without alphabetical bias or native/tail-family starvation.
     """
     buckets: dict[tuple, list[tuple[tuple[float, ...], JointPlan]]] = {}
     norm_graphs = {tuple(sorted(k)): v[0] for k, v in graph_by_tile.items()}
@@ -235,19 +356,41 @@ def stratified_shortlist(
         items = sorted(raw_items, key=lambda x: x[0])
         best_sc = items[0][0]
         # Tier 1 inside bucket: 1 best-scoring candidate per distinct `(ws, prep_mode, num_stages, reg_profile)`
-        # so s=2, s=3 (asym), AND s=4 (asym) all get sampled before secondary symmetric variants at the same depth!
+        # so s=2, s=3, AND s=4 ALWAYS make the shortlist; ALSO guarantee the baseline (`k_sub=1, 1-Cons, no_aw`)
+        # at the best stage isn't evicted by a speculative micro-optimization (strict non-regression!),
+        # and Tier 2 adds complementary structural pipeline variants (2-Consumer / Ping-Pong / Sub-K / Async / Knapsack).
         chosen_depth: list[JointPlan] = []
+        chosen_base: list[JointPlan] = []
         chosen_variant: list[JointPlan] = []
         deferred: list[JointPlan] = []
         seen_depth_sig: set[tuple[Any, ...]] = set()
+        seen_base_stage: set[tuple[Any, ...]] = set()
         seen_pipe_sig: set[tuple[Any, ...]] = set()
         for _, jp in items:
             p = jp.pipeline
-            dsig = (p.warp_specialize, p.prep_mode, p.num_stages, jp.reg_profile)
-            psig = (
+            dsig = (
                 p.warp_specialize,
                 p.prep_mode,
                 p.num_stages,
+            )
+            is_base_pipe = (
+                p.num_consumer_groups == 1
+                and (not p.ping_pong)
+                and p.k_sub_stages == 1
+                and (not p.async_wgmma_overlap)
+                and (not p.per_buf_last_use_prefetch)
+                and jp.reg_profile is None
+            )
+            psig = (
+                p.warp_specialize,
+                p.prep_mode,
+                p.num_consumer_groups,
+                p.ping_pong,
+                p.k_sub_stages,
+                p.async_wgmma_overlap,
+                p.per_buf_last_use_prefetch,
+                p.num_stages,
+                tuple(sorted(p.versions.items())),
                 tuple(sorted(
                     (se.get("buf_name", ""), se.get("depth", 0), bool(se.get("early_release", False)))
                     for se in p.sync_edges
@@ -257,17 +400,21 @@ def stratified_shortlist(
             if dsig not in seen_depth_sig:
                 seen_depth_sig.add(dsig)
                 seen_pipe_sig.add(psig)
+                if is_base_pipe:
+                    seen_base_stage.add((p.warp_specialize, p.prep_mode, p.num_stages))
                 chosen_depth.append(jp)
+            elif is_base_pipe and (p.warp_specialize, p.prep_mode, p.num_stages) not in seen_base_stage:
+                seen_base_stage.add((p.warp_specialize, p.prep_mode, p.num_stages))
+                seen_pipe_sig.add(psig)
+                chosen_base.append(jp)
             elif psig not in seen_pipe_sig:
                 seen_pipe_sig.add(psig)
                 chosen_variant.append(jp)
             else:
                 deferred.append(jp)
-        chosen = chosen_depth + chosen_variant + deferred
+        chosen = chosen_depth + chosen_base[:2] + chosen_variant + deferred
         bucket_entries[bkey] = (best_sc, chosen[:per_bucket])
 
-    # Sort LayPipe buckets within each tile by their best analytical score, then interleave across tiles
-    # so smaller tiles (lower raw CTA bytes) never starve larger tiles.
     tile_keys = sorted({bk[0] for bk in bucket_entries})
     lp_by_tile: list[list[list[JointPlan]]] = []
     native_buckets: list[list[JointPlan]] = []
@@ -278,8 +425,6 @@ def stratified_shortlist(
             if bk[0] == tkey and bk[1] != "native"
         ]
         t_lp.sort(key=lambda x: x[0])
-        # Lead each tile with its best 1G (WS=False) AND best WS (WS=True) buckets so multi-tile spaces
-        # never starve Hopper WS / Asymmetric Early_Release behind secondary 1G layout families!
         lead: list[list[JointPlan]] = []
         rest: list[list[JointPlan]] = []
         seen_ws: set[bool] = set()
@@ -301,11 +446,6 @@ def stratified_shortlist(
             if idx < len(lst):
                 ordered_lp.append(lst[idx])
 
-    # 3-Tier round-robin:
-    # Tier 1: top primary LayPipe buckets (best 1G + best WS per tile) get ranks 0 & 1 (`s=2` + `s=3` / asym Early_Release)
-    # Tier 2: mandatory Native safety floor gets rank 0 (always sampled within default budget!)
-    # Tier 3: top primary LayPipe buckets get rank 2 (`s=4` / deep stages, monotonic after `s=2,3` for ptxas pruning!)
-    # Tier 4: remaining tail LayPipe buckets get rank 0, then remaining ranks across all.
     primary_n = min(len(ordered_lp), max(4, 2 * len(tile_keys)))
     primary = ordered_lp[:primary_n]
     tail_lp = ordered_lp[primary_n:]
@@ -325,9 +465,12 @@ def stratified_shortlist(
         return shortlist
     if _emit(native_buckets, range(min(1, per_bucket))):
         return shortlist
+    # Sample rank-0 of distinct secondary Pareto layout families (e.g., Dual vs Mech3) before rank-2 deepening
+    if _emit(tail_lp[:primary_n], range(min(1, per_bucket))):
+        return shortlist
     if per_bucket > 2 and _emit(primary, range(2, min(3, per_bucket))):
         return shortlist
-    if _emit(tail_lp, range(min(1, per_bucket))):
+    if _emit(tail_lp[primary_n:], range(min(1, per_bucket))):
         return shortlist
     if _emit(primary, range(min(3, per_bucket), per_bucket)):
         return shortlist
@@ -347,23 +490,16 @@ def amortized_latency(rec: TuneRecord, reuse_R: float | None) -> float:
 
 
 def build_piecewise_r_schedule(records: list[TuneRecord]) -> tuple[tuple[float, float, TuneRecord], ...]:
-    """Compute exact lower-envelope intervals `(R_lo, R_hi, winner)` where `winner` minimizes `t_call + t_prep / R`.
-
-    In terms of `x = 1 / R >= 0`, each record is a line `y(x) = t_call + t_prep * x`.
-    """
+    """Compute exact lower-envelope intervals `(R_lo, R_hi, winner)` where `winner` minimizes `t_call + t_prep / R`."""
     if not records:
         return ()
-    # Sort by descending slope (t_prep_ms) so lower envelope builds left-to-right in x = 1/R
-    # Wait: small R = large x, large R = small x -> sort ascending t_call (x=0 value), then ascending t_prep!
     ordered = sorted(records, key=lambda r: (r.t_call_ms, r.t_prep_ms))
     hull: list[tuple[float, TuneRecord]] = []  # (x_start, rec) where x = 1/R
     for rec in ordered:
         if hull and rec.t_prep_ms >= hull[-1][1].t_prep_ms:
-            # Strictly higher (or equal) intercept AND higher (or equal) slope -> dominated for all R > 0!
             continue
         while hull:
             x_prev, r_prev = hull[-1]
-            # Intersection of r_prev and rec: t_call_prev + t_prep_prev * x = t_call + t_prep * x
             denom = r_prev.t_prep_ms - rec.t_prep_ms
             if denom <= 1e-12:
                 x_int = float("inf")
@@ -377,7 +513,6 @@ def build_piecewise_r_schedule(records: list[TuneRecord]) -> tuple[tuple[float, 
         if not hull:
             hull.append((0.0, rec))
 
-    # Convert x = 1/R intervals [x_i, x_{i+1}] into R intervals [1/x_{i+1}, 1/x_i]
     intervals: list[tuple[float, float, TuneRecord]] = []
     for i, (x_lo, rec) in enumerate(hull):
         x_hi = hull[i + 1][0] if i + 1 < len(hull) else float("inf")
@@ -389,7 +524,7 @@ def build_piecewise_r_schedule(records: list[TuneRecord]) -> tuple[tuple[float, 
 
 
 # ---------------------------------------------------------------------------
-# 4. Main `ptxas`-First Joint Tuner Entry
+# 4. Main `ptxas`-First Joint Tuner Entry (with Dynamic `setmaxnreg` Feedback)
 # ---------------------------------------------------------------------------
 
 def ptxas_guided_tune(
@@ -404,13 +539,16 @@ def ptxas_guided_tune(
     per_bucket: int = 3,
     include_native: bool = True,
     include_ws_profiles: bool = True,
+    enable_dynamic_setmaxnreg: bool | None = None,
 ) -> TuneResult:
-    """Execute contract-driven conditional joint tuning with IR SHA-256 dedup & `ptxas`-First cliff pruning.
+    """Execute contract-driven conditional joint tuning with IR SHA-256 dedup, `ptxas`-First cliff pruning,
+    and `ptxas`-feedback dynamic `setmaxnreg` refinement (spill rescue + 2-CTA occupancy unlock).
 
     Callbacks (100% backend-agnostic):
     - `compile_fn(joint_plan) -> (artifact, ledger, ir_sha256)`
     - `bench_fn(artifact, joint_plan) -> (t_call_ms, t_prep_ms, max_err, ok)`
     """
+    use_dyn_nreg = bool(include_ws_profiles) if enable_dynamic_setmaxnreg is None else bool(enable_dynamic_setmaxnreg)
     pool = build_conditional_joint_pool(
         graph_by_tile, arch,
         max_stages=max_stages,
@@ -426,23 +564,42 @@ def ptxas_guided_tune(
     seen_ir: set[str] = set()
     killed_min_stage: dict[tuple, int] = {}
     measured: list[TuneRecord] = []
+    spilled_fallback: list[tuple[JointPlan, Any, PtxasLedger, str]] = []
+    killed_skipped: list[JointPlan] = []
     pruned_ptxas = 0
     deduped = 0
     compile_fails = 0
+    reg_refinements = 0
+    tried_reg_refines: set[tuple] = set()
+
+    def _family_key(jp: JointPlan) -> tuple:
+        p = jp.pipeline
+        return (
+            tuple(sorted(jp.tile.items())),
+            layout_family_tag(jp.layout),
+            p.num_warps,
+            p.warp_specialize,
+            p.prep_mode,
+        )
+
+    def _try_measure(jp: JointPlan, art: Any, ledger: PtxasLedger, ir_sha: str) -> TuneRecord | None:
+        t_call, t_prep, err, ok = bench_fn(art, jp)
+        if not ok:
+            return None
+        rec = TuneRecord(
+            plan=jp, ledger=ledger, ir_sha256=ir_sha,
+            t_call_ms=t_call, t_prep_ms=t_prep, max_err=err, artifact=art,
+        )
+        measured.append(rec)
+        return rec
 
     for jp in shortlist:
         if len(measured) >= budget:
             break
-        fam = (
-            tuple(sorted(jp.tile.items())),
-            layout_family_tag(jp.layout),
-            jp.pipeline.num_warps,
-            jp.pipeline.warp_specialize,
-            jp.pipeline.prep_mode,
-        )
-        # Monotonicity: if stage s_bad hit spill/fake-async, any deeper stage s >= s_bad in the same family will too
+        fam = _family_key(jp)
         if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
             pruned_ptxas += 1
+            killed_skipped.append(jp)
             continue
 
         try:
@@ -467,26 +624,101 @@ def ptxas_guided_tune(
             and ledger.async_cp_count == 0
             and ledger.tma_cp_count == 0
         )
+
+        # Dynamic setmaxnreg spill rescue before killing the WS family
+        if (
+            use_dyn_nreg
+            and is_spill
+            and (not is_smem_oom)
+            and (not jp.layout.native_equivalent)
+            and jp.pipeline.warp_specialize
+        ):
+            rp_rescue = suggest_ws_reg_profile(jp, ledger, arch, mode="rescue")
+            rkey = (fam, pipeline_mode_tag(jp.pipeline), rp_rescue)
+            if rp_rescue is not None and rkey not in tried_reg_refines:
+                tried_reg_refines.add(rkey)
+                jp_r = JointPlan(
+                    tile=jp.tile, layout=jp.layout, pipeline=jp.pipeline,
+                    reg_profile=rp_rescue, tag=f"{jp.tag}_r{rp_rescue[0]}_{rp_rescue[1]}",
+                )
+                try:
+                    art_r, led_r, sha_r = compile_fn(jp_r)
+                    if sha_r not in seen_ir:
+                        seen_ir.add(sha_r)
+                        if led_r.spill_bytes <= arch.max_tolerable_spill_bytes and led_r.smem_bytes <= arch.smem_cap_bytes:
+                            reg_refinements += 1
+                            _try_measure(jp_r, art_r, led_r, sha_r)
+                            continue
+                        if led_r.smem_bytes <= arch.smem_cap_bytes and led_r.spill_bytes < ledger.spill_bytes:
+                            spilled_fallback.append((jp_r, art_r, led_r, sha_r))
+                except Exception:
+                    compile_fails += 1
+
         if is_smem_oom or ((not jp.layout.native_equivalent) and (is_spill or is_fake_async)):
+            if (not is_smem_oom) and is_spill and (not is_fake_async):
+                spilled_fallback.append((jp, art, ledger, ir_sha))
             prev_min = killed_min_stage.get(fam, 10**9)
             killed_min_stage[fam] = min(prev_min, jp.pipeline.num_stages)
             pruned_ptxas += 1
             continue
 
-        t_call, t_prep, err, ok = bench_fn(art, jp)
-        if not ok:
-            continue
-        measured.append(
-            TuneRecord(
-                plan=jp,
-                ledger=ledger,
-                ir_sha256=ir_sha,
-                t_call_ms=t_call,
-                t_prep_ms=t_prep,
-                max_err=err,
-                artifact=art,
-            )
-        )
+        rec = _try_measure(jp, art, ledger, ir_sha)
+
+        # Dynamic setmaxnreg 2-CTA occupancy unlock when a clean WS candidate is stuck at 1 CTA/SM under 2-CTA SMEM cliff
+        if (
+            use_dyn_nreg
+            and rec is not None
+            and len(measured) < budget
+            and (not jp.layout.native_equivalent)
+            and jp.pipeline.warp_specialize
+        ):
+            rp_occ = suggest_ws_reg_profile(jp, ledger, arch, mode="occupancy")
+            okey = (fam, pipeline_mode_tag(jp.pipeline), rp_occ)
+            if rp_occ is not None and okey not in tried_reg_refines:
+                tried_reg_refines.add(okey)
+                jp_o = JointPlan(
+                    tile=jp.tile, layout=jp.layout, pipeline=jp.pipeline,
+                    reg_profile=rp_occ, tag=f"{jp.tag}_r{rp_occ[0]}_{rp_occ[1]}",
+                )
+                try:
+                    art_o, led_o, sha_o = compile_fn(jp_o)
+                    if (
+                        sha_o not in seen_ir
+                        and led_o.spill_bytes <= arch.max_tolerable_spill_bytes
+                        and led_o.smem_bytes <= arch.smem_cap_bytes
+                    ):
+                        seen_ir.add(sha_o)
+                        reg_refinements += 1
+                        _try_measure(jp_o, art_o, led_o, sha_o)
+                except Exception:
+                    compile_fails += 1
+
+    # Inherent-spill fallback (e.g., DeepSeek-V3 MLA D=512 where `acc_o` alone occupies >=256 regs/thread,
+    # making 0B spill physically impossible for every non-OOM plan): adaptively relax spill ceiling to
+    # `min_base_spill + max(256, max_tolerable_spill_bytes)` and evaluate lowest-spill + deferred plans.
+    if (not measured) and spilled_fallback:
+        spilled_fallback.sort(key=lambda item: (item[2].spill_bytes, item[2].smem_bytes))
+        base_spill = spilled_fallback[0][2].spill_bytes
+        relaxed_cap = base_spill + max(256, arch.max_tolerable_spill_bytes)
+        for jp_f, art_f, led_f, sha_f in spilled_fallback:
+            if len(measured) >= budget:
+                break
+            if led_f.spill_bytes <= relaxed_cap or len(measured) < 4:
+                _try_measure(jp_f, art_f, led_f, sha_f)
+        for jp_k in killed_skipped:
+            if len(measured) >= budget:
+                break
+            try:
+                art_k, led_k, sha_k = compile_fn(jp_k)
+            except Exception:
+                compile_fails += 1
+                continue
+            if sha_k in seen_ir:
+                deduped += 1
+                continue
+            seen_ir.add(sha_k)
+            if led_k.smem_bytes <= arch.smem_cap_bytes and led_k.spill_bytes <= relaxed_cap:
+                _try_measure(jp_k, art_k, led_k, sha_k)
 
     best = min(measured, key=lambda r: amortized_latency(r, reuse_R)) if measured else None
     pw = build_piecewise_r_schedule(measured)
@@ -502,5 +734,6 @@ def ptxas_guided_tune(
             "shortlist_size": len(shortlist),
             "measured_count": len(measured),
             "killed_families": len(killed_min_stage),
+            "reg_refinements": reg_refinements,
         },
     )

@@ -1,0 +1,1291 @@
+"""Unified H100 Paper-Grade Evaluation (`benchmarks/bench_h100_unified_eval.py`).
+
+Evaluates the latest upgraded LayPipe system (TileLang + Triton/Gluon backends) on mainstream
+LLM / Transformer workloads and shapes across an exact 3-way comparison:
+  [1] Native Best            : Strongest native TileLang (SS + RS, tiles x s=2..4 x WS={F,T})
+                               or native Triton TMA (`@triton.jit`, tiles x s=2..4 x nw={4,8} x WS={F,T})
+  [2] Layout-Only + NatPipe  : Strictly decoupled 2-stage:
+                                 (a) Tune (tile, layout) via LayPipe Layout-Only under default 1G s=2
+                                 (b) Lock (tile_L*, layout_L*) and sweep ONLY the native/symmetric
+                                     pipeline pass (s=2..max x WS={F,T}, zero LayPipe pipeline upgrades)
+  [3] LayPipe Full Joint     : Complete upgraded LayPipe joint co-tuning of Tile x Layout x Pipeline
+                               (2-Consumer Split-M/Ping-Pong, Sub-K, Async-WGMMA overlap, Cliff Knapsack,
+                                Early_Release, Producer Prep Offload / Split-WG0, 1G last_use, dynamic setmaxnreg)
+
+Also logs `best_lay_natpipe` (oracle joint layout + native pipeline pass) in JSON for prose attribution.
+"""
+
+import argparse
+import json
+import math
+import os
+import time
+from typing import Any, Callable
+
+import torch
+import triton
+import triton.language as tl
+from triton.tools.tensor_descriptor import TensorDescriptor
+
+from benchmarks.bench_joint_ablation import (
+    _make_fp8_dual_out_pf,
+    _make_fp8_fa_online_v_pf,
+    _make_fp8_mla_pf,
+    _make_fp8_vtrans_pf,
+    _make_gated_gemm_pf,
+    _make_marlin_pf,
+    _make_two_gemm_pf,
+    _make_w8a16_swiglu_pf,
+    bench_ms,
+    is_all_g2s_tma_layout,
+)
+from benchmarks.bench_triton_gluon_2x2 import (
+    fp8_dual_out_kernel,
+    fp8_vtrans_kernel,
+    gated_gemm_kernel,
+    marlin_w8a16_kernel,
+    two_gemm_chained_kernel,
+    w8a16_swiglu_kernel,
+)
+from benchmarks.eval_h100_tilelang import (
+    _make_fp8_fa_online_v_rs_pf,
+    _make_fp8_mla_rs_pf,
+    _make_gated_gemm_rs_pf,
+)
+from laypipe.backends.tilelang import (
+    extract_graph as tl_extract_graph,
+    lower_and_compile as tl_lower_and_compile,
+)
+from laypipe.backends.triton import (
+    extract_graph as tr_extract_graph,
+    lower_and_compile as tr_lower_and_compile,
+)
+from laypipe.core.compose import solve_graph_layouts
+from laypipe.core.ir import H100_SPEC, JointPlan, LayoutPlan, PipelinePlan, resource_key
+from laypipe.core.tuner import layout_family_tag, pipeline_mode_tag, ptxas_guided_tune
+from laypipe.runtime.cache import StaticWeightCache
+
+
+def _triton_alloc(size: int, align: int, stream) -> torch.Tensor:
+    return torch.empty(size, dtype=torch.int8, device="cuda")
+
+
+triton.set_allocator(_triton_alloc)
+
+
+# ---------------------------------------------------------------------------
+# Batched Attention @triton.jit Kernels (Identical Shapes to TileLang + Full WS Support)
+# ---------------------------------------------------------------------------
+
+@triton.jit
+def _tr_fa16_tma(
+    Q_desc, K_desc, V_desc, O_desc, H, S,
+    BM: tl.constexpr, BK: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr, WS: tl.constexpr = False,
+):
+    pid_h = tl.program_id(0)
+    bid = tl.program_id(1)
+    q_row = bid * H + pid_h * BM
+    q = Q_desc.load([q_row, 0])
+    acc_o = tl.zeros([BM, D], dtype=tl.float32)
+    m_i = tl.full([BM], -1e9, dtype=tl.float32)
+    l_i = tl.zeros([BM], dtype=tl.float32)
+    for k in tl.range(0, S, BK, warp_specialize=WS):
+        k_tile = K_desc.load([bid * S + k, 0])
+        v_tile = V_desc.load([bid * S + k, 0])
+        qk = tl.dot(q, tl.trans(k_tile))
+        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.math.exp2((m_i - m_new) * SCALE)
+        p = tl.math.exp2((qk - m_new[:, None]) * SCALE)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_new
+        acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.float16), v_tile)
+    O_desc.store([q_row, 0], (acc_o / l_i[:, None]).to(tl.float16))
+
+
+@triton.jit
+def _tr_fa8_v_sd_tma(
+    Q_desc, K_desc, V_desc, O_desc, H, S,
+    BM: tl.constexpr, BK: tl.constexpr, D: tl.constexpr, SCALE: tl.constexpr, WS: tl.constexpr = False,
+):
+    pid_h = tl.program_id(0)
+    bid = tl.program_id(1)
+    q_row = bid * H + pid_h * BM
+    q = Q_desc.load([q_row, 0])
+    acc_o = tl.zeros([BM, D], dtype=tl.float32)
+    m_i = tl.full([BM], -1e9, dtype=tl.float32)
+    l_i = tl.zeros([BM], dtype=tl.float32)
+    for k in tl.range(0, S, BK, warp_specialize=WS):
+        k_tile = K_desc.load([bid * S + k, 0])
+        v_tile = V_desc.load([bid * S + k, 0])
+        qk = tl.dot(q, tl.trans(k_tile))
+        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.math.exp2((m_i - m_new) * SCALE)
+        p = tl.math.exp2((qk - m_new[:, None]) * SCALE)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_new
+        acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.float8e4nv), v_tile)
+    O_desc.store([q_row, 0], (acc_o / l_i[:, None]).to(tl.float16))
+
+
+@triton.jit
+def _tr_mla8_tma(
+    Q_desc, Qpe_desc, K_desc, Kpe_desc, VT_desc, O_desc, H, S,
+    BM: tl.constexpr, BK: tl.constexpr, D: tl.constexpr, DPE: tl.constexpr, SCALE: tl.constexpr, WS: tl.constexpr = False,
+):
+    pid_h = tl.program_id(0)
+    bid = tl.program_id(1)
+    q_row = bid * H + pid_h * BM
+    q = Q_desc.load([q_row, 0])
+    qpe = Qpe_desc.load([q_row, 0])
+    acc_o = tl.zeros([BM, D], dtype=tl.float32)
+    m_i = tl.full([BM], -1e9, dtype=tl.float32)
+    l_i = tl.zeros([BM], dtype=tl.float32)
+    for k in tl.range(0, S, BK, warp_specialize=WS):
+        k_tile = K_desc.load([bid * S + k, 0])
+        kpe_tile = Kpe_desc.load([bid * S + k, 0])
+        vt_tile = VT_desc.load([bid * D, k])
+        qk = tl.dot(q, tl.trans(k_tile))
+        qk = tl.dot(qpe, tl.trans(kpe_tile), acc=qk)
+        m_new = tl.maximum(m_i, tl.max(qk, axis=1))
+        alpha = tl.math.exp2((m_i - m_new) * SCALE)
+        p = tl.math.exp2((qk - m_new[:, None]) * SCALE)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_new
+        acc_o = acc_o * alpha[:, None] + tl.dot(p.to(tl.float8e4nv), tl.trans(vt_tile))
+    O_desc.store([q_row, 0], (acc_o / l_i[:, None]).to(tl.float16))
+
+
+# ---------------------------------------------------------------------------
+# Common Formatting & Plan Key Helpers
+# ---------------------------------------------------------------------------
+
+def _jp_cache_key(jp: JointPlan) -> tuple:
+    p = jp.pipeline
+    return (
+        tuple(sorted(jp.tile.items())),
+        jp.layout.native_equivalent,
+        jp.layout.tag,
+        tuple(sorted(rw.get("kind", "") for rw in jp.layout.rewrites)),
+        pipeline_mode_tag(p),
+        p.num_warps,
+        tuple(sorted(p.versions.items())),
+        tuple(sorted((se.get("buf_name", ""), se.get("depth", 0), bool(se.get("early_release", False))) for se in p.sync_edges)),
+        jp.reg_profile,
+    )
+
+
+def _pack_result(
+    backend: str,
+    wid: str,
+    name: str,
+    shape_str: str,
+    flops: float,
+    nat_ms: float,
+    nat_cfg: str,
+    lo_np_ms: float,
+    lo_np_cfg: str,
+    bl_np_ms: float,
+    bl_np_cfg: str,
+    jnt_ms: float,
+    jnt_cfg: str,
+    jnt_meta: dict[str, Any],
+    err: float,
+    wall_s: float,
+) -> dict[str, Any]:
+    nat_tf = flops / (max(1e-9, nat_ms) * 1e9)
+    lo_tf = flops / (max(1e-9, lo_np_ms) * 1e9)
+    bl_tf = flops / (max(1e-9, bl_np_ms) * 1e9)
+    jnt_tf = flops / (max(1e-9, jnt_ms) * 1e9)
+    sp_nat = nat_ms / max(1e-9, jnt_ms)
+    sp_lo = lo_np_ms / max(1e-9, jnt_ms)
+    sp_bl = bl_np_ms / max(1e-9, jnt_ms)
+    print(
+        f"[{backend:<8}] {name:<24} ({shape_str:<20}) | "
+        f"Native={nat_ms:7.4f}ms ({nat_tf:5.1f}TF) | "
+        f"LayOnly+NP={lo_np_ms:7.4f}ms ({lo_tf:5.1f}TF) | "
+        f"Joint={jnt_ms:7.4f}ms ({jnt_tf:5.1f}TF) | "
+        f"vsNat={sp_nat:5.2f}x | vsLayNP={sp_lo:5.2f}x | vsBLNP={sp_bl:5.2f}x | "
+        f"err={err:.4f} | {wall_s:.1f}s",
+        flush=True,
+    )
+    print(f"    Native   : {nat_cfg}", flush=True)
+    print(f"    LayOnlyNP: {lo_np_cfg}", flush=True)
+    print(f"    BestLayNP: {bl_np_cfg}", flush=True)
+    print(f"    Joint    : {jnt_cfg}", flush=True)
+    return {
+        "backend": backend,
+        "id": wid,
+        "name": name,
+        "shape": shape_str,
+        "flops": flops,
+        "native_ms": round(nat_ms, 5),
+        "native_tf": round(nat_tf, 1),
+        "native_cfg": nat_cfg,
+        "layonly_natpipe_ms": round(lo_np_ms, 5),
+        "layonly_natpipe_tf": round(lo_tf, 1),
+        "layonly_natpipe_cfg": lo_np_cfg,
+        "bestlay_natpipe_ms": round(bl_np_ms, 5),
+        "bestlay_natpipe_tf": round(bl_tf, 1),
+        "bestlay_natpipe_cfg": bl_np_cfg,
+        "joint_ms": round(jnt_ms, 5),
+        "joint_tf": round(jnt_tf, 1),
+        "joint_cfg": jnt_cfg,
+        "joint_meta": jnt_meta,
+        "speedup_vs_native": round(sp_nat, 4),
+        "speedup_vs_layonly_natpipe": round(sp_lo, 4),
+        "speedup_vs_bestlay_natpipe": round(sp_bl, 4),
+        "max_err": round(err, 6),
+        "wall_s": round(wall_s, 1),
+    }
+
+
+def _filter_representative_layouts(g: Any, lps: list[LayoutPlan], max_per_family: int = 1) -> list[LayoutPlan]:
+    """Keep All-G2S/TMA Pareto layouts across EVERY distinct (rewrite, layout_family) group."""
+    g2s = [lp for lp in lps if is_all_g2s_tma_layout(g, lp)]
+    base = g2s if g2s else list(lps)
+
+    def _lp_rank(lp: LayoutPlan) -> tuple:
+        in_trans = sum(1 for c in lp.contracts.values() if c.loop_depth > 0 and "trans" in c.call_action)
+        in_prep = sum(1 for c in lp.contracts.values() if c.loop_depth > 0 and c.prep_action is not None)
+        return (resource_key(lp), in_trans, -in_prep)
+
+    by_sig: dict[tuple[Any, ...], list[LayoutPlan]] = {}
+    for lp in sorted(base, key=_lp_rank):
+        sig = (tuple(sorted(rw.get("kind", "") for rw in lp.rewrites)), layout_family_tag(lp))
+        by_sig.setdefault(sig, [])
+        if len(by_sig[sig]) < max_per_family:
+            by_sig[sig].append(lp)
+    out: list[LayoutPlan] = []
+    for lst in by_sig.values():
+        out.extend(lst)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# TileLang Unified 3-Way Evaluator
+# ---------------------------------------------------------------------------
+
+def eval_tl_workload(
+    wid: str,
+    name: str,
+    shape_str: str,
+    flops: float,
+    tile_configs: list[dict[str, Any]],
+    make_pf_fn: Callable[[dict[str, Any]], Any],
+    run_args_fn: Callable[[Any], tuple[Callable[[], None], Callable[[], None], Callable[[], float]]],
+    static_weights: tuple[str, ...],
+    *,
+    make_rs_pf_fn: Callable[[dict[str, Any]], Any] | None = None,
+    err_tol: float = 0.08,
+    max_stages: int = 4,
+    budget: int = 24,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    graph_by_tile: dict[tuple[tuple[str, int], ...], tuple[Any, list[LayoutPlan]]] = {}
+    pf_by_tile: dict[tuple[tuple[str, int], ...], Any] = {}
+
+    for tc in tile_configs:
+        tkey = tuple(sorted(tc.items()))
+        pf = make_pf_fn(tc)
+        g = tl_extract_graph(pf, static_weights=static_weights, arch=H100_SPEC)
+        _, lps = solve_graph_layouts(g, H100_SPEC)
+        graph_by_tile[tkey] = (g, _filter_representative_layouts(g, lps))
+        pf_by_tile[tkey] = pf
+
+    comp_cache: dict[tuple, tuple[Any, Any, str]] = {}
+    comp_fail: set[tuple] = set()
+    bench_cache: dict[str, tuple[float, float, float, bool]] = {}
+
+    def _compile(jp: JointPlan, *, extract_ptx: bool = True):
+        ck = (_jp_cache_key(jp), extract_ptx)
+        if ck in comp_fail:
+            raise RuntimeError("cached fail")
+        if ck not in comp_cache:
+            tkey = tuple(sorted(jp.tile.items()))
+            g = graph_by_tile[tkey][0]
+            try:
+                art = tl_lower_and_compile(
+                    pf_by_tile[tkey], jp, graph=g, static_weights=static_weights, arch=H100_SPEC, extract_ptx=extract_ptx
+                )
+            except Exception:
+                comp_fail.add(ck)
+                raise
+            comp_cache[ck] = (art, art.ledger, art.ir_sha256)
+        return comp_cache[ck]
+
+    def _bench(art: Any, jp: JointPlan):
+        sha = art.ir_sha256
+        if sha not in bench_cache:
+            launch, clear_fn, err_fn = run_args_fn(art)
+            clear_fn()
+            launch()
+            torch.cuda.synchronize()
+            err = float(err_fn())
+            if not math.isfinite(err) or err > err_tol:
+                bench_cache[sha] = (1e9, 0.0, err, False)
+            else:
+                ms = bench_ms(launch, warmup=12, rep=40)
+                bench_cache[sha] = (ms, 0.0, err, True)
+        return bench_cache[sha]
+
+    def _eval_one(jp: JointPlan, *, extract_ptx: bool = False) -> tuple[float, float, Any] | None:
+        try:
+            art, _, _ = _compile(jp, extract_ptx=extract_ptx)
+            ms, _, err, ok = _bench(art, jp)
+            if ok:
+                return (ms, err, art)
+        except Exception:
+            pass
+        return None
+
+    # [1] Strongest Native TileLang (SS + optional RS across all tiles x stages=2..max x WS={F,T})
+    nat_best = (1e9, "N/A", 0.0)
+    for tkey in graph_by_tile:
+        td = dict(tkey)
+        nw = int(td.get("threads", 128)) // 32
+        for stg in range(2, max_stages + 1):
+            for ws in (False, True):
+                jp = JointPlan(td, LayoutPlan("native_equivalent", native_equivalent=True), PipelinePlan(num_stages=stg, num_warps=nw, warp_specialize=ws))
+                r = _eval_one(jp)
+                if r is not None and r[0] < nat_best[0]:
+                    nat_best = (r[0], f"SS {td} s={stg} ws={int(ws)}", r[1])
+        if make_rs_pf_fn is not None:
+            pf_rs = make_rs_pf_fn(td)
+            for stg in range(2, max_stages + 1):
+                for ws in (False, True):
+                    jp_rs = JointPlan(td, LayoutPlan("native_equivalent", native_equivalent=True), PipelinePlan(num_stages=stg, num_warps=nw, warp_specialize=ws))
+                    try:
+                        art_rs = tl_lower_and_compile(pf_rs, jp_rs, static_weights=static_weights, arch=H100_SPEC, extract_ptx=False)
+                        ms, _, err, ok = _bench(art_rs, jp_rs)
+                        if ok and ms < nat_best[0]:
+                            nat_best = (ms, f"RS {td} s={stg} ws={int(ws)}", err)
+                    except Exception:
+                        pass
+
+    # [2] Strictly Decoupled Layout-Only + Native TileLang Pipeline Pass:
+    #     Step 2a: Independently tune (tile, layout) under default pipeline (1G, s=2, ws=False)
+    seed_best: tuple[float, dict[str, int], LayoutPlan] | None = None
+    for tkey, (_, lps) in graph_by_tile.items():
+        td = dict(tkey)
+        nw = int(td.get("threads", 128)) // 32
+        p_def = PipelinePlan(num_stages=2, num_warps=nw, warp_specialize=False)
+        for lp in lps:
+            r = _eval_one(JointPlan(td, lp, p_def))
+            if r is not None and (seed_best is None or r[0] < seed_best[0]):
+                seed_best = (r[0], td, lp)
+
+    #     Step 2b: Lock (tile_L*, layout_L*) and sweep ONLY Native TileLang's pipeline pass (s=2..max x WS={F,T})
+    lo_np_best = (1e9, "N/A", 0.0)
+    if seed_best is not None:
+        _, td_l, lp_l = seed_best
+        nw_l = int(td_l.get("threads", 128)) // 32
+        for stg in range(2, max_stages + 1):
+            for ws in (False, True):
+                jp = JointPlan(td_l, lp_l, PipelinePlan(num_stages=stg, num_warps=nw_l, warp_specialize=ws))
+                r = _eval_one(jp)
+                if r is not None and r[0] < lo_np_best[0]:
+                    lo_np_best = (r[0], f"{td_l} {lp_l.tag[:32]} natpipe_s{stg}_ws{int(ws)}", r[1])
+
+    # [3] LayPipe Full Joint (`ptxas_guided_tune` across full Tile x Layout x Upgraded Pipeline)
+    res = ptxas_guided_tune(
+        graph_by_tile, lambda jp: _compile(jp, extract_ptx=True), _bench, H100_SPEC,
+        budget=budget, max_stages=max_stages, per_bucket=5,
+        include_native=False, include_ws_profiles=True,
+    )
+    jnt = res.best
+    assert jnt is not None
+
+    # Diagnostic: BestLay + Native Pipeline Pass (oracle joint layout + native pipeline pass ONLY)
+    bl_np_best = (1e9, "N/A", 0.0)
+    td_j, lp_j = dict(jnt.plan.tile), jnt.plan.layout
+    nw_j = int(td_j.get("threads", 128)) // 32
+    for stg in range(2, max_stages + 1):
+        for ws in (False, True):
+            jp = JointPlan(td_j, lp_j, PipelinePlan(num_stages=stg, num_warps=nw_j, warp_specialize=ws))
+            r = _eval_one(jp)
+            if r is not None and r[0] < bl_np_best[0]:
+                bl_np_best = (r[0], f"{td_j} {lp_j.tag[:32]} natpipe_s{stg}_ws{int(ws)}", r[1])
+
+    jnt_ms = jnt.t_call_ms
+    jnt_err = jnt.max_err
+    jnt_plan = jnt.plan
+    jnt_led = jnt.ledger
+    rp_str = f"_r{jnt_plan.reg_profile[0]}_{jnt_plan.reg_profile[1]}" if jnt_plan.reg_profile else ""
+    jnt_cfg = (
+        f"{jnt_plan.tile} {jnt_plan.layout.tag[:32]} "
+        f"{pipeline_mode_tag(jnt_plan.pipeline)}{rp_str} "
+        f"vers={dict(jnt_plan.pipeline.versions)}"
+    )
+
+    jnt_meta = {
+        "tile": dict(jnt_plan.tile),
+        "layout_tag": jnt_plan.layout.tag,
+        "rewrites": [rw.get("kind", "") for rw in jnt_plan.layout.rewrites],
+        "pipeline_tag": pipeline_mode_tag(jnt_plan.pipeline),
+        "versions": dict(jnt_plan.pipeline.versions),
+        "reg_profile": list(jnt_plan.reg_profile) if jnt_plan.reg_profile else None,
+        "regs": int(jnt_led.regs_per_thread),
+        "spill_bytes": int(jnt_led.spill_bytes),
+        "smem_bytes": int(jnt_led.smem_bytes),
+        "cta_per_sm": int(jnt_led.cta_per_sm),
+        "gpu_measured": len(res.measured),
+        "pruned_by_ptxas": int(res.pruned_by_ptxas),
+    }
+
+    return _pack_result(
+        "TileLang", wid, name, shape_str, flops,
+        nat_best[0], nat_best[1],
+        lo_np_best[0], lo_np_best[1],
+        bl_np_best[0], bl_np_best[1],
+        jnt_ms, jnt_cfg, jnt_meta, jnt_err, time.perf_counter() - t0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Triton / Gluon Unified 3-Way Evaluator
+# ---------------------------------------------------------------------------
+
+def eval_tr_workload(
+    wid: str,
+    name: str,
+    shape_str: str,
+    flops: float,
+    jit_fn: Any,
+    tile_configs: list[dict[str, Any]],
+    make_ctx_fn: Callable[[dict[str, Any]], tuple[tuple[Any, ...], dict[str, Any], tuple[int, ...], Callable[[], None], Callable[[], float]]],
+    static_weights: tuple[str, ...],
+    *,
+    safe_ws_fn: Callable[[dict[str, Any]], bool] | None = None,
+    err_tol: float = 0.08,
+    max_stages: int = 4,
+    budget: int = 24,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    wcache = StaticWeightCache()
+    graph_by_tile: dict[tuple[tuple[str, int], ...], tuple[Any, list[LayoutPlan]]] = {}
+    ctx_by_tile: dict[tuple[tuple[str, int], ...], tuple[tuple[Any, ...], dict[str, Any], tuple[int, ...], Callable[[], None], Callable[[], float]]] = {}
+
+    for tc in tile_configs:
+        tkey = tuple(sorted(tc.items()))
+        args, ce, grid, clear_fn, err_fn = make_ctx_fn(tc)
+        nw = int(tc.get("num_warps", 4))
+        ce_clean = {**ce, "WS": False}
+        g = tr_extract_graph(jit_fn, args, ce_clean, static_weights=static_weights, arch=H100_SPEC, grid=grid, num_warps=nw)
+        _, lps = solve_graph_layouts(g, H100_SPEC)
+        graph_by_tile[tkey] = (g, _filter_representative_layouts(g, lps))
+        ctx_by_tile[tkey] = (args, ce, grid, clear_fn, err_fn)
+
+    comp_cache: dict[tuple, tuple[Any, Any, str]] = {}
+    comp_fail: set[tuple] = set()
+    bench_cache: dict[str, tuple[float, float, float, bool]] = {}
+
+    def _compile(jp: JointPlan):
+        ck = _jp_cache_key(jp)
+        if ck in comp_fail:
+            raise RuntimeError("cached fail")
+        if ck not in comp_cache:
+            tkey = tuple(sorted(jp.tile.items()))
+            g = graph_by_tile[tkey][0]
+            args, ce, grid, _, _ = ctx_by_tile[tkey]
+            ce_run = {**ce, "WS": False}
+            try:
+                art = tr_lower_and_compile(
+                    jit_fn, jp, sample_args=args, constexprs=ce_run, graph=g,
+                    static_weights=static_weights, arch=H100_SPEC, grid=grid, weight_cache=wcache,
+                )
+            except Exception:
+                comp_fail.add(ck)
+                raise
+            comp_cache[ck] = (art, art.ledger, art.ir_sha256)
+        return comp_cache[ck]
+
+    def _bench(art: Any, jp: JointPlan):
+        sha = art.ir_sha256
+        if sha not in bench_cache:
+            tkey = tuple(sorted(jp.tile.items()))
+            args, _, grid, clear_fn, err_fn = ctx_by_tile[tkey]
+            arg_names = list(getattr(jit_fn, "arg_names", ()))
+            bound = {arg_names[i]: args[i] for i in range(min(len(arg_names), len(args)))}
+            prepacked: dict[str, Any] = {}
+            if art.repack_fns:
+                for pn, rfn in art.repack_fns.items():
+                    raw = bound[pn].base if hasattr(bound[pn], "base") else bound[pn]
+                    prepacked[pn] = rfn(raw)
+            launch = art.prepare_launch(*args, grid=grid, prepacked=prepacked)
+            clear_fn()
+            launch()
+            torch.cuda.synchronize()
+            err = float(err_fn())
+            if not math.isfinite(err) or err > err_tol:
+                bench_cache[sha] = (1e9, 0.0, err, False)
+            else:
+                ms = bench_ms(launch, warmup=12, rep=40)
+                bench_cache[sha] = (ms, 0.0, err, True)
+        return bench_cache[sha]
+
+    def _eval_one(jp: JointPlan) -> tuple[float, float, Any] | None:
+        try:
+            art, _, _ = _compile(jp)
+            ms, _, err, ok = _bench(art, jp)
+            if ok:
+                return (ms, err, art)
+        except Exception:
+            pass
+        return None
+
+    # [1] Strongest Native Triton TMA (`@triton.jit` across unique tiles x stages=2..max x nw={4,8} x WS={F,T})
+    nat_best = (1e9, "N/A", 0.0)
+    seen_nat_tile: set[tuple[tuple[str, int], ...]] = set()
+    for tkey in graph_by_tile:
+        td_clean = {k: v for k, v in dict(tkey).items() if k != "num_warps"}
+        ntk = tuple(sorted(td_clean.items()))
+        if ntk in seen_nat_tile:
+            continue
+        seen_nat_tile.add(ntk)
+        args, ce, grid, clear_fn, err_fn = ctx_by_tile[tkey]
+        ws_opts = (False, True) if (safe_ws_fn is None or safe_ws_fn(td_clean)) else (False,)
+        for ws in ws_opts:
+            ce_nat = {**ce, "WS": ws}
+            for nw in (4, 8):
+                for stg in range(2, max_stages + 1):
+                    jp_n = JointPlan(
+                        td_clean, LayoutPlan("native_equivalent", native_equivalent=True),
+                        PipelinePlan(num_stages=stg, num_warps=nw, warp_specialize=False),
+                    )
+                    try:
+                        art = tr_lower_and_compile(jit_fn, jp_n, sample_args=args, constexprs=ce_nat, grid=grid, arch=H100_SPEC)
+                        fn = art.prepare_launch(*args, grid=grid)
+                        clear_fn()
+                        fn()
+                        torch.cuda.synchronize()
+                        err = float(err_fn())
+                        if not math.isfinite(err) or err > err_tol:
+                            continue
+                        ms = bench_ms(fn, warmup=12, rep=40)
+                        if ms < nat_best[0]:
+                            nat_best = (ms, f"{td_clean} s={stg} w={nw} ws={int(ws)}", err)
+                    except Exception:
+                        pass
+
+    def _sweep_native_sym_pipe(td: dict[str, int], lp: LayoutPlan) -> tuple[float, str, float]:
+        best = (1e9, "N/A", 0.0)
+        nw = int(td.get("num_warps", 4))
+        for stg in range(2, max_stages + 1):
+            for ws in (False, True):
+                p_sym = PipelinePlan(
+                    num_stages=stg, num_warps=nw, warp_specialize=ws,
+                    num_consumer_groups=1, ping_pong=False, k_sub_stages=1,
+                    async_wgmma_overlap=False, per_buf_last_use_prefetch=False,
+                    prep_mode="consumer", sync_edges=(), versions={},
+                )
+                r = _eval_one(JointPlan(td, lp, p_sym, reg_profile=None))
+                if r is not None and r[0] < best[0]:
+                    best = (r[0], f"{td} {lp.tag[:32]} sym_s{stg}_ws{int(ws)}", r[1])
+        return best
+
+    # [2] Strictly Decoupled Layout-Only + Native Symmetric Pipeline:
+    #     Step 2a: Tune (tile, layout) under default 1G s=2, ws=False
+    seed_best: tuple[float, dict[str, int], LayoutPlan] | None = None
+    for tkey, (_, lps) in graph_by_tile.items():
+        td = dict(tkey)
+        nw = int(td.get("num_warps", 4))
+        p_def = PipelinePlan(
+            num_stages=2, num_warps=nw, warp_specialize=False,
+            num_consumer_groups=1, ping_pong=False, k_sub_stages=1,
+            async_wgmma_overlap=False, per_buf_last_use_prefetch=False,
+            prep_mode="consumer", sync_edges=(), versions={},
+        )
+        for lp in lps:
+            r = _eval_one(JointPlan(td, lp, p_def, reg_profile=None))
+            if r is not None and (seed_best is None or r[0] < seed_best[0]):
+                seed_best = (r[0], td, lp)
+
+    #     Step 2b: Lock (tile_L*, layout_L*) and sweep ONLY symmetric static pipeline (s=2..max x WS={F,T})
+    lo_np_best = _sweep_native_sym_pipe(seed_best[1], seed_best[2]) if seed_best is not None else (1e9, "N/A", 0.0)
+
+    # [3] LayPipe Full Joint (`ptxas_guided_tune` across Tile x Layout x Upgraded Pipeline)
+    res = ptxas_guided_tune(
+        graph_by_tile, _compile, _bench, H100_SPEC,
+        budget=budget, max_stages=max_stages, per_bucket=5,
+        include_native=False, include_ws_profiles=True,
+    )
+    jnt = res.best
+    assert jnt is not None
+
+    # Diagnostic: BestLay + Symmetric Pipeline ONLY
+    bl_np_best = _sweep_native_sym_pipe(dict(jnt.plan.tile), jnt.plan.layout)
+
+    jnt_ms = jnt.t_call_ms
+    jnt_err = jnt.max_err
+    jnt_plan = jnt.plan
+    jnt_led = jnt.ledger
+    rp_str = f"_r{jnt_plan.reg_profile[0]}_{jnt_plan.reg_profile[1]}" if jnt_plan.reg_profile else ""
+    jnt_cfg = (
+        f"{jnt_plan.tile} {jnt_plan.layout.tag[:32]} "
+        f"{pipeline_mode_tag(jnt_plan.pipeline)}{rp_str} "
+        f"vers={dict(jnt_plan.pipeline.versions)}"
+    )
+
+    jnt_meta = {
+        "tile": dict(jnt_plan.tile),
+        "layout_tag": jnt_plan.layout.tag,
+        "rewrites": [rw.get("kind", "") for rw in jnt_plan.layout.rewrites],
+        "pipeline_tag": pipeline_mode_tag(jnt_plan.pipeline),
+        "versions": dict(jnt_plan.pipeline.versions),
+        "reg_profile": list(jnt_plan.reg_profile) if jnt_plan.reg_profile else None,
+        "regs": int(jnt_led.regs_per_thread),
+        "spill_bytes": int(jnt_led.spill_bytes),
+        "smem_bytes": int(jnt_led.smem_bytes),
+        "cta_per_sm": int(jnt_led.cta_per_sm),
+        "gpu_measured": len(res.measured),
+        "pruned_by_ptxas": int(res.pruned_by_ptxas),
+    }
+
+    return _pack_result(
+        "Triton", wid, name, shape_str, flops,
+        nat_best[0], nat_best[1],
+        lo_np_best[0], lo_np_best[1],
+        bl_np_best[0], bl_np_best[1],
+        jnt_ms, jnt_cfg, jnt_meta, jnt_err, time.perf_counter() - t0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main Suite: Common Mainstream LLM Shapes Across Both TileLang & Triton
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Unified H100 Evaluation (Latest LayPipe System)")
+    parser.add_argument("--backends", nargs="+", default=["tilelang", "triton"], choices=["tilelang", "triton"])
+    parser.add_argument("--workloads", nargs="+", default=None)
+    parser.add_argument("--save-json", type=str, default="results/H100/h100_unified_eval.json")
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args()
+
+    os.makedirs(os.path.dirname(args.save_json) or ".", exist_ok=True)
+    results: list[dict[str, Any]] = []
+    done_keys: set[tuple[str, str]] = set()
+    if args.resume and os.path.exists(args.save_json):
+        prev = json.load(open(args.save_json, encoding="utf-8"))
+        for r in prev.get("workloads", []):
+            results.append(r)
+            done_keys.add((r["backend"].lower(), r["id"]))
+
+    def _save() -> None:
+        with open(args.save_json, "w", encoding="utf-8") as fp:
+            json.dump({"gpu": torch.cuda.get_device_name(0), "triton_version": triton.__version__, "workloads": results}, fp, indent=2)
+
+    def _should_run(backend: str, wid: str) -> bool:
+        if backend not in args.backends:
+            return False
+        if args.workloads is not None and wid not in args.workloads:
+            return False
+        if (backend, wid) in done_keys:
+            print(f"[RESUME] Skipping {backend}:{wid}")
+            return False
+        return True
+
+    torch.manual_seed(0)
+    print("=" * 136, flush=True)
+    print(f"H100 UNIFIED EVALUATION (LATEST LAYPIPE) | GPU: {torch.cuda.get_device_name(0)} | Triton {triton.__version__}", flush=True)
+    print("=" * 136, flush=True)
+
+    # =========================================================================
+    # Shared Tensors for 2048x4096x4096 GEMM-family Workloads
+    # =========================================================================
+    M, N, K = 2048, 4096, 4096
+    X16 = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.1
+    Wq8 = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    S16 = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Y16 = torch.empty(M, N, device="cuda", dtype=torch.float16)
+
+    # 1. Marlin W8A16 GEMM (2048x4096x4096)
+    ref_marlin = (X16[:128].float() @ (Wq8[:, :128].float() * S16[:128].float()[None, :])).half()
+    if _should_run("tilelang", "marlin"):
+        results.append(eval_tl_workload(
+            "marlin", "Marlin W8A16 GEMM", "2048x4096x4096", 2.0 * M * N * K,
+            [
+                {"BM": 64, "BN": 128, "BK": 64, "threads": 128},
+                {"BM": 128, "BN": 64, "BK": 64, "threads": 128},
+                {"BM": 128, "BN": 128, "BK": 64, "threads": 256},
+            ],
+            lambda tc: _make_marlin_pf(M, N, K, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+            lambda art: (
+                (lambda wp: (lambda: art.kernel(X16, wp, S16, Y16)))(art.repack_fns["Wq_t"](Wq8) if "Wq_t" in art.repack_fns else Wq8),
+                lambda: Y16[:128, :128].zero_(),
+                lambda: (Y16[:128, :128] - ref_marlin).abs().max().item(),
+            ),
+            static_weights=("Wq_t", "S_t"),
+        ))
+        _save()
+
+    if _should_run("triton", "marlin"):
+        results.append(eval_tr_workload(
+            "marlin", "Marlin W8A16 GEMM", "2048x4096x4096", 2.0 * M * N * K,
+            marlin_w8a16_kernel,
+            [
+                {"BM": 64, "BN": 128, "BK": 64, "num_warps": 4},
+                {"BM": 128, "BN": 64, "BK": 64, "num_warps": 4},
+                {"BM": 128, "BN": 128, "BK": 64, "num_warps": 8},
+                {"BM": 128, "BN": 64, "BK": 128, "num_warps": 4},
+            ],
+            lambda tc: (
+                (TensorDescriptor.from_tensor(X16, [tc["BM"], tc["BK"]]),
+                 TensorDescriptor.from_tensor(Wq8, [tc["BK"], tc["BN"]]),
+                 S16, TensorDescriptor.from_tensor(Y16, [tc["BM"], tc["BN"]]), K),
+                {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"]},
+                (M // tc["BM"], N // tc["BN"]),
+                lambda: Y16[:128, :128].zero_(),
+                lambda: (Y16[:128, :128] - ref_marlin).abs().max().item(),
+            ),
+            static_weights=("wq_desc",),
+        ))
+        _save()
+
+    # 2. Llama-3 70B FFN W8A16 (512x14336x8192)
+    M70, N70, K70 = 512, 14336, 8192
+    if _should_run("tilelang", "llama3_70b_ffn") or _should_run("triton", "llama3_70b_ffn"):
+        X70 = torch.randn(M70, K70, device="cuda", dtype=torch.float16) * 0.08
+        Wq70 = (torch.randn(K70, N70, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+        S70 = torch.rand(N70, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+        Y70 = torch.empty(M70, N70, device="cuda", dtype=torch.float16)
+        ref70 = (X70[:128].float() @ (Wq70[:, :128].float() * S70[:128].float()[None, :])).half()
+        if _should_run("tilelang", "llama3_70b_ffn"):
+            results.append(eval_tl_workload(
+                "llama3_70b_ffn", "Llama-3 70B FFN W8A16", "512x14336x8192", 2.0 * M70 * N70 * K70,
+                [
+                    {"BM": 64, "BN": 128, "BK": 64, "threads": 128},
+                    {"BM": 128, "BN": 64, "BK": 64, "threads": 128},
+                    {"BM": 128, "BN": 128, "BK": 64, "threads": 256},
+                ],
+                lambda tc: _make_marlin_pf(M70, N70, K70, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    (lambda wp: (lambda: art.kernel(X70, wp, S70, Y70)))(art.repack_fns["Wq_t"](Wq70) if "Wq_t" in art.repack_fns else Wq70),
+                    lambda: Y70[:128, :128].zero_(),
+                    lambda: (Y70[:128, :128] - ref70).abs().max().item(),
+                ),
+                static_weights=("Wq_t", "S_t"),
+            ))
+            _save()
+        if _should_run("triton", "llama3_70b_ffn"):
+            results.append(eval_tr_workload(
+                "llama3_70b_ffn", "Llama-3 70B FFN W8A16", "512x14336x8192", 2.0 * M70 * N70 * K70,
+                marlin_w8a16_kernel,
+                [
+                    {"BM": 64, "BN": 128, "BK": 64, "num_warps": 4},
+                    {"BM": 128, "BN": 64, "BK": 64, "num_warps": 4},
+                    {"BM": 128, "BN": 128, "BK": 64, "num_warps": 8},
+                    {"BM": 64, "BN": 128, "BK": 128, "num_warps": 4},
+                ],
+                lambda tc: (
+                    (TensorDescriptor.from_tensor(X70, [tc["BM"], tc["BK"]]),
+                     TensorDescriptor.from_tensor(Wq70, [tc["BK"], tc["BN"]]),
+                     S70, TensorDescriptor.from_tensor(Y70, [tc["BM"], tc["BN"]]), K70),
+                    {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"]},
+                    (M70 // tc["BM"], N70 // tc["BN"]),
+                    lambda: Y70[:128, :128].zero_(),
+                    lambda: (Y70[:128, :128] - ref70).abs().max().item(),
+                ),
+                static_weights=("wq_desc",),
+            ))
+            _save()
+        del X70, Wq70, S70, Y70, ref70
+        torch.cuda.empty_cache()
+
+    # 3. W8A16 SwiGLU Fused MLP (2048x4096x4096)
+    if _should_run("tilelang", "w8a16_swiglu") or _should_run("triton", "w8a16_swiglu"):
+        Wg8 = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+        Wu8 = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+        Sg16 = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+        Su16 = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+        cg_r = X16[:128].float() @ (Wg8[:, :128].float() * Sg16[:128].float()[None, :])
+        cu_r = X16[:128].float() @ (Wu8[:, :128].float() * Su16[:128].float()[None, :])
+        ref_sw = (torch.nn.functional.silu(cg_r) * cu_r).half()
+        if _should_run("tilelang", "w8a16_swiglu"):
+            results.append(eval_tl_workload(
+                "w8a16_swiglu", "W8A16 SwiGLU MLP", "2048x4096x4096", 4.0 * M * N * K,
+                [
+                    {"BM": 64, "BN": 128, "BK": 64, "threads": 128},
+                    {"BM": 128, "BN": 64, "BK": 64, "threads": 128},
+                    {"BM": 128, "BN": 128, "BK": 64, "threads": 256},
+                ],
+                lambda tc: _make_w8a16_swiglu_pf(M, N, K, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    (lambda wgp, wup: (lambda: art.kernel(X16, wgp, Sg16, wup, Su16, Y16)))(
+                        art.repack_fns["Wgq_t"](Wg8) if "Wgq_t" in art.repack_fns else Wg8,
+                        art.repack_fns["Wuq_t"](Wu8) if "Wuq_t" in art.repack_fns else Wu8,
+                    ),
+                    lambda: Y16[:128, :128].zero_(),
+                    lambda: (Y16[:128, :128] - ref_sw).abs().max().item(),
+                ),
+                static_weights=("Wgq_t", "Wuq_t", "Sg_t", "Su_t"),
+                err_tol=0.12,
+            ))
+            _save()
+        if _should_run("triton", "w8a16_swiglu"):
+            Wg8_nk = Wg8.T.contiguous()
+            Wu8_nk = Wu8.T.contiguous()
+            results.append(eval_tr_workload(
+                "w8a16_swiglu", "W8A16 SwiGLU MLP", "2048x4096x4096", 4.0 * M * N * K,
+                w8a16_swiglu_kernel,
+                [
+                    {"BM": 64, "BN": 128, "BK": 64, "num_warps": 4},
+                    {"BM": 128, "BN": 64, "BK": 64, "num_warps": 4},
+                    {"BM": 128, "BN": 128, "BK": 64, "num_warps": 8},
+                ],
+                lambda tc: (
+                    (TensorDescriptor.from_tensor(X16, [tc["BM"], tc["BK"]]),
+                     TensorDescriptor.from_tensor(Wg8_nk, [tc["BN"], tc["BK"]]),
+                     TensorDescriptor.from_tensor(Wu8_nk, [tc["BN"], tc["BK"]]),
+                     Sg16, Su16, TensorDescriptor.from_tensor(Y16, [tc["BM"], tc["BN"]]), K),
+                    {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"]},
+                    (M // tc["BM"], N // tc["BN"]),
+                    lambda: Y16[:128, :128].zero_(),
+                    lambda: (Y16[:128, :128] - ref_sw).abs().max().item(),
+                ),
+                static_weights=("wg_desc", "wu_desc"),
+                err_tol=0.12,
+            ))
+            _save()
+        del Wg8, Wu8, Sg16, Su16, ref_sw
+
+    # 4. Gated GEMM (2048x4096x4096) — TileLang native sweeps SS + RS!
+    if _should_run("tilelang", "gated_gemm") or _should_run("triton", "gated_gemm"):
+        G16 = torch.randn(K, M, device="cuda", dtype=torch.float16) * 0.2
+        W16 = torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.2
+        ref_gg = ((X16[:128].float() * G16[:, :128].float().T) @ W16[:, :128].float()).half()
+        if _should_run("tilelang", "gated_gemm"):
+            results.append(eval_tl_workload(
+                "gated_gemm", "Gated GEMM", "2048x4096x4096", 2.0 * M * N * K,
+                [
+                    {"BM": 64, "BN": 128, "BK": 64, "threads": 128},
+                    {"BM": 128, "BN": 64, "BK": 64, "threads": 128},
+                    {"BM": 128, "BN": 128, "BK": 64, "threads": 256},
+                ],
+                lambda tc: _make_gated_gemm_pf(M, N, K, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    (lambda gp: (lambda: art.kernel(X16, gp, W16, Y16)))(art.repack_fns["G_t"](G16) if "G_t" in art.repack_fns else G16),
+                    lambda: Y16[:128, :128].zero_(),
+                    lambda: (Y16[:128, :128] - ref_gg).abs().max().item(),
+                ),
+                static_weights=("G_t",),
+                make_rs_pf_fn=lambda tc: _make_gated_gemm_rs_pf(M, N, K, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                err_tol=0.1,
+            ))
+            _save()
+        if _should_run("triton", "gated_gemm"):
+            W16_nk = W16.T.contiguous()
+            results.append(eval_tr_workload(
+                "gated_gemm", "Gated GEMM", "2048x4096x4096", 2.0 * M * N * K,
+                gated_gemm_kernel,
+                [
+                    {"BM": 64, "BN": 128, "BK": 64, "num_warps": 4},
+                    {"BM": 128, "BN": 64, "BK": 64, "num_warps": 4},
+                    {"BM": 128, "BN": 128, "BK": 64, "num_warps": 8},
+                ],
+                lambda tc: (
+                    (TensorDescriptor.from_tensor(X16, [tc["BM"], tc["BK"]]),
+                     TensorDescriptor.from_tensor(G16, [tc["BK"], tc["BM"]]),
+                     TensorDescriptor.from_tensor(W16_nk, [tc["BN"], tc["BK"]]),
+                     TensorDescriptor.from_tensor(Y16, [tc["BM"], tc["BN"]]), K),
+                    {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"]},
+                    (M // tc["BM"], N // tc["BN"]),
+                    lambda: Y16[:128, :128].zero_(),
+                    lambda: (Y16[:128, :128] - ref_gg).abs().max().item(),
+                ),
+                static_weights=("g_desc", "w_desc"),
+                err_tol=0.1,
+            ))
+            _save()
+        del G16, W16, ref_gg
+
+    # 5. FP8 VTrans GEMM (R=1) & 6. FP8 Dual-Out GEMM (R=1) (2048x4096x4096)
+    if any(_should_run(b, w) for b in ("tilelang", "triton") for w in ("fp8_vtrans", "fp8_dual_out")):
+        A8 = (torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+        V8a = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+        V8b = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+        C1 = torch.empty(M, N, device="cuda", dtype=torch.float16)
+        C2 = torch.empty(M, N, device="cuda", dtype=torch.float16)
+        ref_v1 = (A8[:128].float() @ V8a[:, :128].float()).half()
+        ref_v2 = (A8[:128].float() @ V8b[:, :128].float()).half()
+
+        if _should_run("tilelang", "fp8_vtrans"):
+            results.append(eval_tl_workload(
+                "fp8_vtrans", "FP8 VTrans GEMM (R=1)", "2048x4096x4096", 2.0 * M * N * K,
+                [
+                    {"BM": 64, "BN": 128, "BK": 128, "threads": 128},
+                    {"BM": 128, "BN": 64, "BK": 128, "threads": 128},
+                    {"BM": 128, "BN": 128, "BK": 64, "threads": 256},
+                    {"BM": 128, "BN": 128, "BK": 128, "threads": 256},
+                ],
+                lambda tc: _make_fp8_vtrans_pf(M, N, K, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    lambda: art.kernel(A8, V8a, C1),
+                    lambda: C1[:128, :128].zero_(),
+                    lambda: (C1[:128, :128] - ref_v1).abs().max().item(),
+                ),
+                static_weights=(),
+                err_tol=0.1,
+            ))
+            _save()
+
+        if _should_run("triton", "fp8_vtrans"):
+            results.append(eval_tr_workload(
+                "fp8_vtrans", "FP8 VTrans GEMM (R=1)", "2048x4096x4096", 2.0 * M * N * K,
+                fp8_vtrans_kernel,
+                [
+                    {"BM": 64, "BN": 128, "BK": 128, "num_warps": 4},
+                    {"BM": 128, "BN": 64, "BK": 128, "num_warps": 4},
+                    {"BM": 128, "BN": 128, "BK": 64, "num_warps": 8},
+                    {"BM": 128, "BN": 128, "BK": 128, "num_warps": 8},
+                ],
+                lambda tc: (
+                    (TensorDescriptor.from_tensor(A8, [tc["BM"], tc["BK"]]),
+                     TensorDescriptor.from_tensor(V8a, [tc["BK"], tc["BN"]]),
+                     TensorDescriptor.from_tensor(C1, [tc["BM"], tc["BN"]]), K),
+                    {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"]},
+                    (M // tc["BM"], N // tc["BN"]),
+                    lambda: C1[:128, :128].zero_(),
+                    lambda: (C1[:128, :128] - ref_v1).abs().max().item(),
+                ),
+                static_weights=(),
+                safe_ws_fn=lambda td: td["BM"] >= 128 and td["BN"] >= 128,
+                err_tol=0.1,
+            ))
+            _save()
+
+        def _clear_dual() -> None:
+            C1[:64, :64].zero_()
+            C2[:64, :64].zero_()
+
+        def _err_dual() -> float:
+            return max(
+                (C1[:64, :64] - ref_v1[:64, :64]).abs().max().item(),
+                (C2[:64, :64] - ref_v2[:64, :64]).abs().max().item(),
+            )
+
+        if _should_run("tilelang", "fp8_dual_out"):
+            results.append(eval_tl_workload(
+                "fp8_dual_out", "FP8 Dual-Out GEMM (R=1)", "2048x4096x4096", 4.0 * M * N * K,
+                [
+                    {"BM": 64, "BN": 128, "BK": 128, "threads": 128},
+                    {"BM": 128, "BN": 64, "BK": 128, "threads": 128},
+                    {"BM": 128, "BN": 128, "BK": 128, "threads": 256},
+                ],
+                lambda tc: _make_fp8_dual_out_pf(M, N, K, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                lambda art: (lambda: art.kernel(A8, V8a, V8b, C1, C2), _clear_dual, _err_dual),
+                static_weights=(),
+                err_tol=0.1,
+            ))
+            _save()
+
+        if _should_run("triton", "fp8_dual_out"):
+            results.append(eval_tr_workload(
+                "fp8_dual_out", "FP8 Dual-Out GEMM (R=1)", "2048x4096x4096", 4.0 * M * N * K,
+                fp8_dual_out_kernel,
+                [
+                    {"BM": 64, "BN": 128, "BK": 128, "num_warps": 4},
+                    {"BM": 128, "BN": 64, "BK": 128, "num_warps": 4},
+                    {"BM": 128, "BN": 128, "BK": 64, "num_warps": 8},
+                    {"BM": 128, "BN": 128, "BK": 128, "num_warps": 8},
+                ],
+                lambda tc: (
+                    (TensorDescriptor.from_tensor(A8, [tc["BM"], tc["BK"]]),
+                     TensorDescriptor.from_tensor(V8a, [tc["BK"], tc["BN"]]),
+                     TensorDescriptor.from_tensor(V8b, [tc["BK"], tc["BN"]]),
+                     TensorDescriptor.from_tensor(C1, [tc["BM"], tc["BN"]]),
+                     TensorDescriptor.from_tensor(C2, [tc["BM"], tc["BN"]]), K),
+                    {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"]},
+                    (M // tc["BM"], N // tc["BN"]),
+                    _clear_dual, _err_dual,
+                ),
+                static_weights=(),
+                safe_ws_fn=lambda td: td["BM"] >= 128 and td["BN"] >= 128,
+                err_tol=0.1,
+            ))
+            _save()
+
+        del A8, V8a, V8b, C1, C2, ref_v1, ref_v2
+        torch.cuda.empty_cache()
+
+    del X16, Wq8, S16, Y16, ref_marlin
+    torch.cuda.empty_cache()
+
+    # =========================================================================
+    # 7. FP8 FlashAttention V:(S,D) (R=1 dynamic, B=16, Q=4096, KV=4096, D=128)
+    # =========================================================================
+    Ba, Ha, Sa, Da = 16, 4096, 4096, 128
+    sc_fa = 1.4426950408889634 / math.sqrt(Da)
+    if _should_run("tilelang", "fp8_fa_v_sd") or _should_run("triton", "fp8_fa_v_sd"):
+        Q8 = (torch.randn(Ba, Ha, Da, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+        K8 = (torch.randn(Ba, Sa, Da, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+        V8 = (torch.randn(Ba, Sa, Da, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+        O8 = torch.empty(Ba, Ha, Da, device="cuda", dtype=torch.float16)
+        ref_fa8 = (torch.softmax((Q8[0, :256].float() @ K8[0].float().T) / math.sqrt(Da), dim=-1) @ V8[0].float()).half()
+        flops_fa = 4.0 * Ba * Ha * Sa * Da
+
+        if _should_run("tilelang", "fp8_fa_v_sd"):
+            results.append(eval_tl_workload(
+                "fp8_fa_v_sd", "FP8 FA V:(S,D) (R=1)", "16x4096x4096x128", flops_fa,
+                [
+                    {"BM": 64, "BK": 64, "threads": 128},
+                    {"BM": 64, "BK": 128, "threads": 128},
+                ],
+                lambda tc: _make_fp8_fa_online_v_pf(Ba, Ha, Sa, Da, tc["BM"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    lambda: art.kernel(Q8, K8, V8, O8),
+                    lambda: O8[0, :256].zero_(),
+                    lambda: (O8[0, :256] - ref_fa8).abs().max().item(),
+                ),
+                static_weights=(),
+                make_rs_pf_fn=lambda tc: _make_fp8_fa_online_v_rs_pf(Ba, Ha, Sa, Da, tc["BM"], tc["BK"], tc["threads"]),
+                max_stages=3,
+                err_tol=0.1,
+            ))
+            _save()
+
+        if _should_run("triton", "fp8_fa_v_sd"):
+            Q8f, K8f, V8f, O8f = Q8.view(Ba * Ha, Da), K8.view(Ba * Sa, Da), V8.view(Ba * Sa, Da), O8.view(Ba * Ha, Da)
+            results.append(eval_tr_workload(
+                "fp8_fa_v_sd", "FP8 FA V:(S,D) (R=1)", "16x4096x4096x128", flops_fa,
+                _tr_fa8_v_sd_tma,
+                [
+                    {"BM": 64, "BK": 64, "num_warps": 4},
+                    {"BM": 64, "BK": 128, "num_warps": 4},
+                    {"BM": 128, "BK": 64, "num_warps": 8},
+                    {"BM": 128, "BK": 128, "num_warps": 8},
+                ],
+                lambda tc: (
+                    (TensorDescriptor.from_tensor(Q8f, [tc["BM"], Da]),
+                     TensorDescriptor.from_tensor(K8f, [tc["BK"], Da]),
+                     TensorDescriptor.from_tensor(V8f, [tc["BK"], Da]),
+                     TensorDescriptor.from_tensor(O8f, [tc["BM"], Da]), Ha, Sa),
+                    {"BM": tc["BM"], "BK": tc["BK"], "D": Da, "SCALE": sc_fa},
+                    (Ha // tc["BM"], Ba),
+                    lambda: O8f[:256].zero_(),
+                    lambda: (O8f[:256] - ref_fa8).abs().max().item(),
+                ),
+                static_weights=(),
+                safe_ws_fn=lambda td: td["BM"] >= 128,
+                max_stages=3,
+                err_tol=0.1,
+            ))
+            _save()
+
+        del Q8, K8, V8, O8, ref_fa8
+        torch.cuda.empty_cache()
+
+    # =========================================================================
+    # 8. DeepSeek-V3 FP8 MLA (B=8, H=1024, S=4096, D=512, D_pe=64)
+    # =========================================================================
+    Bm, Hm, Sm, Dm, Dpe = 8, 1024, 4096, 512, 64
+    sc_m = 1.4426950408889634 / math.sqrt(Dm + Dpe)
+    if _should_run("tilelang", "deepseek_mla") or _should_run("triton", "deepseek_mla"):
+        Qm = (torch.randn(Bm, Hm, Dm, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+        Qpm = (torch.randn(Bm, Hm, Dpe, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+        Km = (torch.randn(Bm, Sm, Dm, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+        Kpm = (torch.randn(Bm, Sm, Dpe, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+        Vm = (torch.randn(Bm, Sm, Dm, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+        VTm = Vm.transpose(1, 2).contiguous()
+        Om = torch.empty(Bm, Hm, Dm, device="cuda", dtype=torch.float16)
+        ref_mla = (torch.softmax((Qm[0, :256].float() @ Km[0].float().T + Qpm[0, :256].float() @ Kpm[0].float().T) / math.sqrt(Dm + Dpe), dim=-1) @ Vm[0].float()).half()
+        flops_mla = 2.0 * Bm * Hm * Sm * (2 * Dm + Dpe)
+
+        if _should_run("tilelang", "deepseek_mla"):
+            results.append(eval_tl_workload(
+                "deepseek_mla", "DeepSeek-V3 FP8 MLA", "8x1024x4096 D512+64", flops_mla,
+                [
+                    {"BM": 64, "BK": 64, "threads": 128},
+                    {"BM": 64, "BK": 64, "threads": 256},
+                ],
+                lambda tc: _make_fp8_mla_pf(Bm, Hm, Sm, Dm, Dpe, tc["BM"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    (lambda vp: (lambda: art.kernel(Qm, Qpm, Km, Kpm, vp, Om)))(art.repack_fns["VT_t"](VTm) if "VT_t" in art.repack_fns else VTm),
+                    lambda: Om[0, :256].zero_(),
+                    lambda: (Om[0, :256] - ref_mla).abs().max().item(),
+                ),
+                static_weights=("VT_t",),
+                make_rs_pf_fn=lambda tc: _make_fp8_mla_rs_pf(Bm, Hm, Sm, Dm, Dpe, tc["BM"], tc["BK"], tc["threads"]),
+                max_stages=4,
+                err_tol=0.1,
+            ))
+            _save()
+
+        if _should_run("triton", "deepseek_mla"):
+            B_mp, H_mp, S_mp, D_mp, Dpe_mp = 16, 4096, 4096, 128, 64
+            sc_mp = 1.4426950408889634 / math.sqrt(D_mp + Dpe_mp)
+            Qmp = (torch.randn(B_mp * H_mp, D_mp, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+            Qpmp = (torch.randn(B_mp * H_mp, Dpe_mp, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+            Kmp = (torch.randn(B_mp * S_mp, D_mp, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+            Kpmp = (torch.randn(B_mp * S_mp, Dpe_mp, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+            Vmp = (torch.randn(B_mp, S_mp, D_mp, device="cuda", dtype=torch.float16) * 0.2).to(torch.float8_e4m3fn)
+            VTmp = Vmp.transpose(1, 2).contiguous().view(B_mp * D_mp, S_mp)
+            Omp = torch.empty(B_mp * H_mp, D_mp, device="cuda", dtype=torch.float16)
+            ref_mp = (torch.softmax((Qmp[:256].float() @ Kmp[:S_mp].float().T + Qpmp[:256].float() @ Kpmp[:S_mp].float().T) / math.sqrt(D_mp + Dpe_mp), dim=-1) @ Vmp[0].float()).half()
+            flops_mp = 2.0 * B_mp * H_mp * S_mp * (2 * D_mp + Dpe_mp)
+            results.append(eval_tr_workload(
+                "deepseek_mla", "DeepSeek-V3 FP8 MLA", "16x4096x4096 D128+64", flops_mp,
+                _tr_mla8_tma,
+                [
+                    {"BM": 64, "BK": 64, "num_warps": 4},
+                    {"BM": 64, "BK": 128, "num_warps": 4},
+                    {"BM": 128, "BK": 64, "num_warps": 8},
+                    {"BM": 128, "BK": 128, "num_warps": 8},
+                ],
+                lambda tc: (
+                    (TensorDescriptor.from_tensor(Qmp, [tc["BM"], D_mp]),
+                     TensorDescriptor.from_tensor(Qpmp, [tc["BM"], Dpe_mp]),
+                     TensorDescriptor.from_tensor(Kmp, [tc["BK"], D_mp]),
+                     TensorDescriptor.from_tensor(Kpmp, [tc["BK"], Dpe_mp]),
+                     TensorDescriptor.from_tensor(VTmp, [D_mp, tc["BK"]]),
+                     TensorDescriptor.from_tensor(Omp, [tc["BM"], D_mp]), H_mp, S_mp),
+                    {"BM": tc["BM"], "BK": tc["BK"], "D": D_mp, "DPE": Dpe_mp, "SCALE": sc_mp},
+                    (H_mp // tc["BM"], B_mp),
+                    lambda: Omp[:256].zero_(),
+                    lambda: (Omp[:256] - ref_mp).abs().max().item(),
+                ),
+                static_weights=("VT_desc",),
+                safe_ws_fn=lambda td: td["BM"] >= 128,
+                max_stages=4,
+                err_tol=0.1,
+            ))
+            _save()
+            del Qmp, Qpmp, Kmp, Kpmp, Vmp, VTmp, Omp, ref_mp
+            torch.cuda.empty_cache()
+
+        del Qm, Qpm, Km, Kpm, Vm, VTm, Om, ref_mla
+        torch.cuda.empty_cache()
+
+    # =========================================================================
+    # 9. Two-GEMM Chained (R=1 dynamic — Dual-RS Spill vs Pipeline Nash)
+    # =========================================================================
+    if _should_run("tilelang", "two_gemm"):
+        B2, S2, M2, N2, K2 = 512, 16, 128, 128, 64
+        A2 = torch.randn(B2, S2, M2, K2, device="cuda", dtype=torch.float16) * 0.1
+        B2_t = torch.randn(B2, S2, K2, N2, device="cuda", dtype=torch.float16) * 0.1
+        D2 = torch.randn(B2, S2, M2, N2, device="cuda", dtype=torch.float16) * 0.1
+        Y2 = torch.empty((B2, N2, N2), device="cuda", dtype=torch.float16)
+        ref2 = torch.zeros((1, N2, N2), device="cuda", dtype=torch.float32)
+        for step in range(S2):
+            s_ref = torch.relu(A2[0, step].float() @ B2_t[0, step].float()).to(torch.float16).float()
+            ref2[0] += s_ref.t() @ D2[0, step].float()
+        ref2 = ref2.to(torch.float16)
+        flops_2tl = float(B2 * S2 * (2 * M2 * N2 * K2 + 2 * N2 * N2 * M2))
+        results.append(eval_tl_workload(
+            "two_gemm", "Two-GEMM Chained (R=1)", "512x16x128x128x64", flops_2tl,
+            [{"threads": 128}, {"threads": 256}],
+            lambda tc: _make_two_gemm_pf(B2, S2, M2, N2, K2, tc["threads"]),
+            lambda art: (
+                lambda: art.kernel(A2, B2_t, D2, Y2),
+                lambda: Y2[:1].zero_(),
+                lambda: (Y2[:1] - ref2).abs().max().item(),
+            ),
+            static_weights=(),
+            max_stages=3,
+            err_tol=0.05,
+            budget=20,
+        ))
+        _save()
+        del A2, B2_t, D2, Y2, ref2
+        torch.cuda.empty_cache()
+
+    if _should_run("triton", "two_gemm"):
+        B2t, S2t, BM2t, BN2t, BK2t = 256, 32, 64, 128, 64
+        A2t = torch.randn((S2t * BM2t, BK2t), dtype=torch.float16, device="cuda") * 0.1
+        B2tt = torch.randn((S2t * BK2t, BN2t), dtype=torch.float16, device="cuda") * 0.1
+        D2t = torch.randn((S2t * BM2t, BN2t), dtype=torch.float16, device="cuda") * 0.1
+        Y2t = torch.empty((B2t * BN2t, BN2t), dtype=torch.float16, device="cuda")
+        ref2t = sum(
+            torch.relu(A2t[t * BM2t:(t + 1) * BM2t].float() @ B2tt[t * BK2t:(t + 1) * BK2t].float()).T @ D2t[t * BM2t:(t + 1) * BM2t].float()
+            for t in range(S2t)
+        ).half()
+        flops_2tr = float(B2t * S2t * (2 * BM2t * BN2t * BK2t + 2 * BN2t * BN2t * BM2t))
+        args_2tr = (
+            TensorDescriptor.from_tensor(A2t, [BM2t, BK2t]),
+            TensorDescriptor.from_tensor(B2tt, [BK2t, BN2t]),
+            TensorDescriptor.from_tensor(D2t, [BM2t, BN2t]),
+            TensorDescriptor.from_tensor(Y2t, [BN2t, BN2t]),
+            S2t,
+        )
+        results.append(eval_tr_workload(
+            "two_gemm", "Two-GEMM Chained (R=1)", "256x32x64x128x64", flops_2tr,
+            two_gemm_chained_kernel,
+            [{"num_warps": 4}, {"num_warps": 8}],
+            lambda _tc: (
+                args_2tr,
+                {"BM": BM2t, "BN": BN2t, "BK": BK2t},
+                (B2t,),
+                lambda: Y2t[:BN2t].zero_(),
+                lambda: (Y2t[:BN2t] - ref2t).abs().max().item(),
+            ),
+            static_weights=(),
+            max_stages=3,
+            err_tol=0.05,
+            budget=20,
+        ))
+        _save()
+        del A2t, B2tt, D2t, Y2t, ref2t
+        torch.cuda.empty_cache()
+
+    # =========================================================================
+    # 10. FP16 FlashAttention-3 (Triton, B=16, Q=4096, KV=4096, D=128)
+    # =========================================================================
+    if _should_run("triton", "fp16_fa3"):
+        Q16 = torch.randn(Ba * Ha, Da, device="cuda", dtype=torch.float16) * 0.35
+        K16 = torch.randn(Ba * Sa, Da, device="cuda", dtype=torch.float16) * 0.35
+        V16 = torch.randn(Ba * Sa, Da, device="cuda", dtype=torch.float16) * 0.35
+        O16 = torch.empty(Ba * Ha, Da, device="cuda", dtype=torch.float16)
+        ref_fa16 = (torch.softmax((Q16[:256].float() @ K16[:Sa].float().T) / math.sqrt(Da), dim=-1) @ V16[:Sa].float()).half()
+        results.append(eval_tr_workload(
+            "fp16_fa3", "FP16 FlashAttention-3", "16x4096x4096x128", 4.0 * Ba * Ha * Sa * Da,
+            _tr_fa16_tma,
+            [
+                {"BM": 64, "BK": 64, "num_warps": 4},
+                {"BM": 128, "BK": 64, "num_warps": 8},
+            ],
+            lambda tc: (
+                (TensorDescriptor.from_tensor(Q16, [tc["BM"], Da]),
+                 TensorDescriptor.from_tensor(K16, [tc["BK"], Da]),
+                 TensorDescriptor.from_tensor(V16, [tc["BK"], Da]),
+                 TensorDescriptor.from_tensor(O16, [tc["BM"], Da]), Ha, Sa),
+                {"BM": tc["BM"], "BK": tc["BK"], "D": Da, "SCALE": sc_fa},
+                (Ha // tc["BM"], Ba),
+                lambda: O16[:256].zero_(),
+                lambda: (O16[:256] - ref_fa16).abs().max().item(),
+            ),
+            static_weights=(),
+            safe_ws_fn=lambda td: td["BM"] >= 128,
+            max_stages=3,
+            err_tol=0.05,
+        ))
+        _save()
+        del Q16, K16, V16, O16, ref_fa16
+        torch.cuda.empty_cache()
+
+    # Final Summary Print
+    print("\n" + "#" * 136, flush=True)
+    print(f"{'Backend':<8} | {'Workload':<24} | {'Shape':<20} | {'Native ms':>9} | {'Lay+NP ms':>9} | {'Joint ms':>9} | {'vsNat':>6} | {'vsLayNP':>7} | {'vsBLNP':>6}", flush=True)
+    print("-" * 136, flush=True)
+    for b_filter in ("TileLang", "Triton", None):
+        sub = [r for r in results if (b_filter is None or r["backend"] == b_filter)]
+        if not sub:
+            continue
+        if b_filter is not None:
+            for r in sub:
+                print(
+                    f"{r['backend']:<8} | {r['name']:<24} | {r['shape']:<20} | "
+                    f"{r['native_ms']:9.4f} | {r['layonly_natpipe_ms']:9.4f} | {r['joint_ms']:9.4f} | "
+                    f"{r['speedup_vs_native']:5.2f}x | {r['speedup_vs_layonly_natpipe']:6.2f}x | {r['speedup_vs_bestlay_natpipe']:5.2f}x",
+                    flush=True,
+                )
+        gm_nat = math.exp(sum(math.log(r["speedup_vs_native"]) for r in sub) / len(sub))
+        gm_lo = math.exp(sum(math.log(r["speedup_vs_layonly_natpipe"]) for r in sub) / len(sub))
+        gm_bl = math.exp(sum(math.log(r["speedup_vs_bestlay_natpipe"]) for r in sub) / len(sub))
+        lbl = f"GEOMEAN ({b_filter or 'ALL'}, n={len(sub)})"
+        print(f"{lbl:<58} | {'':>9} | {'':>9} | {'':>9} | {gm_nat:5.2f}x | {gm_lo:6.2f}x | {gm_bl:5.2f}x", flush=True)
+        print("-" * 136, flush=True)
+    print(f"Saved unified H100 evaluation JSON -> {args.save_json}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
