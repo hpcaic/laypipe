@@ -16,9 +16,11 @@ Also logs `best_lay_natpipe` (oracle joint layout + native pipeline pass) in JSO
 """
 
 import argparse
+import ast
 import json
 import math
 import os
+import re
 import time
 from typing import Any, Callable
 
@@ -174,6 +176,25 @@ def _jp_cache_key(jp: JointPlan) -> tuple:
     )
 
 
+def _parse_native_cfg(cfg: str, backend: str) -> tuple[dict[str, int], int, int, bool]:
+    """Parse saved `native_cfg` string into `(tile_dict, stages, num_warps, warp_specialize)`."""
+    m_dict = re.search(r"(\{[^}]*\})", cfg)
+    td = ast.literal_eval(m_dict.group(1)) if m_dict else {}
+    m_s = re.search(r"\bs=(\d+)", cfg)
+    m_w = re.search(r"\bw=(\d+)", cfg)
+    m_ws = re.search(r"\bws=(\d+)", cfg)
+    stg = int(m_s.group(1)) if m_s else 2
+    ws = bool(int(m_ws.group(1))) if m_ws else False
+    if m_w:
+        nw = int(m_w.group(1))
+    else:
+        nw = int(td.get("threads", 128)) // 32 if backend == "TileLang" else int(td.get("num_warps", 4))
+    return td, stg, nw, ws
+
+
+_ADD_PIPEFIRST_MAP: dict[tuple[str, str], dict[str, Any]] | None = None
+
+
 def _pack_result(
     backend: str,
     wid: str,
@@ -182,6 +203,8 @@ def _pack_result(
     flops: float,
     nat_ms: float,
     nat_cfg: str,
+    pf_ms: float,
+    pf_cfg: str,
     lo_np_ms: float,
     lo_np_cfg: str,
     bl_np_ms: float,
@@ -193,22 +216,26 @@ def _pack_result(
     wall_s: float,
 ) -> dict[str, Any]:
     nat_tf = flops / (max(1e-9, nat_ms) * 1e9)
+    pf_tf = flops / (max(1e-9, pf_ms) * 1e9)
     lo_tf = flops / (max(1e-9, lo_np_ms) * 1e9)
     bl_tf = flops / (max(1e-9, bl_np_ms) * 1e9)
     jnt_tf = flops / (max(1e-9, jnt_ms) * 1e9)
     sp_nat = nat_ms / max(1e-9, jnt_ms)
+    sp_pf = pf_ms / max(1e-9, jnt_ms)
     sp_lo = lo_np_ms / max(1e-9, jnt_ms)
     sp_bl = bl_np_ms / max(1e-9, jnt_ms)
     print(
         f"[{backend:<8}] {name:<24} ({shape_str:<20}) | "
         f"Native={nat_ms:7.4f}ms ({nat_tf:5.1f}TF) | "
-        f"LayOnly+NP={lo_np_ms:7.4f}ms ({lo_tf:5.1f}TF) | "
+        f"Pipe1st={pf_ms:7.4f}ms ({pf_tf:5.1f}TF) | "
+        f"Lay1st+NP={lo_np_ms:7.4f}ms ({lo_tf:5.1f}TF) | "
         f"Joint={jnt_ms:7.4f}ms ({jnt_tf:5.1f}TF) | "
-        f"vsNat={sp_nat:5.2f}x | vsLayNP={sp_lo:5.2f}x | vsBLNP={sp_bl:5.2f}x | "
+        f"vsNat={sp_nat:5.2f}x | vsPF={sp_pf:5.2f}x | vsLayNP={sp_lo:5.2f}x | "
         f"err={err:.4f} | {wall_s:.1f}s",
         flush=True,
     )
     print(f"    Native   : {nat_cfg}", flush=True)
+    print(f"    PipeFirst: {pf_cfg}", flush=True)
     print(f"    LayOnlyNP: {lo_np_cfg}", flush=True)
     print(f"    BestLayNP: {bl_np_cfg}", flush=True)
     print(f"    Joint    : {jnt_cfg}", flush=True)
@@ -221,6 +248,9 @@ def _pack_result(
         "native_ms": round(nat_ms, 5),
         "native_tf": round(nat_tf, 1),
         "native_cfg": nat_cfg,
+        "pipefirst_ms": round(pf_ms, 5),
+        "pipefirst_tf": round(pf_tf, 1),
+        "pipefirst_cfg": pf_cfg,
         "layonly_natpipe_ms": round(lo_np_ms, 5),
         "layonly_natpipe_tf": round(lo_tf, 1),
         "layonly_natpipe_cfg": lo_np_cfg,
@@ -232,6 +262,7 @@ def _pack_result(
         "joint_cfg": jnt_cfg,
         "joint_meta": jnt_meta,
         "speedup_vs_native": round(sp_nat, 4),
+        "speedup_vs_pipefirst": round(sp_pf, 4),
         "speedup_vs_layonly_natpipe": round(sp_lo, 4),
         "speedup_vs_bestlay_natpipe": round(sp_bl, 4),
         "max_err": round(err, 6),
@@ -338,8 +369,35 @@ def eval_tl_workload(
             pass
         return None
 
+    # Fast incremental `--add-pipefirst` path: keep existing Native/LayOnly+NP/Joint untouched,
+    # measure ONLY Pipeline-First on the saved native optimal `(tile*, s*, ws*)`!
+    if _ADD_PIPEFIRST_MAP is not None and ("tilelang", wid) in _ADD_PIPEFIRST_MAP:
+        prev_r = dict(_ADD_PIPEFIRST_MAP[("tilelang", wid)])
+        td_p, stg_p, nw_p, ws_p = _parse_native_cfg(prev_r["native_cfg"], "TileLang")
+        tkey_p = tuple(sorted(td_p.items()))
+        pf_best = (float(prev_r["native_ms"]), f"fallback_native ({prev_r['native_cfg']})", float(prev_r.get("max_err", 0.0)))
+        if tkey_p in graph_by_tile:
+            p_locked = PipelinePlan(num_stages=stg_p, num_warps=nw_p, warp_specialize=ws_p)
+            for lp in graph_by_tile[tkey_p][1]:
+                r = _eval_one(JointPlan(td_p, lp, p_locked))
+                if r is not None and r[0] < pf_best[0]:
+                    pf_best = (r[0], f"{td_p} {lp.tag[:32]} pf_s{stg_p}_ws{int(ws_p)}", r[1])
+        pf_tf = flops / (max(1e-9, pf_best[0]) * 1e9)
+        sp_pf = pf_best[0] / max(1e-9, float(prev_r["joint_ms"]))
+        prev_r["pipefirst_ms"] = round(pf_best[0], 5)
+        prev_r["pipefirst_tf"] = round(pf_tf, 1)
+        prev_r["pipefirst_cfg"] = pf_best[1]
+        prev_r["speedup_vs_pipefirst"] = round(sp_pf, 4)
+        print(
+            f"[TileLang] {name:<24} | PipeFirst={pf_best[0]:7.4f}ms ({pf_tf:5.1f}TF) | "
+            f"Joint={prev_r['joint_ms']:7.4f}ms | vsPF={sp_pf:5.2f}x | {pf_best[1]}",
+            flush=True,
+        )
+        return prev_r
+
     # [1] Strongest Native TileLang (SS + optional RS across all tiles x stages=2..max x WS={F,T})
     nat_best = (1e9, "N/A", 0.0)
+    nat_meta: tuple[dict[str, int], int, int, bool] | None = None
     for tkey in graph_by_tile:
         td = dict(tkey)
         nw = int(td.get("threads", 128)) // 32
@@ -349,6 +407,7 @@ def eval_tl_workload(
                 r = _eval_one(jp)
                 if r is not None and r[0] < nat_best[0]:
                     nat_best = (r[0], f"SS {td} s={stg} ws={int(ws)}", r[1])
+                    nat_meta = (td, stg, nw, ws)
         if make_rs_pf_fn is not None:
             pf_rs = make_rs_pf_fn(td)
             for stg in range(2, max_stages + 1):
@@ -359,8 +418,22 @@ def eval_tl_workload(
                         ms, _, err, ok = _bench(art_rs, jp_rs)
                         if ok and ms < nat_best[0]:
                             nat_best = (ms, f"RS {td} s={stg} ws={int(ws)}", err)
+                            nat_meta = (td, stg, nw, ws)
                     except Exception:
                         pass
+
+    # [1b] Pipeline-First (TileLang pass-order decoupled baseline):
+    #      Lock Native best `(tile*, stages*, ws*)`, sweep LayPipe All-TMA Pareto layouts!
+    pf_best = (nat_best[0], f"fallback_native ({nat_best[1]})", nat_best[2])
+    if nat_meta is not None:
+        td_p, stg_p, nw_p, ws_p = nat_meta
+        tkey_p = tuple(sorted(td_p.items()))
+        if tkey_p in graph_by_tile:
+            p_locked = PipelinePlan(num_stages=stg_p, num_warps=nw_p, warp_specialize=ws_p)
+            for lp in graph_by_tile[tkey_p][1]:
+                r = _eval_one(JointPlan(td_p, lp, p_locked))
+                if r is not None and r[0] < pf_best[0]:
+                    pf_best = (r[0], f"{td_p} {lp.tag[:32]} pf_s{stg_p}_ws{int(ws_p)}", r[1])
 
     # [2] Strictly Decoupled Layout-Only + Native TileLang Pipeline Pass:
     #     Step 2a: Independently tune (tile, layout) under default pipeline (1G, s=2, ws=False)
@@ -435,6 +508,7 @@ def eval_tl_workload(
     return _pack_result(
         "TileLang", wid, name, shape_str, flops,
         nat_best[0], nat_best[1],
+        pf_best[0], pf_best[1],
         lo_np_best[0], lo_np_best[1],
         bl_np_best[0], bl_np_best[1],
         jnt_ms, jnt_cfg, jnt_meta, jnt_err, time.perf_counter() - t0,
@@ -533,8 +607,52 @@ def eval_tr_workload(
             pass
         return None
 
+    def _run_pipefirst_tr(td_clean: dict[str, int], stg_p: int, nw_p: int, ws_p: bool, nat_ms_f: float, nat_cfg_s: str, nat_err_f: float) -> tuple[float, str, float]:
+        pf_b = (nat_ms_f, f"fallback_native ({nat_cfg_s})", nat_err_f)
+        td_pf = {**td_clean, "num_warps": nw_p}
+        tkey_pf = tuple(sorted(td_pf.items()))
+        if tkey_pf not in graph_by_tile:
+            try:
+                args_pf, ce_pf, grid_pf, clr_pf, err_pf = make_ctx_fn(td_pf)
+                g_pf = tr_extract_graph(jit_fn, args_pf, {**ce_pf, "WS": False}, static_weights=static_weights, arch=H100_SPEC, grid=grid_pf, num_warps=nw_p)
+                _, lps_pf = solve_graph_layouts(g_pf, H100_SPEC)
+                graph_by_tile[tkey_pf] = (g_pf, _filter_representative_layouts(g_pf, lps_pf))
+                ctx_by_tile[tkey_pf] = (args_pf, ce_pf, grid_pf, clr_pf, err_pf)
+            except Exception:
+                return pf_b
+        p_locked = PipelinePlan(
+            num_stages=stg_p, num_warps=nw_p, warp_specialize=ws_p,
+            num_consumer_groups=1, ping_pong=False, k_sub_stages=1,
+            async_wgmma_overlap=False, per_buf_last_use_prefetch=False,
+            prep_mode="consumer", sync_edges=(), versions={},
+        )
+        for lp in graph_by_tile[tkey_pf][1]:
+            r = _eval_one(JointPlan(td_pf, lp, p_locked, reg_profile=None))
+            if r is not None and r[0] < pf_b[0]:
+                pf_b = (r[0], f"{td_pf} {lp.tag[:32]} pf_s{stg_p}_ws{int(ws_p)}", r[1])
+        return pf_b
+
+    # Fast incremental `--add-pipefirst` path on Triton
+    if _ADD_PIPEFIRST_MAP is not None and ("triton", wid) in _ADD_PIPEFIRST_MAP:
+        prev_r = dict(_ADD_PIPEFIRST_MAP[("triton", wid)])
+        td_p, stg_p, nw_p, ws_p = _parse_native_cfg(prev_r["native_cfg"], "Triton")
+        pf_best = _run_pipefirst_tr(td_p, stg_p, nw_p, ws_p, float(prev_r["native_ms"]), prev_r["native_cfg"], float(prev_r.get("max_err", 0.0)))
+        pf_tf = flops / (max(1e-9, pf_best[0]) * 1e9)
+        sp_pf = pf_best[0] / max(1e-9, float(prev_r["joint_ms"]))
+        prev_r["pipefirst_ms"] = round(pf_best[0], 5)
+        prev_r["pipefirst_tf"] = round(pf_tf, 1)
+        prev_r["pipefirst_cfg"] = pf_best[1]
+        prev_r["speedup_vs_pipefirst"] = round(sp_pf, 4)
+        print(
+            f"[Triton  ] {name:<24} | PipeFirst={pf_best[0]:7.4f}ms ({pf_tf:5.1f}TF) | "
+            f"Joint={prev_r['joint_ms']:7.4f}ms | vsPF={sp_pf:5.2f}x | {pf_best[1]}",
+            flush=True,
+        )
+        return prev_r
+
     # [1] Strongest Native Triton TMA (`@triton.jit` across unique tiles x stages=2..max x nw={4,8} x WS={F,T})
     nat_best = (1e9, "N/A", 0.0)
+    nat_meta: tuple[dict[str, int], int, int, bool] | None = None
     seen_nat_tile: set[tuple[tuple[str, int], ...]] = set()
     for tkey in graph_by_tile:
         td_clean = {k: v for k, v in dict(tkey).items() if k != "num_warps"}
@@ -564,8 +682,15 @@ def eval_tr_workload(
                         ms = bench_ms(fn, warmup=12, rep=40)
                         if ms < nat_best[0]:
                             nat_best = (ms, f"{td_clean} s={stg} w={nw} ws={int(ws)}", err)
+                            nat_meta = (td_clean, stg, nw, ws)
                     except Exception:
                         pass
+
+    # [1b] Pipeline-First: Lock Native best `(tile*, s*, nw*, ws*)`, sweep LayPipe layouts!
+    pf_best = (
+        _run_pipefirst_tr(nat_meta[0], nat_meta[1], nat_meta[2], nat_meta[3], nat_best[0], nat_best[1], nat_best[2])
+        if nat_meta is not None else (nat_best[0], f"fallback_native ({nat_best[1]})", nat_best[2])
+    )
 
     def _sweep_native_sym_pipe(td: dict[str, int], lp: LayoutPlan) -> tuple[float, str, float]:
         best = (1e9, "N/A", 0.0)
@@ -644,6 +769,7 @@ def eval_tr_workload(
     return _pack_result(
         "Triton", wid, name, shape_str, flops,
         nat_best[0], nat_best[1],
+        pf_best[0], pf_best[1],
         lo_np_best[0], lo_np_best[1],
         bl_np_best[0], bl_np_best[1],
         jnt_ms, jnt_cfg, jnt_meta, jnt_err, time.perf_counter() - t0,
@@ -660,20 +786,38 @@ def main() -> None:
     parser.add_argument("--workloads", nargs="+", default=None)
     parser.add_argument("--save-json", type=str, default="results/H100/h100_unified_eval.json")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--add-pipefirst", action="store_true", help="Incrementally measure ONLY Pipeline-First onto existing JSON entries.")
     args = parser.parse_args()
 
+    global _ADD_PIPEFIRST_MAP
     os.makedirs(os.path.dirname(args.save_json) or ".", exist_ok=True)
     results: list[dict[str, Any]] = []
     done_keys: set[tuple[str, str]] = set()
-    if args.resume and os.path.exists(args.save_json):
+    if args.add_pipefirst and os.path.exists(args.save_json):
+        prev = json.load(open(args.save_json, encoding="utf-8"))
+        _ADD_PIPEFIRST_MAP = {}
+        for r in prev.get("workloads", []):
+            key = (r["backend"].lower(), r["id"])
+            if "pipefirst_ms" in r:
+                results.append(r)
+                done_keys.add(key)
+            else:
+                _ADD_PIPEFIRST_MAP[key] = r
+    elif args.resume and os.path.exists(args.save_json):
         prev = json.load(open(args.save_json, encoding="utf-8"))
         for r in prev.get("workloads", []):
             results.append(r)
             done_keys.add((r["backend"].lower(), r["id"]))
 
     def _save() -> None:
+        all_rows = list(results)
+        if _ADD_PIPEFIRST_MAP:
+            have = {(r["backend"].lower(), r["id"]) for r in all_rows}
+            for k, v in _ADD_PIPEFIRST_MAP.items():
+                if k not in have:
+                    all_rows.append(v)
         with open(args.save_json, "w", encoding="utf-8") as fp:
-            json.dump({"gpu": torch.cuda.get_device_name(0), "triton_version": triton.__version__, "workloads": results}, fp, indent=2)
+            json.dump({"gpu": torch.cuda.get_device_name(0), "triton_version": triton.__version__, "workloads": all_rows}, fp, indent=2)
 
     def _should_run(backend: str, wid: str) -> bool:
         if backend not in args.backends:
@@ -1263,27 +1407,29 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     # Final Summary Print
-    print("\n" + "#" * 136, flush=True)
-    print(f"{'Backend':<8} | {'Workload':<24} | {'Shape':<20} | {'Native ms':>9} | {'Lay+NP ms':>9} | {'Joint ms':>9} | {'vsNat':>6} | {'vsLayNP':>7} | {'vsBLNP':>6}", flush=True)
-    print("-" * 136, flush=True)
+    print("\n" + "#" * 150, flush=True)
+    print(f"{'Backend':<8} | {'Workload':<24} | {'Shape':<20} | {'Native ms':>9} | {'Pipe1st':>9} | {'Lay+NP ms':>9} | {'Joint ms':>9} | {'vsNat':>6} | {'vsPF':>6} | {'vsLayNP':>7}", flush=True)
+    print("-" * 150, flush=True)
     for b_filter in ("TileLang", "Triton", None):
         sub = [r for r in results if (b_filter is None or r["backend"] == b_filter)]
         if not sub:
             continue
         if b_filter is not None:
             for r in sub:
+                pf_v = r.get("pipefirst_ms", r["native_ms"])
+                sp_pf = r.get("speedup_vs_pipefirst", r["speedup_vs_native"])
                 print(
                     f"{r['backend']:<8} | {r['name']:<24} | {r['shape']:<20} | "
-                    f"{r['native_ms']:9.4f} | {r['layonly_natpipe_ms']:9.4f} | {r['joint_ms']:9.4f} | "
-                    f"{r['speedup_vs_native']:5.2f}x | {r['speedup_vs_layonly_natpipe']:6.2f}x | {r['speedup_vs_bestlay_natpipe']:5.2f}x",
+                    f"{r['native_ms']:9.4f} | {pf_v:9.4f} | {r['layonly_natpipe_ms']:9.4f} | {r['joint_ms']:9.4f} | "
+                    f"{r['speedup_vs_native']:5.2f}x | {sp_pf:5.2f}x | {r['speedup_vs_layonly_natpipe']:6.2f}x",
                     flush=True,
                 )
         gm_nat = math.exp(sum(math.log(r["speedup_vs_native"]) for r in sub) / len(sub))
+        gm_pf = math.exp(sum(math.log(r.get("speedup_vs_pipefirst", r["speedup_vs_native"])) for r in sub) / len(sub))
         gm_lo = math.exp(sum(math.log(r["speedup_vs_layonly_natpipe"]) for r in sub) / len(sub))
-        gm_bl = math.exp(sum(math.log(r["speedup_vs_bestlay_natpipe"]) for r in sub) / len(sub))
         lbl = f"GEOMEAN ({b_filter or 'ALL'}, n={len(sub)})"
-        print(f"{lbl:<58} | {'':>9} | {'':>9} | {'':>9} | {gm_nat:5.2f}x | {gm_lo:6.2f}x | {gm_bl:5.2f}x", flush=True)
-        print("-" * 136, flush=True)
+        print(f"{lbl:<58} | {'':>9} | {'':>9} | {'':>9} | {'':>9} | {gm_nat:5.2f}x | {gm_pf:5.2f}x | {gm_lo:6.2f}x", flush=True)
+        print("-" * 150, flush=True)
     print(f"Saved unified H100 evaluation JSON -> {args.save_json}", flush=True)
 
 

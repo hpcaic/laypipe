@@ -231,6 +231,8 @@ def _pack_result(
     flops: float,
     nat_ms: float,
     nat_cfg: str,
+    pf_ms: float,
+    pf_cfg: str,
     lo_np_ms: float,
     lo_np_cfg: str,
     bl_np_ms: float,
@@ -242,22 +244,26 @@ def _pack_result(
     wall_s: float,
 ) -> dict[str, Any]:
     nat_tf = flops / (max(1e-9, nat_ms) * 1e9)
+    pf_tf = flops / (max(1e-9, pf_ms) * 1e9)
     lo_tf = flops / (max(1e-9, lo_np_ms) * 1e9)
     bl_tf = flops / (max(1e-9, bl_np_ms) * 1e9)
     jnt_tf = flops / (max(1e-9, jnt_ms) * 1e9)
     sp_nat = nat_ms / max(1e-9, jnt_ms)
+    sp_pf = pf_ms / max(1e-9, jnt_ms)
     sp_lo = lo_np_ms / max(1e-9, jnt_ms)
     sp_bl = bl_np_ms / max(1e-9, jnt_ms)
     print(
         f"[{backend:<8}] {name:<24} ({shape_str:<20}) | "
         f"Native={nat_ms:7.4f}ms ({nat_tf:5.1f}TF) | "
-        f"LayOnly+NP={lo_np_ms:7.4f}ms ({lo_tf:5.1f}TF) | "
+        f"Pipe1st={pf_ms:7.4f}ms ({pf_tf:5.1f}TF) | "
+        f"Lay1st+NP={lo_np_ms:7.4f}ms ({lo_tf:5.1f}TF) | "
         f"Joint={jnt_ms:7.4f}ms ({jnt_tf:5.1f}TF) | "
-        f"vsNat={sp_nat:5.2f}x | vsLayNP={sp_lo:5.2f}x | vsBLNP={sp_bl:5.2f}x | "
+        f"vsNat={sp_nat:5.2f}x | vsPF={sp_pf:5.2f}x | vsLayNP={sp_lo:5.2f}x | "
         f"err={err:.4f} | {wall_s:.1f}s",
         flush=True,
     )
     print(f"    Native   : {nat_cfg}", flush=True)
+    print(f"    PipeFirst: {pf_cfg}", flush=True)
     print(f"    LayOnlyNP: {lo_np_cfg}", flush=True)
     print(f"    BestLayNP: {bl_np_cfg}", flush=True)
     print(f"    Joint    : {jnt_cfg}", flush=True)
@@ -270,6 +276,9 @@ def _pack_result(
         "native_ms": round(nat_ms, 5),
         "native_tf": round(nat_tf, 1),
         "native_cfg": nat_cfg,
+        "pipefirst_ms": round(pf_ms, 5),
+        "pipefirst_tf": round(pf_tf, 1),
+        "pipefirst_cfg": pf_cfg,
         "layonly_natpipe_ms": round(lo_np_ms, 5),
         "layonly_natpipe_tf": round(lo_tf, 1),
         "layonly_natpipe_cfg": lo_np_cfg,
@@ -281,6 +290,7 @@ def _pack_result(
         "joint_cfg": jnt_cfg,
         "joint_meta": jnt_meta,
         "speedup_vs_native": round(sp_nat, 4),
+        "speedup_vs_pipefirst": round(sp_pf, 4),
         "speedup_vs_layonly_natpipe": round(sp_lo, 4),
         "speedup_vs_bestlay_natpipe": round(sp_bl, 4),
         "max_err": round(err, 6),
@@ -373,6 +383,7 @@ def eval_tl_workload(
 
     # [1] Strongest Native TileLang on A100 (SS + optional RS across tiles x stages=2..max, WS=False)
     nat_best = (1e9, "N/A", 0.0)
+    nat_meta: tuple[dict[str, int], int, int] | None = None
     for tkey in graph_by_tile:
         td = dict(tkey)
         nw = int(td.get("threads", 128)) // 32
@@ -381,6 +392,7 @@ def eval_tl_workload(
             r = _eval_one(jp, extract_ptx=False)
             if r is not None and r[0] < nat_best[0]:
                 nat_best = (r[0], f"SS {td} s={stg}", r[1])
+                nat_meta = (td, stg, nw)
         if make_rs_pf_fn is not None:
             pf_rs = make_rs_pf_fn(td)
             for stg in range(2, max_stages + 1):
@@ -390,8 +402,22 @@ def eval_tl_workload(
                     ms, _, err, ok = _bench(art_rs, jp_rs)
                     if ok and ms < nat_best[0]:
                         nat_best = (ms, f"RS {td} s={stg}", err)
+                        nat_meta = (td, stg, nw)
                 except Exception:
                     pass
+
+    # [1b] Pipeline-First (TileLang pass-order decoupled baseline):
+    #      Lock Native best `(tile*, stages*)`, sweep LayPipe All-G2S Pareto layouts!
+    pf_best = (nat_best[0], f"fallback_native ({nat_best[1]})", nat_best[2])
+    if nat_meta is not None:
+        td_p, stg_p, nw_p = nat_meta
+        tkey_p = tuple(sorted(td_p.items()))
+        if tkey_p in graph_by_tile:
+            p_locked = PipelinePlan(num_stages=stg_p, num_warps=nw_p, warp_specialize=False)
+            for lp in graph_by_tile[tkey_p][1]:
+                r = _eval_one(JointPlan(td_p, lp, p_locked), extract_ptx=False)
+                if r is not None and r[0] < pf_best[0]:
+                    pf_best = (r[0], f"{td_p} {lp.tag[:32]} pf_s{stg_p}", r[1])
 
     # [2] Strictly Decoupled Layout-Only + Native TileLang Symmetric Pipeline Pass:
     #     Step 2a: Tune (tile, layout) under default 1G s=2
@@ -457,6 +483,7 @@ def eval_tl_workload(
     return _pack_result(
         "TileLang", wid, name, shape_str, flops,
         nat_best[0], nat_best[1],
+        pf_best[0], pf_best[1],
         lo_np_best[0], lo_np_best[1],
         bl_np_best[0], bl_np_best[1],
         jnt.t_call_ms, jnt_cfg, jnt_meta, jnt.max_err, time.perf_counter() - t0,
@@ -559,6 +586,7 @@ def eval_tr_workload(
 
     # [1] Strongest Native Pointer-Based Triton on A100 (tiles x stages=2..max x nw={4,8})
     nat_best = (1e9, "N/A", 0.0)
+    nat_meta: tuple[dict[str, int], int, int] | None = None
     seen_nat_tile: set[tuple[tuple[str, int], ...]] = set()
     for tkey in graph_by_tile:
         td_clean = {k: v for k, v in dict(tkey).items() if k != "num_warps"}
@@ -587,8 +615,36 @@ def eval_tr_workload(
                     ms = bench_ms(fn, warmup=warmup, rep=rep)
                     if ms < nat_best[0]:
                         nat_best = (ms, f"{td_clean} s={stg} w={nw}", err)
+                        nat_meta = (td_clean, stg, nw)
                 except Exception:
                     pass
+
+    # [1b] Pipeline-First: Lock Native best `(tile*, s*, nw*)`, sweep LayPipe All-G2S Pareto layouts!
+    pf_best = (nat_best[0], f"fallback_native ({nat_best[1]})", nat_best[2])
+    if nat_meta is not None:
+        td_clean_p, stg_p, nw_p = nat_meta
+        td_pf = {**td_clean_p, "num_warps": nw_p}
+        tkey_pf = tuple(sorted(td_pf.items()))
+        if tkey_pf not in graph_by_tile:
+            try:
+                args_pf, ce_pf, grid_pf, clr_pf, err_pf = make_ctx_fn(td_pf)
+                g_pf = tr_extract_graph(jit_fn, args_pf, ce_pf, static_weights=static_weights, arch=A100_SPEC, grid=grid_pf, num_warps=nw_p)
+                _, lps_pf = solve_graph_layouts(g_pf, A100_SPEC)
+                graph_by_tile[tkey_pf] = (g_pf, _filter_representative_layouts(g_pf, lps_pf))
+                ctx_by_tile[tkey_pf] = (args_pf, ce_pf, grid_pf, clr_pf, err_pf)
+            except Exception:
+                tkey_pf = ()
+        if tkey_pf in graph_by_tile:
+            p_locked = PipelinePlan(
+                num_stages=stg_p, num_warps=nw_p, warp_specialize=False,
+                num_consumer_groups=1, ping_pong=False, k_sub_stages=1,
+                async_wgmma_overlap=False, per_buf_last_use_prefetch=False,
+                prep_mode="consumer", sync_edges=(), versions={},
+            )
+            for lp in graph_by_tile[tkey_pf][1]:
+                r = _eval_one(JointPlan(td_pf, lp, p_locked))
+                if r is not None and r[0] < pf_best[0]:
+                    pf_best = (r[0], f"{td_pf} {lp.tag[:32]} pf_s{stg_p}", r[1])
 
     def _sweep_native_sym_pipe(td: dict[str, int], lp: LayoutPlan) -> tuple[float, str, float]:
         best = (1e9, "N/A", 0.0)
@@ -659,6 +715,7 @@ def eval_tr_workload(
     return _pack_result(
         "Triton", wid, name, shape_str, flops,
         nat_best[0], nat_best[1],
+        pf_best[0], pf_best[1],
         lo_np_best[0], lo_np_best[1],
         bl_np_best[0], bl_np_best[1],
         jnt.t_call_ms, jnt_cfg, jnt_meta, jnt.max_err, time.perf_counter() - t0,
@@ -1062,27 +1119,29 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     # Final Summary Print
-    print("\n" + "#" * 136, flush=True)
-    print(f"{'Backend':<8} | {'Workload':<24} | {'Shape':<20} | {'Native ms':>9} | {'Lay+NP ms':>9} | {'Joint ms':>9} | {'vsNat':>6} | {'vsLayNP':>7} | {'vsBLNP':>6}", flush=True)
-    print("-" * 136, flush=True)
+    print("\n" + "#" * 150, flush=True)
+    print(f"{'Backend':<8} | {'Workload':<24} | {'Shape':<20} | {'Native ms':>9} | {'Pipe1st':>9} | {'Lay+NP ms':>9} | {'Joint ms':>9} | {'vsNat':>6} | {'vsPF':>6} | {'vsLayNP':>7}", flush=True)
+    print("-" * 150, flush=True)
     for b_filter in ("TileLang", "Triton", None):
         sub = [r for r in results if (b_filter is None or r["backend"] == b_filter)]
         if not sub:
             continue
         if b_filter is not None:
             for r in sub:
+                pf_v = r.get("pipefirst_ms", r["native_ms"])
+                sp_pf = r.get("speedup_vs_pipefirst", r["speedup_vs_native"])
                 print(
                     f"{r['backend']:<8} | {r['name']:<24} | {r['shape']:<20} | "
-                    f"{r['native_ms']:9.4f} | {r['layonly_natpipe_ms']:9.4f} | {r['joint_ms']:9.4f} | "
-                    f"{r['speedup_vs_native']:5.2f}x | {r['speedup_vs_layonly_natpipe']:6.2f}x | {r['speedup_vs_bestlay_natpipe']:5.2f}x",
+                    f"{r['native_ms']:9.4f} | {pf_v:9.4f} | {r['layonly_natpipe_ms']:9.4f} | {r['joint_ms']:9.4f} | "
+                    f"{r['speedup_vs_native']:5.2f}x | {sp_pf:5.2f}x | {r['speedup_vs_layonly_natpipe']:6.2f}x",
                     flush=True,
                 )
         gm_nat = math.exp(sum(math.log(r["speedup_vs_native"]) for r in sub) / len(sub))
+        gm_pf = math.exp(sum(math.log(r.get("speedup_vs_pipefirst", r["speedup_vs_native"])) for r in sub) / len(sub))
         gm_lo = math.exp(sum(math.log(r["speedup_vs_layonly_natpipe"]) for r in sub) / len(sub))
-        gm_bl = math.exp(sum(math.log(r["speedup_vs_bestlay_natpipe"]) for r in sub) / len(sub))
         lbl = f"GEOMEAN ({b_filter or 'ALL'}, n={len(sub)})"
-        print(f"{lbl:<58} | {'':>9} | {'':>9} | {'':>9} | {gm_nat:5.2f}x | {gm_lo:6.2f}x | {gm_bl:5.2f}x", flush=True)
-        print("-" * 136, flush=True)
+        print(f"{lbl:<58} | {'':>9} | {'':>9} | {'':>9} | {'':>9} | {gm_nat:5.2f}x | {gm_pf:5.2f}x | {gm_lo:6.2f}x", flush=True)
+        print("-" * 150, flush=True)
     if not args.smoke:
         print(f"Saved unified A100 evaluation JSON -> {args.save_json}", flush=True)
 
