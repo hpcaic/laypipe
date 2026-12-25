@@ -431,6 +431,7 @@ def test_h100_gluon_subk_marlin_gf2_and_knapsack_1g_mla():
     assert "for _ks in gl.static_range(2):" in art_m.gluon_source
     assert ".slice(_ks * 64, 64" in art_m.gluon_source
     assert "_reinterpret(" in art_m.gluon_source
+    assert "is_async=True" not in art_m.gluon_source
     Y.zero_()
     art_m.kernel(dx, dw, S, dy, K)
     torch.cuda.synchronize()
@@ -496,3 +497,57 @@ def test_propagate_async_wgmma_partial_drain_retains_newest():
     assert {"W0", "W1", "X_s"}.issubset(prop[2].reads)
     assert {"W1", "W2", "X_s"}.issubset(prop[4].reads)
     assert "C_f" in prop[4].writes
+
+
+@pytest.mark.skipif(not _is_h100(), reason="Requires Hopper H100 GPU")
+def test_triton_rs_wgmma_sync_no_war_race():
+    """Regression: RS-WGMMA (`a_is_smem=False`) must never emit `is_async=True` across loop back-edges or Sub-K."""
+    from tests.test_triton_gluon_lowering import _marlin_w8a16_jit
+    from triton.tools.tensor_descriptor import TensorDescriptor
+    from laypipe.backends.triton import extract_graph, lower_and_compile
+
+    torch.manual_seed(0)
+    M, N, K = 512, 512, 512
+    BM, BN, BK = 128, 128, 64
+    X = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.1
+    Wq = (torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    S = torch.rand(N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Y = torch.empty(M, N, device="cuda", dtype=torch.float16)
+    ref = (X.float() @ (Wq.float() * S.float()[None, :])).half()
+
+    dx = TensorDescriptor.from_tensor(X, [BM, BK])
+    dw = TensorDescriptor.from_tensor(Wq, [BK, BN])
+    dy = TensorDescriptor.from_tensor(Y, [BM, BN])
+    ce = {"BM": BM, "BN": BN, "BK": BK}
+    grid = (M // BM, N // BN)
+
+    g = extract_graph(_marlin_w8a16_jit, (dx, dw, S, dy, K), ce, static_weights=("wq_desc", "s_ptr"), arch=H100_SPEC, grid=grid, num_warps=8)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+    lp = next(
+        p for p in plans
+        if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites)
+        and any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())
+    )
+
+    for pp in (
+        PipelinePlan(num_stages=3, num_warps=8, warp_specialize=True),
+        PipelinePlan(num_stages=2, num_warps=8, warp_specialize=False, per_buf_last_use_prefetch=True),
+    ):
+        art = lower_and_compile(
+            _marlin_w8a16_jit,
+            JointPlan({"BM": BM, "BN": BN, "BK": BK}, lp, pp),
+            sample_args=(dx, dw, S, dy, K),
+            constexprs=ce,
+            graph=g,
+            static_weights=("wq_desc", "s_ptr"),
+            arch=H100_SPEC,
+            grid=grid,
+        )
+        assert "is_async=True" not in art.gluon_source, f"RS-WGMMA emitted unsafe is_async=True for {pp}"
+        pre = {k: rfn(Wq) for k, rfn in art.repack_fns.items()}
+        launch = art.prepare_launch(dx, dw, S, dy, K, grid=grid, prepacked=pre)
+        for _ in range(30):
+            Y.zero_()
+            launch()
+            torch.cuda.synchronize()
+            assert (Y - ref).abs().max().item() < 2e-2

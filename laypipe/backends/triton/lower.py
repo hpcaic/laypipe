@@ -686,14 +686,22 @@ def _analyze_wgmmas(
     if arch.mma_isa != "wgmma":
         return wgmmas
 
-    # Race-free `can_be_async` classification (sync QK, async PV/GEMM)
+    # Race-free `can_be_async` classification (SS-WGMMA only: sync QK, async SS PV/GEMM).
+    # Hopper PTX ISA: RS-WGMMA (`a_is_smem=False`) reads register operand A asynchronously,
+    # whereas `warpgroup_mma_wait(..., deps=(acc,))` only pins the accumulator and not operand A.
+    # Allowing `num_outstanding >= 1` across a loop back-edge on RS-WGMMA lets LLVM/ptxas reuse
+    # operand A's registers in iter k+1 while iter k's WGMMA is still reading them (WAR race).
     sync_pos: list[int] = []
     for wid, wi in wgmmas.items():
         has_inloop_cons = any(
             (not oe.is_loop_carried) and graph.nodes[oe.dst_op].loop_id == loop_id
             for oe in graph.out_edges(wid)
         )
-        wi.can_be_async = (not has_inloop_cons) and any(oe.is_loop_carried for oe in graph.out_edges(wid))
+        wi.can_be_async = (
+            wi.a_is_smem
+            and (not has_inloop_cons)
+            and any(oe.is_loop_carried for oe in graph.out_edges(wid))
+        )
         if not wi.can_be_async:
             sync_pos.append(topo_pos[wid])
     earliest_sync = min(sync_pos) if sync_pos else 10**9
@@ -1799,9 +1807,10 @@ def _emit_inloop_compute_body(
                 p_k_phys = (1 if need_perm_p else 0) if side == "a" else (0 if need_perm_p else 1)
                 b_sl = f"{p_desc}.slice(_ks * {sub_k}, {sub_k}, dim={p_k_phys})"
                 b_sub = f"{b_sl}.permute((1, 0))" if need_perm_p else b_sl
-                lines.append(f"{si}{acc_w} = hopper.warpgroup_mma({chain_sub}, {b_sub}, {acc_w}, is_async=True)")
-                out_v = f"_v{n.id}"
-                lines.append(f"{indent}{out_v} = hopper.warpgroup_mma_wait(num_outstanding=0, deps=({acc_w},))")
+                # `chain_sub` is a register operand (RS-WGMMA): keep synchronous per sub-K slice
+                # so LLVM/ptxas cannot clobber `_ks` operand registers with `_ks+1` values.
+                lines.append(f"{si}{acc_w} = hopper.warpgroup_mma({chain_sub}, {b_sub}, {acc_w}, is_async=False)")
+                out_v = acc_w
 
             for clid in chain_load_ids:
                 _maybe_early_release(clid)
