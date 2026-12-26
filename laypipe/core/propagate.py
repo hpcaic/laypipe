@@ -282,11 +282,11 @@ def emit_load_mechanisms(
     tbytes = _tile_bytes(load_node.shape, load_node.elem_bits)
     ideal_sec = _ideal_32b_sectors(load_node.shape, load_node.elem_bits)
     hb = load_node.hbm_boundary
-    can_f2 = True if hb is None else hb.can_tile_g2s_tma()
+    can_f2 = (len(load_node.shape) >= 2) and (True if hb is None else hb.can_tile_g2s_tma())
 
     # Pull both layouts into load_node's own pre-view coordinate space!
-    L_s_ld = apply_view_backward(L_s_dst, edge.view_matrix)
-    L_d_ld = apply_view_backward(L_d_dst, edge.view_matrix)
+    L_s_ld = apply_view_backward(L_s_dst, edge.view_matrix, edge.view_perm)
+    L_d_ld = apply_view_backward(L_d_dst, edge.view_matrix, edge.view_perm)
     smem_bits = L_s_ld.M.n_rows
     vec_bits = _hbm_vec_logic_bits(load_node)
 
@@ -451,12 +451,25 @@ def emit_load_mechanisms(
             [_smem_read_port_phi(L_d_ld, smem_bits)], smem_bits, load_node.elem_bits,
             tma_restricted=arch.supports_tma, access_bytes=16,
         )
+        # F0 bilateral-vectorized 2D micro-tile `(vec_out_elems, vec_in_elems)`:
+        # 128-bit contiguous write along transposed axis (also spans 16-token paired_k in V_reg)
+        # x 32-bit contiguous read along source axis (enables ldmatrix + prmt.b32 + st.shared.v4, 0 scalar b8!).
+        eb = max(1, int(load_node.elem_bits))
+        vec_out = max(1, 128 // eb)
+        vec_in = max(1, 32 // eb)
+        if len(load_node.shape) >= 2:
+            vec_out = min(vec_out, int(load_node.shape[0]))
+            vec_in = min(vec_in, int(load_node.shape[1]))
+        dst_n = graph.nodes[edge.dst_op]
+        m_indep = (dst_n.kind in ("wgmma", "mma") and edge.dst_port == "rhs")
         c_new = CarrierContract(
             edge_id=edge.id, scope="shared", loop_id=lid, loop_depth=depth, phase=phase,
             smem_map=eye_f2(smem_bits), swizzle=sw, tile_bytes=tbytes, extra_smem_bytes=tbytes,
             can_async_copy=True, last_use_op=edge.dst_op, early_release=False,
             gmem_sectors_32b=ideal_sec, bar_ops=1, bank_conflict_way=bc,
             call_action="mech3_smem_transpose_new_buf",
+            transpose_microtile=(vec_out, vec_in),
+            is_m_independent_bridge=m_indep,
         )
         plans.append(_build_single_plan(graph, "mech3_smem_new_buf", edge, c_new, L_d_dst, fp_steps))
 
@@ -963,7 +976,7 @@ def _combine_fork_shared_swizzle(
         if c is not None and c.scope == "shared" and c.extra_smem_bytes == 0:
             shared_eids.append(oe.id)
             lay = merged.mutated_layouts.get(oe.id, r0)
-            read_ports.append(_smem_read_port_phi(apply_view_backward(lay, oe.view_matrix), smem_bits))
+            read_ports.append(_smem_read_port_phi(apply_view_backward(lay, oe.view_matrix, oe.view_perm), smem_bits))
     if len(read_ports) < 2:
         return merged
 
@@ -991,7 +1004,7 @@ def solve_conflict(
     if conflict.kind == "fwd_bwd":
         assert conflict.edge_id is not None
         e = graph.edges[conflict.edge_id]
-        l_s = conflict.L_src or (apply_view_forward(fwd[e.id], e.view_matrix) if e.id in fwd else bwd[e.id])
+        l_s = conflict.L_src or (apply_view_forward(fwd[e.id], e.view_matrix, e.view_perm) if e.id in fwd else bwd[e.id])
         l_d = conflict.L_dst or bwd.get(e.id, l_s)
         return propagate_edge(
             graph, e.id, l_s, l_d, frozenset({"up", "down"}), fwd, bwd, arch, max_depth=max_depth
@@ -1007,8 +1020,8 @@ def solve_conflict(
             dual_lists: list[list[CandidatePlan]] = []
             for eid, l_cons, _ in conflict.consumer_edges:
                 e_out = graph.edges[eid]
-                l_s_e = apply_view_forward(conflict.L_fwd, e_out.view_matrix) if conflict.L_fwd else l_cons
-                l_d_e = apply_view_forward(l_cons, e_out.view_matrix) if l_cons else l_s_e
+                l_s_e = apply_view_forward(conflict.L_fwd, e_out.view_matrix, e_out.view_perm) if conflict.L_fwd else l_cons
+                l_d_e = apply_view_forward(l_cons, e_out.view_matrix, e_out.view_perm) if l_cons else l_s_e
                 sub = emit_load_mechanisms(graph, node, e_out, l_s_e, l_d_e, (), arch)
                 if sub:
                     dual_lists.append(sub[:4])
@@ -1053,14 +1066,14 @@ def solve_conflict(
             #    mismatched consumers propagate ONLY "down" with src_scope=s0!
             for eid, l_cons_pulled, cons_scopes in conflict.consumer_edges:
                 e_out = graph.edges[eid]
-                r0_v = apply_view_forward(r0, e_out.view_matrix)
-                l_cons_v = apply_view_forward(l_cons_pulled, e_out.view_matrix) if l_cons_pulled is not None else r0_v
+                r0_v = apply_view_forward(r0, e_out.view_matrix, e_out.view_perm)
+                l_cons_v = apply_view_forward(l_cons_pulled, e_out.view_matrix, e_out.view_perm) if l_cons_pulled is not None else r0_v
                 if (l_cons_pulled is None or _is_zero_cost_reg_rename(r0, l_cons_pulled)) and (s0 in cons_scopes):
                     if node.kind == "load" and conflict.L_fwd is not None and r0 != conflict.L_fwd:
                         # Upstream load needs Prepack / Law 2 to produce r0!
                         sub = emit_load_mechanisms(
                             graph, node, e_out,
-                            apply_view_forward(conflict.L_fwd, e_out.view_matrix), r0_v, (), arch,
+                            apply_view_forward(conflict.L_fwd, e_out.view_matrix, e_out.view_perm), r0_v, (), arch,
                             target_scope=s0,
                         )
                         if not sub:

@@ -236,6 +236,59 @@ def _has_mask_or_guard(stmt: Any) -> bool:
     return found
 
 
+def _detect_tir_causal_mask(expr: Any, dst_name: str, loop_vars: list[str], cur_temporal_var: str | None) -> dict[str, Any] | None:
+    """Detect causal mask `T.if_then_else(q_off + i >= k * BK + j, acc_s[i, j] (* scale), -1e9)` inside a 2D Parallel loop."""
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import post_order_visit
+
+    if len(loop_vars) != 2 or not cur_temporal_var:
+        return None
+    cond, t_val, f_val = None, None, None
+    if isinstance(expr, tirx.Call) and str(expr.op.name) == "tirx.if_then_else" and len(expr.args) == 3:
+        cond, t_val, f_val = expr.args[0], expr.args[1], expr.args[2]
+    elif isinstance(expr, tirx.Select):
+        cond, t_val, f_val = expr.condition, expr.true_value, expr.false_value
+    if cond is None:
+        return None
+
+    def _reads_dst(e: Any) -> bool:
+        found = [False]
+        post_order_visit(e, lambda n: found.__setitem__(0, True) if (isinstance(n, tirx.BufferLoad) and str(n.buffer.name) == dst_name) else None)
+        return found[0]
+
+    t_is_self = _reads_dst(t_val)
+    f_is_self = _reads_dst(f_val)
+    if t_is_self and isinstance(f_val, (tirx.FloatImm, tirx.IntImm)):
+        mask_val = float(f_val.value)
+        invert = False
+    elif f_is_self and isinstance(t_val, (tirx.FloatImm, tirx.IntImm)):
+        mask_val = float(t_val.value)
+        invert = True
+    else:
+        return None
+
+    cmp_map = {tirx.GE: ">=", tirx.GT: ">", tirx.LE: "<=", tirx.LT: "<"}
+    cmp_op = cmp_map.get(type(cond))
+    if cmp_op is None:
+        return None
+    lv0, lv1 = loop_vars[0], loop_vars[1]
+    a_vars = _collect_vars_in_expr(cond.a)
+    b_vars = _collect_vars_in_expr(cond.b)
+    inv_lr = {">=": "<=", "<=": ">=", ">": "<", "<": ">"}
+    neg_cmp = {">=": "<", "<": ">=", ">": "<=", "<=": ">"}
+    if (lv0 in a_vars and lv1 not in a_vars) and (lv1 in b_vars and cur_temporal_var in b_vars):
+        pass
+    elif (lv0 in b_vars and lv1 not in b_vars) and (lv1 in a_vars and cur_temporal_var in a_vars):
+        cmp_op = inv_lr[cmp_op]
+    else:
+        return None
+    if invert:
+        cmp_op = neg_cmp[cmp_op]
+    if cmp_op not in (">=", ">"):
+        return None
+    return {"cmp": cmp_op, "mask_val": mask_val, "k_var": cur_temporal_var}
+
+
 # ---------------------------------------------------------------------------
 # 3. Pre-scan inside a temporal loop to discover true loop-carried buffers
 # ---------------------------------------------------------------------------
@@ -710,9 +763,12 @@ def extract_tilelang_graph(
     def _emit_parallel_block(stmt: Any) -> None:
         """Collapse a nested T.parallel(...) tile loop into clean elem (+ implicit broadcast) nodes."""
         loop_vars: list[str] = []
+        loop_extents: dict[str, int] = {}
         cur = stmt
         while isinstance(cur, tirx.For) and int(cur.kind) == int(tirx.ForKind.PARALLEL):
-            loop_vars.append(str(cur.loop_var.name))
+            lv_name = str(cur.loop_var.name)
+            loop_vars.append(lv_name)
+            loop_extents[lv_name] = _as_int(cur.extent, 1) or 1
             cur = cur.body
 
         stores: list[Any] = []
@@ -746,33 +802,59 @@ def extract_tilelang_graph(
                 rb = buffers.get(rname)
                 if rb is None:
                     continue
+                eff_shape = rb.shape
+                eff_kept_axes: list[int] | None = None
                 if rname not in writer_of:
                     if not rb.is_global:
                         continue
-                    bit_strides = build_hbm_bit_strides(rb.shape, rb.strides, rb.elem_bits)
+                    # Infer active tile slice shape & strides from which parallel loop vars appear in `ridx`
+                    # (handles 0D scalar `Sb[k, bx]`, 1D group/row scale `S[(k*BK)//G, bx*BN+j]` / `Sa[by*BM+i, k]`, and 2D direct loads).
+                    act_shape: list[int] = []
+                    act_strides: list[int] = []
+                    kept_g: list[int] = []
+                    for dim_i, r_expr in enumerate(ridx):
+                        rvars = _collect_vars_in_expr(r_expr)
+                        matched = [ax for ax, dv in enumerate(dst_var_order) if dv in rvars]
+                        if matched:
+                            ax_m = matched[0]
+                            kept_g.append(ax_m)
+                            act_shape.append(loop_extents.get(dst_var_order[ax_m], db.shape[ax_m] if ax_m < len(db.shape) else 1))
+                            act_strides.append(rb.strides[dim_i] if dim_i < len(rb.strides) else 1)
+                    eff_shape = tuple(act_shape)
+                    eff_strides = tuple(act_strides)
+                    eff_kept_axes = kept_g
+                    bit_strides = build_hbm_bit_strides(eff_shape, eff_strides, rb.elem_bits) if eff_shape else ()
                     mut = "static_weight" if rb.name in static_set else "dynamic"
                     hb = HbmBoundary(
                         tensor_name=rb.name, dtype=rb.dtype, elem_bits=rb.elem_bits,
-                        base_bytes=0, bit_strides=bit_strides, valid_shape=rb.shape,
+                        base_bytes=0, bit_strides=bit_strides, valid_shape=eff_shape,
                         mutability=mut, has_mask=under_guard,
                     )
                     ld = add_node(
                         "load", f"load_direct_{rb.name}",
-                        shape=rb.shape, dtype=rb.dtype, elem_bits=rb.elem_bits,
-                        free_axes=tuple(range(len(rb.shape))), hbm_boundary=hb,
-                        attrs={"direct_global": True, "elem_strides": rb.strides},
+                        shape=eff_shape, dtype=rb.dtype, elem_bits=rb.elem_bits,
+                        free_axes=tuple(range(len(eff_shape))), hbm_boundary=hb,
+                        attrs={"direct_global": True, "elem_strides": eff_strides, "is_scalar": (len(eff_shape) == 0)},
                     )
                     src_nid = ld.id
                 else:
                     src_nid = writer_of[rname]
 
-                if len(rb.shape) < len(db.shape):
-                    kept_axes: list[int] = []
-                    for r_expr in ridx:
-                        rvars = _collect_vars_in_expr(r_expr)
-                        matched = [ax for ax, dv in enumerate(dst_var_order) if dv in rvars]
-                        if matched:
-                            kept_axes.append(matched[0])
+                if len(eff_shape) == 0 and len(db.shape) > 0:
+                    # 0D scalar global load feeds `elem` directly (no broadcast node needed)
+                    pending_inputs.append((src_nid, eff_shape, rb.dtype, rb.elem_bits, None, rname))
+                    continue
+
+                if len(eff_shape) < len(db.shape):
+                    if eff_kept_axes is not None:
+                        kept_axes = eff_kept_axes
+                    else:
+                        kept_axes = []
+                        for r_expr in ridx:
+                            rvars = _collect_vars_in_expr(r_expr)
+                            matched = [ax for ax, dv in enumerate(dst_var_order) if dv in rvars]
+                            if matched:
+                                kept_axes.append(matched[0])
                     bcast_node = add_node(
                         "broadcast",
                         f"bcast_{rname}_to_{dst_name}",
@@ -780,11 +862,11 @@ def extract_tilelang_graph(
                         dtype=rb.dtype,
                         elem_bits=rb.elem_bits,
                         free_axes=tuple(kept_axes),
-                        attrs={"src_shape": rb.shape, "kept_axes": tuple(kept_axes)},
+                        attrs={"src_shape": eff_shape, "kept_axes": tuple(kept_axes)},
                     )
                     add_edge(
                         src_nid, bcast_node.id, "in",
-                        shape=rb.shape, dtype=rb.dtype, elem_bits=rb.elem_bits,
+                        shape=eff_shape, dtype=rb.dtype, elem_bits=rb.elem_bits,
                         buffer_name=rname,
                     )
                     pending_inputs.append((bcast_node.id, db.shape, rb.dtype, rb.elem_bits, None, f"{rname}_bcast"))
@@ -795,16 +877,28 @@ def extract_tilelang_graph(
                     r_var_names = [str(x) for x in ridx]
                     if set(r_var_names) == set(dst_var_order) and r_var_names != dst_var_order:
                         view_perm = tuple(r_var_names.index(dv) for dv in dst_var_order)
-                pending_inputs.append((src_nid, rb.shape, rb.dtype, rb.elem_bits, view_perm, rname))
+                pending_inputs.append((src_nid, eff_shape, rb.dtype, rb.elem_bits, view_perm, rname))
 
+            cur_t_var = loops[cur_loop_id()].var_name if cur_loop_id() is not None else None
+            cm_info = _detect_tir_causal_mask(st.value, dst_name, loop_vars, cur_t_var)
+            e_attrs: dict[str, Any] = {"dst_buffer": dst_name, "loop_vars": tuple(loop_vars)}
+            if cm_info is not None:
+                e_attrs["causal_mask"] = cm_info
+            is_pure_cast = (
+                len(pending_inputs) == 1
+                and isinstance(st.value, tirx.Cast)
+                and isinstance(st.value.value, tirx.BufferLoad)
+                and pending_inputs[0][3] != db.elem_bits
+            )
+            node_kind = "cast" if is_pure_cast else "elem"
             elem_node = add_node(
-                "elem",
-                f"elem_{dst_name}",
+                node_kind,
+                f"{node_kind}_{dst_name}",
                 shape=db.shape,
                 dtype=db.dtype,
                 elem_bits=db.elem_bits,
                 free_axes=tuple(range(len(db.shape))),
-                attrs={"dst_buffer": dst_name, "loop_vars": tuple(loop_vars)},
+                attrs=e_attrs,
             )
             for src_nid, s_shape, s_dt, s_bits, vp, bname in pending_inputs:
                 add_edge(

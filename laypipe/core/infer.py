@@ -410,6 +410,10 @@ def make_128b_coalesced_layout(
 
     # Order logical bits starting from physically contiguous axis (default innermost dim = ndim - 1)
     ndim = len(atom_shape)
+    if ndim == 0:
+        return _build_layout_from_bit_assignment(
+            0, [], [], [-1] * n_lane, [-1] * n_warp, repeat=()
+        )
     c_ax = (ndim - 1) if contiguous_axis is None else (contiguous_axis % max(1, ndim))
     axis_order = [c_ax] + [ax for ax in range(ndim - 1, -1, -1) if ax != c_ax]
     ordered_bits: list[int] = []
@@ -734,7 +738,8 @@ def _contiguous_axis_from_node(node: Node, shape: tuple[int, ...] | None = None)
         best_stride = 1 << 60
         for ax in range(ndim - 1, -1, -1):
             d = sh[ax]
-            nb = (d - 1).bit_length() if d > 1 else 0
+            atom_d = d & -d if d > 0 else 1
+            nb = ((atom_d.bit_length() - 1) if (atom_d == d or atom_d >= 8) else (d - 1).bit_length()) if d > 1 else 0
             if nb > 0 and cur < len(bs):
                 ax_min = min((s for s in bs[cur:cur + nb] if s > 0), default=1 << 60)
                 if ax_min < best_stride:
@@ -765,38 +770,49 @@ def infer_conflicts(
     n_warp = _cta_warp_bits(graph, arch)
     fwd: dict[int, Layout] = {}
     bwd: dict[int, Layout] = {}
-    # Broadcast outputs carry (src_layout, kept_axes) so multi-input elem merges broadcast cleanly!
-    bcast_fwd_info: dict[int, tuple[Layout, tuple[int, ...]]] = {}
+    # Broadcast outputs carry (src_layout, kept_axes, is_hard) so multi-input elem merges broadcast cleanly!
+    bcast_fwd_info: dict[int, tuple[Layout, tuple[int, ...], bool]] = {}
+    hard_fwd_edges: set[int] = set()
     join_stops: dict[int, list[tuple[int, Layout]]] = {}
     fork_stops: dict[int, list[tuple[int, Layout]]] = {}
 
     topo = graph.topo_order()
 
-    def _merge_fwd_inputs(node: Node) -> tuple[Layout | None, list[tuple[int, Layout]]]:
+    def _merge_fwd_inputs(node: Node) -> tuple[Layout | None, list[tuple[int, Layout]], bool]:
         """Merge incoming fwd layouts at elem/cast/phi (respecting broadcast kept_axes)."""
         full_mapped: list[tuple[int, Layout]] = []
-        bcast_mapped: list[tuple[int, Layout, tuple[int, ...]]] = []
+        bcast_mapped: list[tuple[int, Layout, tuple[int, ...], bool]] = []
+        any_hard = False
         for e in graph.in_edges(node.id):
             if e.id in bcast_fwd_info:
-                src_l, kept = bcast_fwd_info[e.id]
-                bcast_mapped.append((e.id, src_l, kept))
+                src_l, kept, is_hard = bcast_fwd_info[e.id]
+                bcast_mapped.append((e.id, src_l, kept, is_hard))
+                any_hard = any_hard or is_hard
             elif e.id in fwd:
-                lay = apply_view_forward(fwd[e.id], e.view_matrix)
+                if len(e.shape) == 0 and len(node.shape) > 0:
+                    continue
+                lay = apply_view_forward(fwd[e.id], e.view_matrix, e.view_perm)
                 if node.kind == "cast":
                     lay = repack_cast_layout(lay, node.elem_bits)
                 full_mapped.append((e.id, lay))
+                if e.id in hard_fwd_edges:
+                    any_hard = True
 
         if not full_mapped:
-            return None, []
+            return None, [], False
         uniq = {lay for _, lay in full_mapped}
         if len(uniq) >= 2:
-            return None, full_mapped
+            return None, full_mapped, any_hard
         cand = next(iter(uniq))
+        cand_is_hard = any(eid in hard_fwd_edges for eid, _ in full_mapped)
         # Verify every broadcast operand agrees with `cand` on its `kept_axes`!
-        for eid, b_lay, kept in bcast_mapped:
-            if not _layouts_agree_with_broadcast(cand, node.shape, b_lay, kept):
-                return None, full_mapped + [(eid, b_lay)]
-        return cand, full_mapped
+        # Soft 1D load broadcasts (is_hard=False, e.g. per-row/per-col quantization scales) conform to
+        # a hard MMA accumulator `cand` (`cand_is_hard=True`) without blocking hard propagation through loops,
+        # while soft-vs-soft load disagreements still form a clean join_stop so downstream MMA governs them.
+        for eid, b_lay, kept, is_hard in bcast_mapped:
+            if (is_hard or not cand_is_hard) and not _layouts_agree_with_broadcast(cand, node.shape, b_lay, kept):
+                return None, full_mapped + [(eid, b_lay)], any_hard
+        return cand, full_mapped, any_hard
 
     # --- Pass 1 (Forward): seed Load / MMA acc / Reduce proj; propagate iff |S_fwd| == 1 ---
     def _forward_sweep(only_in_loop: bool = False) -> None:
@@ -816,29 +832,38 @@ def infer_conflicts(
                     seed = get_hardware_port_layout(node, "acc", node.shape, node.elem_bits, arch, n_warp)
                     for e in graph.out_edges(node.id):
                         fwd[e.id] = seed
+                        hard_fwd_edges.add(e.id)
             elif node.kind == "reduce":
                 in_es = graph.in_edges(node.id)
                 if in_es and in_es[0].id in fwd:
                     in_e = in_es[0]
-                    in_lay = apply_view_forward(fwd[in_e.id], in_e.view_matrix)
+                    in_lay = apply_view_forward(fwd[in_e.id], in_e.view_matrix, in_e.view_perm)
                     in_shape = _edge_logical_out_shape(in_e)
                     proj = project_rows_layout(
                         in_lay, in_shape, node.free_axes, dst_elem_bits=node.elem_bits
                     )
+                    is_h = in_e.id in hard_fwd_edges
                     for e in graph.out_edges(node.id):
                         fwd[e.id] = proj
+                        if is_h:
+                            hard_fwd_edges.add(e.id)
             elif node.kind == "broadcast":
                 in_es = graph.in_edges(node.id)
                 if in_es and in_es[0].id in fwd:
                     in_e = in_es[0]
-                    src_l = apply_view_forward(fwd[in_e.id], in_e.view_matrix)
+                    src_l = apply_view_forward(fwd[in_e.id], in_e.view_matrix, in_e.view_perm)
+                    is_h = in_e.id in hard_fwd_edges
                     for e in graph.out_edges(node.id):
-                        bcast_fwd_info[e.id] = (src_l, node.free_axes)
+                        bcast_fwd_info[e.id] = (src_l, node.free_axes, is_h)
+                        if is_h:
+                            hard_fwd_edges.add(e.id)
             elif node.kind in ("elem", "cast", "phi"):
-                merged, mapped = _merge_fwd_inputs(node)
+                merged, mapped, is_h = _merge_fwd_inputs(node)
                 if merged is not None:
                     for e in graph.out_edges(node.id):
                         fwd[e.id] = merged
+                        if is_h:
+                            hard_fwd_edges.add(e.id)
                 elif len(mapped) >= 2:
                     join_stops[node.id] = mapped
 
@@ -869,7 +894,7 @@ def infer_conflicts(
             for e in graph.out_edges(node.id):
                 if e.id not in bwd:
                     continue
-                pulled = apply_view_backward(bwd[e.id], e.view_matrix)
+                pulled = apply_view_backward(bwd[e.id], e.view_matrix, e.view_perm)
                 if node.kind == "cast":
                     in_es = graph.in_edges(node.id)
                     if in_es:
@@ -882,6 +907,8 @@ def infer_conflicts(
             elif len(uniq) == 1 and node.kind in ("elem", "cast", "phi"):
                 lay = next(iter(uniq))
                 for e in graph.in_edges(node.id):
+                    if len(e.shape) == 0 and len(node.shape) > 0:
+                        continue
                     if only_in_loop:
                         bwd.setdefault(e.id, lay)
                     else:
@@ -917,7 +944,7 @@ def infer_conflicts(
         for e in oe:
             dsc = _port_scopes(arch, graph.nodes[e.dst_op].kind, e.dst_port)
             total_sc = total_sc & dsc
-            pulled = apply_view_backward(bwd[e.id], e.view_matrix) if e.id in bwd else None
+            pulled = apply_view_backward(bwd[e.id], e.view_matrix, e.view_perm) if e.id in bwd else None
             cons_entries.append((e.id, pulled, dsc))
             claimed_edges.add(e.id)
         l_fwd = fwd.get(oe[0].id) if oe else None
@@ -966,7 +993,7 @@ def infer_conflicts(
         for e in ie:
             ssc = _port_scopes(arch, graph.nodes[e.src_op].kind, "out")
             total_sc = total_sc & ssc
-            pushed = apply_view_forward(fwd[e.id], e.view_matrix) if e.id in fwd else None
+            pushed = apply_view_forward(fwd[e.id], e.view_matrix, e.view_perm) if e.id in fwd else None
             prod_entries.append((e.id, pushed, ssc))
             claimed_edges.add(e.id)
         conflicts.append(
@@ -993,13 +1020,13 @@ def infer_conflicts(
         scope_bad = len(src_sc & dst_sc) == 0
 
         geom_bad = False
-        l_s = apply_view_forward(fwd[eid], e.view_matrix) if eid in fwd else None
+        l_s = apply_view_forward(fwd[eid], e.view_matrix, e.view_perm) if eid in fwd else None
         l_d = bwd.get(eid)
         if l_s is not None and l_d is not None:
             geom_bad = (l_s != l_d)
         elif eid in bcast_fwd_info and l_d is not None:
             # Broadcast edge vs downstream bwd: conflict iff kept_axes disagree!
-            b_src_l, kept = bcast_fwd_info[eid]
+            b_src_l, kept, _ = bcast_fwd_info[eid]
             geom_bad = not _layouts_agree_with_broadcast(l_d, dst_n.shape, b_src_l, kept)
             l_s = b_src_l
 

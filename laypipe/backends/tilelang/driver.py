@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
@@ -248,6 +249,7 @@ def _extract_tilelang_ledger(
 
 
 _IR_COMPILE_CACHE: dict[tuple[str, str, str, tuple[tuple[str, Any], ...], bool], tuple[Any, str, PtxasLedger]] = {}
+_IR_COMPILE_CACHE_LOCK = threading.Lock()
 
 
 def lower_and_compile(
@@ -268,12 +270,16 @@ def lower_and_compile(
     import tilelang
 
     spec = arch or detect_arch_spec()
+    host_spec = detect_arch_spec()
     cfg = dict(pass_configs or {})
     ws_disabled = (
         bool(cfg.get("tl.disable_warp_specialized", False))
         or (not plan.pipeline.warp_specialize and plan.pipeline.num_groups == 1)
     )
-    use_frag_lock = ws_disabled if lock_fragments is None else bool(lock_fragments)
+    # Only lock ISA-specific Fragment layouts when target `spec` matches the host GPU's MMA ISA
+    # (prevents cross-testing `A100_SPEC` on an H100 host from locking `mma.sync` 2x2 onto `wgmma` 4x1!).
+    same_mma_isa = (spec.mma_isa == host_spec.mma_isa)
+    use_frag_lock = (ws_disabled and same_mma_isa) if lock_fragments is None else bool(lock_fragments)
 
     # Step 1: Apply automatic TileLang TIR layout lowering (native_equivalent keeps original layout untouched)
     target_func = prim_func
@@ -292,22 +298,30 @@ def lower_and_compile(
         )
 
     # Step 2: Apply fine-grained PipelinePlan lowering (1-Group tl_pipeline_stage/order OR 2-Group T.WSSchedule)
+    from laypipe.backends.tilelang.lower import _tir_dtype_bits
+
+    has_subbyte_global = any(
+        _tir_dtype_bits(str(b.dtype)) < 8 for b in target_func.buffer_map.values()
+    )
     has_g2r = has_inloop_global_to_frag_copy(target_func)
     eff_pipe = plan.pipeline
-    if (has_g2r or not spec.supports_ws) and eff_pipe.warp_specialize:
+    if (has_g2r or has_subbyte_global or not spec.supports_ws) and eff_pipe.warp_specialize:
         eff_pipe = replace(
             eff_pipe,
             sync_edges=(),
             warp_specialize=False,
             num_consumer_groups=1,
             ping_pong=False,
+            cross_iter_compute_overlap=False,
         )
     target_func, used_ws_sched = lower_tilelang_pipeline_plan(
         target_func, eff_pipe, reg_profile=plan.reg_profile, arch=spec
     )
 
     # Step 3: Configure deterministic TileLang pass_configs matching P
-    if has_g2r or not spec.supports_ws:
+    if has_subbyte_global and spec.supports_tma:
+        cfg.setdefault("tl.disable_tma_lower", True)
+    if has_g2r or has_subbyte_global or not spec.supports_ws:
         cfg["tl.disable_warp_specialized"] = True
     elif not eff_pipe.warp_specialize and eff_pipe.num_groups == 1:
         cfg.setdefault("tl.disable_warp_specialized", True)
@@ -319,7 +333,8 @@ def lower_and_compile(
 
     compile_target = spec.backend_target
     cache_key = (spec.name, compile_target, ir_sha, tuple(sorted((str(k), repr(v)) for k, v in cfg.items())), bool(extract_ptx))
-    cached = _IR_COMPILE_CACHE.get(cache_key)
+    with _IR_COMPILE_CACHE_LOCK:
+        cached = _IR_COMPILE_CACHE.get(cache_key)
     if cached is not None:
         compiled, cuda_src, ledger = cached
     else:
@@ -331,7 +346,8 @@ def lower_and_compile(
             except Exception:
                 cuda_src = ""
         ledger = _extract_tilelang_ledger(compiled, cuda_src, spec, extract_ptx=extract_ptx)
-        _IR_COMPILE_CACHE[cache_key] = (compiled, cuda_src, ledger)
+        with _IR_COMPILE_CACHE_LOCK:
+            _IR_COMPILE_CACHE[cache_key] = (compiled, cuda_src, ledger)
     return TileLangCompiledArtifact(
         plan=plan,
         ir_str=ir_str,
@@ -412,6 +428,7 @@ def tune_tilelang_kernel(
     extract_ptx: bool = True,
     bench_warmup: int = 8,
     bench_rep: int = 30,
+    compile_workers: int | None = None,
 ) -> TuneResult:
     """End-to-end LayPipe `ptxas`-First joint tuning directly on a TileLang `@T.prim_func` or kernel factory!
 
@@ -499,6 +516,11 @@ def tune_tilelang_kernel(
         )
         return t_call_ms, t_prep_ms, max_err, True
 
+    eff_workers = (
+        min(4, max(1, os.cpu_count() or 1))
+        if compile_workers is None
+        else max(1, int(compile_workers))
+    )
     return ptxas_guided_tune(
         graph_by_tile,
         compile_fn=_compile_cb,
@@ -510,6 +532,7 @@ def tune_tilelang_kernel(
         per_bucket=per_bucket,
         include_native=include_native,
         include_ws_profiles=include_ws_profiles,
+        compile_workers=eff_workers,
     )
 
 

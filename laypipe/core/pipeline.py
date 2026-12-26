@@ -63,6 +63,7 @@ class SchedBuf:
     early_release: bool
     is_load_buf: bool
     last_use_op: int
+    has_aux_smem_buf: bool = False
 
 
 @dataclass(frozen=True)
@@ -88,8 +89,11 @@ class SchedGraph:
     has_heavy_sfu: bool = False
     sub_k_candidates: tuple[int, ...] = ()
     can_async_wgmma_overlap: bool = False
+    can_cross_iter_compute_overlap: bool = False
+    has_causal_mask: bool = False
     can_split_m_2cons: bool = False
     m_tile_max: int = 0
+    producer_transpose_edges: tuple[int, ...] = ()
 
 
 def _node_is_sfu(node: Any) -> bool:
@@ -212,10 +216,11 @@ def _detect_sub_k_candidates(
                     c = layout_plan.contracts.get(ie.id)
                     sn = graph.nodes[ie.src_op]
                     if sn.kind == "load" and sn.loop_id == n.loop_id:
-                        if c is not None and c.scope != "shared":
-                            chain_ok = False
-                            break
-                        has_inloop_shared_load = True
+                        if len(sn.shape) >= 2:
+                            if c is not None and c.scope != "shared":
+                                chain_ok = False
+                                break
+                            has_inloop_shared_load = True
                     elif sn.loop_id == n.loop_id:
                         stack.append(sn.id)
                 if not chain_ok:
@@ -282,6 +287,175 @@ def _detect_async_wgmma_overlap(
     return False
 
 
+def _detect_cross_iter_compute_overlap(
+    graph: Graph,
+    layout_plan: LayoutPlan,
+    arch: ArchSpec,
+    *,
+    has_heavy_sfu: bool = False,
+) -> bool:
+    """Detect chained 2-stage WGMMA + SFU loops (`GEMM1 -> SFU/Reduce -> GEMM2`) eligible for
+    cross-iteration compute modulo scheduling (`GEMM1[k+1] || SFU[k] || GEMM2[k]` + `wait_wgmma(1)`).
+
+    100% DSL-agnostic across all frontends:
+    - Requires Hopper+ WGMMA WS + heavy intervening SFU/Reduce (`has_heavy_sfu`)
+    - Exactly one Stage-1 non-loop-carried SS-WGMMA (`GEMM1`, e.g. `Q @ K^T`) reading prologue/in-loop
+      async shared loads with NO loop-carried phi inputs and NO Consumer `mech3` scratch bridge on `GEMM1`
+    - Exactly one Stage-2 loop-carried WGMMA (`GEMM2`, e.g. `P @ V`) RAW-dependent on `GEMM1` through
+      intervening SFU/Reduce, reading a disjoint in-loop async shared load set (`K_loads & V_loads == ∅`).
+    """
+    if arch.mma_isa != "wgmma" or not arch.supports_ws or not has_heavy_sfu:
+        return False
+    dual_ops = {
+        int(rw["op_id"]) for rw in layout_plan.rewrites
+        if rw.get("kind") in ("wgmma_bilinear_dual", "gemm_transpose_dual") and "op_id" in rw
+    }
+    if dual_ops:
+        return False
+
+    inloop_gemms = [n for n in graph.nodes.values() if n.kind in ("wgmma", "mma") and n.loop_id is not None]
+    if len(inloop_gemms) != 2:
+        return False
+
+    # Build intra-iteration adjacency and reverse adjacency
+    adj: dict[int, list[int]] = {}
+    radj: dict[int, list[int]] = {}
+    for e in graph.edges.values():
+        if not e.is_loop_carried:
+            adj.setdefault(e.src_op, []).append(e.dst_op)
+            radj.setdefault(e.dst_op, []).append(e.src_op)
+
+    def _reachable(src: int, dst: int) -> bool:
+        seen: set[int] = set()
+        st = [src]
+        while st:
+            u = st.pop()
+            if u == dst:
+                return True
+            if u in seen:
+                continue
+            seen.add(u)
+            st.extend(adj.get(u, ()))
+        return False
+
+    g_a, g_b = inloop_gemms[0], inloop_gemms[1]
+    if _reachable(g_a.id, g_b.id) and not _reachable(g_b.id, g_a.id):
+        g1, g2 = g_a, g_b
+    elif _reachable(g_b.id, g_a.id) and not _reachable(g_a.id, g_b.id):
+        g1, g2 = g_b, g_a
+    else:
+        return False
+
+    # Stage 1 (`g1`) must be non-loop-carried SS-WGMMA reading ONLY prologue or direct async shared loads
+    if any(oe.is_loop_carried for oe in graph.out_edges(g1.id)):
+        return False
+    g1_inloop_loads: set[int] = set()
+    for ie in graph.in_edges(g1.id):
+        if ie.dst_port == "acc":
+            return False
+        src_n = graph.nodes[ie.src_op]
+        c = layout_plan.contracts.get(ie.id)
+        if src_n.kind != "load" or c is None or c.scope != "shared" or "mech3" in c.call_action:
+            return False
+        if src_n.loop_id is not None:
+            if not c.can_async_copy:
+                return False
+            g1_inloop_loads.add(src_n.id)
+    if not g1_inloop_loads:
+        return False
+
+    # Stage 2 (`g2`) must feed a loop-carried accumulator phi (directly or via scaled-add elem)
+    # and read an in-loop shared/prep RHS disjoint from g1
+    g2_feeds_phi = False
+    st_g2 = [g2.id]
+    seen_g2: set[int] = set()
+    while st_g2:
+        u = st_g2.pop()
+        if u in seen_g2:
+            continue
+        seen_g2.add(u)
+        for oe in graph.out_edges(u):
+            if oe.is_loop_carried:
+                g2_feeds_phi = True
+                break
+            if graph.nodes[oe.dst_op].loop_id == g2.loop_id and graph.nodes[oe.dst_op].kind == "elem":
+                st_g2.append(oe.dst_op)
+        if g2_feeds_phi:
+            break
+    if not g2_feeds_phi:
+        return False
+    rhs2 = next((ie for ie in graph.in_edges(g2.id) if ie.dst_port == "rhs"), None)
+    if rhs2 is None:
+        return False
+    c2 = layout_plan.contracts.get(rhs2.id)
+    if c2 is None or c2.scope != "shared":
+        return False
+    # Trace in-loop load ancestor(s) of `g2`'s RHS
+    g2_inloop_loads: set[int] = set()
+    st = [rhs2.src_op]
+    seen_r: set[int] = set()
+    while st:
+        u = st.pop()
+        if u in seen_r:
+            continue
+        seen_r.add(u)
+        un = graph.nodes[u]
+        if un.kind == "load" and un.loop_id is not None:
+            g2_inloop_loads.add(u)
+            continue
+        if un.loop_id is not None:
+            for ie in graph.in_edges(u):
+                if not ie.is_loop_carried:
+                    st.append(ie.src_op)
+    if not g2_inloop_loads or (g1_inloop_loads & g2_inloop_loads):
+        return False
+    return True
+
+
+def _is_m_indep_rhs_transpose_edge(
+    graph: Graph,
+    layout_plan: LayoutPlan,
+    eid: int,
+    c: Any,
+) -> bool:
+    """Return True iff edge `eid` is an in-loop M-independent GEMM-RHS SMEM transpose bridge.
+
+    Covers BOTH:
+    - Implicit load-bridge transpose (`mech3_smem_transpose_new_buf` on `load -> wgmma.rhs`)
+    - Explicit SMEM->SMEM transpose op (`load(shared) -> elem(transpose) -> wgmma.rhs` with `mech3_smem_new_buf`)
+    100% DSL-agnostic across all frontends.
+    """
+    if c.loop_depth <= 0 or c.scope != "shared":
+        return False
+    if c.call_action == "mech3_smem_transpose_new_buf" and c.is_m_independent_bridge and c.can_async_copy:
+        e = graph.edges.get(eid)
+        return e is not None and graph.nodes[e.src_op].kind == "load"
+    if c.call_action == "mech3_smem_new_buf" and eid in graph.edges:
+        e = graph.edges[eid]
+        src_n = graph.nodes[e.src_op]
+        dst_n = graph.nodes[e.dst_op]
+        if (
+            dst_n.kind in ("wgmma", "mma")
+            and e.dst_port == "rhs"
+            and src_n.kind == "elem"
+            and src_n.loop_id is not None
+        ):
+            in_es = graph.in_edges(src_n.id)
+            if len(in_es) == 1 and graph.nodes[in_es[0].src_op].kind == "load":
+                in_e = in_es[0]
+                in_c = layout_plan.contracts.get(in_e.id)
+                if (
+                    in_c is not None
+                    and in_c.scope == "shared"
+                    and in_c.can_async_copy
+                    and in_e.view_perm == (1, 0)
+                    and in_e.dtype == e.dtype
+                    and in_e.elem_bits == e.elem_bits
+                ):
+                    return True
+    return False
+
+
 def _detect_split_m_2cons_legality(
     graph: Graph,
     layout_plan: LayoutPlan,
@@ -291,15 +465,13 @@ def _detect_split_m_2cons_legality(
 ) -> tuple[bool, int]:
     """Check whether in-loop GEMMs have an M-tile >= 128 cleanly splittable across 2 Consumer WGs (`2 x 64`).
 
-    Guards:
-    - `arch.supports_ws` and backend supports multi-consumer WS (`supports_2cons_ws`, False on TileLang `T.WSSchedule`)
+    Guards (100% DSL-agnostic):
+    - `arch.supports_ws`
     - Requires heavy SFU/reduction inside the loop (`has_heavy_sfu`), where decoupling WG0/WG1 overlaps TC with SFU
     - Every in-loop GEMM has effective M-dim >= 128 and divisible by 128 (so each Consumer WG gets >= 64 rows!)
     - Zero cross-row (`axis == 0`) reductions inside the loop or epilogue (ensuring `[0:M/2]` and `[M/2:M]` are 100% independent!).
     """
     if not arch.supports_ws:
-        return False, 0
-    if not graph.attrs.get("supports_2cons_ws", graph.frontend != "tilelang"):
         return False, 0
     if not has_heavy_sfu:
         return False, 0
@@ -309,10 +481,12 @@ def _detect_split_m_2cons_legality(
     }
     if dual_ops:
         return False, 0
-    # In-loop scratch SMEM bridges (`mech3`) are shared across all warps and cannot split cleanly per WG
-    for c in layout_plan.contracts.values():
+    # In-loop scratch SMEM bridges (`mech3`) are only compatible with 2-Consumer Split-M WS when
+    # they are M-independent GEMM-RHS transposes offloadable to Producer WG0 (`producer_transpose`).
+    for eid, c in layout_plan.contracts.items():
         if c.loop_depth > 0 and "mech3" in c.call_action:
-            return False, 0
+            if not _is_m_indep_rhs_transpose_edge(graph, layout_plan, eid, c):
+                return False, 0
     inloop_gemms = [n for n in graph.nodes.values() if n.kind in ("wgmma", "mma") and n.loop_id is not None]
     if not inloop_gemms:
         return False, 0
@@ -364,7 +538,7 @@ def materialize_sched_graph(
             load_async[src_n.id] = load_async.get(src_n.id, False) or is_async
             load_bytes[src_n.id] = max(load_bytes.get(src_n.id, 0), c.tile_bytes)
             if src_n.loop_id is not None:
-                if c.scope == "reg":
+                if c.scope == "reg" and len(src_n.shape) >= 2:
                     has_inloop_g2r = True
                 elif is_async:
                     has_inloop_async_shared = True
@@ -429,13 +603,30 @@ def materialize_sched_graph(
             early_release=c.early_release,
             is_load_buf=(src_n.kind == "load"),
             last_use_op=c.last_use_op if c.last_use_op >= 0 else e.dst_op,
+            has_aux_smem_buf=(
+                src_n.kind == "load"
+                and c.scope == "shared"
+                and c.call_action == "mech3_smem_transpose_new_buf"
+            ),
         )
         deps.append(SchedDep(e.src_op, e.dst_op, bid, 1 if e.is_loop_carried else 0))
 
     has_heavy_sfu = (sfu_cyc > 0.0 and (has_inloop_reduce or sfu_cyc >= 0.15 * max(1.0, tc_cyc)))
+    has_causal_mask = any(
+        n.kind == "elem" and n.loop_id is not None and n.attrs.get("causal_mask") is not None
+        for n in graph.nodes.values()
+    )
     sub_k_cands = _detect_sub_k_candidates(graph, layout_plan, arch)
     can_async_ov = _detect_async_wgmma_overlap(graph, arch)
+    can_cross_iter = _detect_cross_iter_compute_overlap(graph, layout_plan, arch, has_heavy_sfu=has_heavy_sfu)
     can_2cons, m_max = _detect_split_m_2cons_legality(graph, layout_plan, arch, has_heavy_sfu=has_heavy_sfu)
+
+    # Detect in-loop M-independent GEMM-RHS SMEM transpose edges offloadable to Producer WG0 on Hopper+
+    pt_edges: list[int] = []
+    if arch.supports_ws:
+        for eid, c in sorted(layout_plan.contracts.items()):
+            if _is_m_indep_rhs_transpose_edge(graph, layout_plan, eid, c):
+                pt_edges.append(eid)
 
     return SchedGraph(
         ops=ops,
@@ -451,8 +642,11 @@ def materialize_sched_graph(
         has_heavy_sfu=has_heavy_sfu,
         sub_k_candidates=sub_k_cands,
         can_async_wgmma_overlap=can_async_ov,
+        can_cross_iter_compute_overlap=can_cross_iter,
+        has_causal_mask=has_causal_mask,
         can_split_m_2cons=can_2cons,
         m_tile_max=m_max,
+        producer_transpose_edges=tuple(pt_edges),
     )
 
 
@@ -500,14 +694,18 @@ def estimate_plan_smem_bytes(sgraph: SchedGraph, pipe: PipelinePlan) -> int:
             s_loop += b.extra_smem_bytes
         elif b.edge_id in pipe.versions:
             v_b = max(1, int(pipe.versions[b.edge_id]))
-            s_loop += v_b * b.tile_bytes
+            s_loop += v_b * b.tile_bytes + (b.tile_bytes if b.has_aux_smem_buf else 0)
             if pipe.warp_specialize and (v_b >= 2 or b.edge_id in sync_eids):
                 n_mbar += v_b * 2
+            if pipe.warp_specialize and pipe.prep_mode == "producer_transpose" and b.has_aux_smem_buf:
+                n_mbar += 2  # Producer-private vraw_full + vraw_empty
         elif b.is_load_buf:
             v_b = max(1, int(pipe.num_stages))
-            s_loop += v_b * b.tile_bytes
+            s_loop += v_b * b.tile_bytes + (b.tile_bytes if b.has_aux_smem_buf else 0)
             if pipe.warp_specialize:
                 n_mbar += v_b * 2
+            if pipe.warp_specialize and pipe.prep_mode == "producer_transpose" and b.has_aux_smem_buf:
+                n_mbar += 2
         else:
             s_loop += b.extra_smem_bytes if b.extra_smem_bytes > 0 else b.tile_bytes
     if pipe.warp_specialize and pipe.ping_pong:
@@ -557,12 +755,18 @@ def check_hard_gates(
 
     if pipe.num_consumer_groups not in (1, 2):
         return False, f"Unsupported num_consumer_groups={pipe.num_consumer_groups}"
+    if pipe.prep_mode == "producer_transpose":
+        if not (arch.supports_ws and pipe.warp_specialize and bool(sg.producer_transpose_edges)):
+            return False, "producer_transpose requires Hopper+ WS and M-independent in-loop mech3 transpose bridge"
     if pipe.num_consumer_groups == 2:
         if not (arch.supports_ws and pipe.warp_specialize):
             return False, "2-Consumer WS requires Hopper+ warp_specialize=True"
         if pipe.num_warps < 8 or (pipe.num_warps % 8 != 0):
             return False, f"2-Consumer WS requires 8-warp aligned consumers, got {pipe.num_warps}"
-        if pipe.prep_mode != "consumer":
+        if sg.producer_transpose_edges:
+            if pipe.prep_mode != "producer_transpose":
+                return False, f"2-Consumer WS with in-loop mech3 transpose requires prep_mode='producer_transpose', got {pipe.prep_mode}"
+        elif pipe.prep_mode != "consumer":
             return False, f"2-Consumer WS incompatible with prep_mode={pipe.prep_mode}"
     if pipe.ping_pong and not (pipe.warp_specialize and pipe.num_consumer_groups == 2):
         return False, "ping_pong requires warp_specialize=True and num_consumer_groups=2"
@@ -570,6 +774,17 @@ def check_hard_gates(
         return False, f"k_sub_stages must be in (1, 2, 4), got {pipe.k_sub_stages}"
     if pipe.async_wgmma_overlap and arch.mma_isa != "wgmma":
         return False, f"async_wgmma_overlap unsupported on {arch.mma_isa}"
+    if pipe.cross_iter_compute_overlap:
+        if arch.mma_isa != "wgmma" or not (arch.supports_ws and pipe.warp_specialize):
+            return False, "cross_iter_compute_overlap requires Hopper+ WGMMA warp_specialize=True"
+        if pipe.k_sub_stages != 1 or pipe.ping_pong:
+            return False, "cross_iter_compute_overlap requires k_sub_stages=1 and ping_pong=False"
+        if pipe.num_stages < 2:
+            return False, "cross_iter_compute_overlap requires num_stages >= 2"
+        if (not plan.layout.native_equivalent) and (not sg.can_cross_iter_compute_overlap):
+            return False, "Graph lacks legal 2-stage GEMM1 -> SFU -> GEMM2 cross-iter modulo pattern"
+    if pipe.causal_mask_peel and (not plan.layout.native_equivalent) and (not sg.has_causal_mask):
+        return False, "causal_mask_peel requires an in-loop causal_mask op"
 
     # Gate 3: Warp alignment & register-file conservation
     if pipe.num_warps <= 0:
@@ -1004,6 +1219,9 @@ def synthesize_pipelines(
     seen_sigs: set[tuple] = set()
 
     def _add_if_legal(pipe: PipelinePlan) -> None:
+        if sg.has_causal_mask and (not pipe.causal_mask_peel):
+            from dataclasses import replace as _dc_replace
+            pipe = _dc_replace(pipe, causal_mask_peel=True)
         sig = (
             pipe.warp_specialize,
             pipe.prep_mode,
@@ -1011,6 +1229,8 @@ def synthesize_pipelines(
             pipe.ping_pong,
             pipe.k_sub_stages,
             pipe.async_wgmma_overlap,
+            pipe.cross_iter_compute_overlap,
+            pipe.causal_mask_peel,
             pipe.per_buf_last_use_prefetch,
             pipe.num_warps,
             pipe.num_stages,
@@ -1181,9 +1401,9 @@ def synthesize_pipelines(
                         prep_mode=mode,
                     )
                 )
-                # Also emit single fused-barrier symmetric WS (`sync_edges=()`) on TileLang so
-                # lightweight 2-buffer GEMMs avoid per-buffer mbarrier split overhead when symmetric wins.
-                if mode == "consumer" and graph.frontend == "tilelang":
+                # Also emit single fused-barrier symmetric WS (`sync_edges=()`) so lightweight
+                # 2-buffer GEMMs avoid per-buffer mbarrier split overhead when symmetric wins.
+                if mode == "consumer" and syncs_sym:
                     _add_if_legal(
                         PipelinePlan(
                             groups=groups_map,
@@ -1218,6 +1438,21 @@ def synthesize_pipelines(
                                 prep_mode=mode, k_sub_stages=k_sub, async_wgmma_overlap=True,
                             )
                         )
+                # Cross-Iteration Compute Modulo Scheduling (`GEMM1[k+1] || SFU[k] || GEMM2[k]` + `wait_wgmma(1)`)
+                allow_cm_mode = (
+                    (mode == "consumer" and not sg.producer_transpose_edges)
+                    or (mode == "producer_transpose" and bool(sg.producer_transpose_edges))
+                )
+                if allow_cm_mode and sg.can_cross_iter_compute_overlap and d >= 2:
+                    _add_if_legal(
+                        PipelinePlan(
+                            groups=groups_map, stages={}, orders=orders_ws,
+                            versions=vers_sym, sync_edges=syncs_sym,
+                            num_stages=d, num_warps=num_warps, warp_specialize=True,
+                            prep_mode=mode, num_consumer_groups=1, ping_pong=False,
+                            cross_iter_compute_overlap=True,
+                        )
+                    )
 
                 # 2b. Classic Early_Release asymmetric depth (`V_early = max(2, d-1)`)
                 if mode_early and d >= 3 and len(mode_early) < len(ordered_bufs):
@@ -1270,9 +1505,13 @@ def synthesize_pipelines(
                     )
 
             # 2d. Hopper 2-Consumer Split-M & Ping-Pong WS (`num_consumer_groups=2`, `num_warps >= 8`, `BM >= 128`)
-            if mode == "consumer" and sg.can_split_m_2cons and num_warps >= 8 and (num_warps % 8 == 0):
+            allow_2c_mode = (
+                (mode == "consumer" and not sg.producer_transpose_edges)
+                or (mode == "producer_transpose" and bool(sg.producer_transpose_edges))
+            )
+            if allow_2c_mode and sg.can_split_m_2cons and num_warps >= 8 and (num_warps % 8 == 0):
                 for d in ws_depths:
-                    vers_2c = {b.edge_id: d for b in ordered_bufs}
+                    vers_2c = {**raw_fixed, **{b.edge_id: d for b in ordered_bufs}}
                     syncs_2c = _make_syncs(ordered_bufs, vers_2c, mode_early, f_ranks, raw_eids)
                     # Decoupled 2-Consumer Split-M WS (zero cross-WG lockstep sync; proven +19.4% on H100 FA16!)
                     _add_if_legal(
@@ -1280,7 +1519,7 @@ def synthesize_pipelines(
                             groups=groups_map, stages={}, orders=orders_ws,
                             versions=vers_2c, sync_edges=syncs_2c,
                             num_stages=d, num_warps=num_warps, warp_specialize=True,
-                            prep_mode="consumer", num_consumer_groups=2, ping_pong=False,
+                            prep_mode=mode, num_consumer_groups=2, ping_pong=False,
                         )
                     )
                     # Token-synchronized Ping-Pong WS when heavy SFU coexists with TC (FlashAttention / MLA)
@@ -1290,16 +1529,30 @@ def synthesize_pipelines(
                                 groups=groups_map, stages={}, orders=orders_ws,
                                 versions=vers_2c, sync_edges=syncs_2c,
                                 num_stages=d, num_warps=num_warps, warp_specialize=True,
-                                prep_mode="consumer", num_consumer_groups=2, ping_pong=True,
+                                prep_mode=mode, num_consumer_groups=2, ping_pong=True,
+                            )
+                        )
+                    # Cross-Iteration Compute Modulo Scheduling combined with 2-Consumer Split-M WS!
+                    if sg.can_cross_iter_compute_overlap and d >= 2:
+                        _add_if_legal(
+                            PipelinePlan(
+                                groups=groups_map, stages={}, orders=orders_ws,
+                                versions=vers_2c, sync_edges=syncs_2c,
+                                num_stages=d, num_warps=num_warps, warp_specialize=True,
+                                prep_mode=mode, num_consumer_groups=2, ping_pong=False,
+                                cross_iter_compute_overlap=True,
                             )
                         )
                 # Also pair 2-Consumer Split-M WS with Knapsack asymmetric depths when SMEM exceeds hard cap
                 if eff_max_stages >= 3 and len(ordered_bufs) >= 2:
                     var_eids = {b.edge_id for b in ordered_bufs}
-                    fixed_2c = _fixed_smem_overhead(sg, var_eids)
+                    fixed_2c = _fixed_smem_overhead(sg, var_eids) + sum(
+                        raw_fixed[b.edge_id] * (b.tile_bytes + 16) for b in raw_prep_bufs
+                    )
                     for vers_k in solve_knapsack_versions(
                         ordered_bufs, mode_early, f_ranks,
                         fixed_smem_bytes=fixed_2c, arch=arch, max_depth=eff_max_stages, is_ws=True,
+                        extra_fixed_versions=raw_fixed,
                         include_2cta_cliff=False,
                     ):
                         d_k = max(vers_k[b.edge_id] for b in ordered_bufs)
@@ -1309,7 +1562,7 @@ def synthesize_pipelines(
                                 groups=groups_map, stages={}, orders=orders_ws,
                                 versions=vers_k, sync_edges=syncs_k,
                                 num_stages=d_k, num_warps=num_warps, warp_specialize=True,
-                                prep_mode="consumer", num_consumer_groups=2, ping_pong=False,
+                                prep_mode=mode, num_consumer_groups=2, ping_pong=False,
                             )
                         )
 
@@ -1323,7 +1576,13 @@ def synthesize_pipelines(
 
         # Mode B & C: Producer Data-Prep Offload (`producer_unified` 4-warp Async-First + `producer_split` WG0 Load+Prep)
         prep_ops, raw_prep_bufs, prep_out_bufs = _detect_producer_prep_ops(graph, sg)
-        if prep_ops and raw_prep_bufs and prep_out_bufs:
+        has_explicit_prep = bool(prep_ops and raw_prep_bufs and prep_out_bufs)
+        pt_set = set(sg.producer_transpose_edges)
+        explicit_pt_subsumes_split = bool(
+            has_explicit_prep and pt_set and all(b.edge_id in pt_set for b in prep_out_bufs)
+        )
+        cons_ids_off: set[int] = set()
+        if has_explicit_prep:
             raw_eids = {b.edge_id for b in raw_prep_bufs}
             direct_loads = [b for b in inloop_shared_loads if b.edge_id not in raw_eids]
             cons_facing_bufs = direct_loads + prep_out_bufs
@@ -1332,15 +1591,22 @@ def synthesize_pipelines(
                 op.op_id: (0 if (groups_cons[op.op_id] == 0 or op.op_id in prep_ops) else 1)
                 for op in sg.ops.values()
             }
+            groups_spl = {
+                op.op_id: (2 if op.op_id in prep_ops else groups_cons[op.op_id])
+                for op in sg.ops.values()
+            }
             cons_ids_off = {oid for oid in inloop_op_ids if groups_uni[oid] == 1}
             if cons_ids_off:
                 _emit_ws_mode("producer_unified", groups_uni, cons_ids_off, cons_facing_bufs, raw_prep_bufs)
+                if not explicit_pt_subsumes_split:
+                    _emit_ws_mode("producer_split", groups_spl, cons_ids_off, cons_facing_bufs, raw_prep_bufs)
 
-                groups_spl = {
-                    op.op_id: (2 if op.op_id in prep_ops else groups_cons[op.op_id])
-                    for op in sg.ops.values()
-                }
-                _emit_ws_mode("producer_split", groups_spl, cons_ids_off, cons_facing_bufs, raw_prep_bufs)
+        # Mode D: Producer-Offload Transpose WS (Producer WG0 runs TMA + 2D micro-tile V->VT transpose!)
+        if sg.producer_transpose_edges:
+            if has_explicit_prep and cons_ids_off and any(b.edge_id in pt_set for b in prep_out_bufs):
+                _emit_ws_mode("producer_transpose", groups_spl, cons_ids_off, cons_facing_bufs, raw_prep_bufs)
+            else:
+                _emit_ws_mode("producer_transpose", groups_cons, cons_ids_std, inloop_shared_loads, [])
 
     if not plans:
         plans.append(PipelinePlan(num_stages=1, num_warps=num_warps, warp_specialize=False))

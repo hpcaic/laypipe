@@ -253,8 +253,8 @@ def apply_axis_equivariance(
         in_es = graph.in_edges(op.id)
         if in_es and in_es[0].id in fwd:
             in_e = in_es[0]
-            in_ls = apply_view_forward(fwd[in_e.id], in_e.view_matrix)
-            ld_op = apply_view_backward(L_d, edge.view_matrix) if edge is not None else L_d
+            in_ls = apply_view_forward(fwd[in_e.id], in_e.view_matrix, in_e.view_perm)
+            ld_op = apply_view_backward(L_d, edge.view_matrix, edge.view_perm) if edge is not None else L_d
             in_ld = project_rows_layout(ld_op, op.shape, op.free_axes, dst_elem_bits=in_e.elem_bits)
             if in_ls == in_ld:
                 mech0.append(Mech0Hit(op_id=op.id, edge_id=(edge.id if edge else in_e.id),
@@ -287,7 +287,7 @@ def apply_axis_equivariance(
             return mech0, or_branches
         P_port, c_port = pi
         port_shape = _effective_edge_shape(edge) if edge is not None else op.shape
-        if not _check_repeat_guard(P_port, c_port, L_d, port_shape):
+        if op.kind not in ("elem", "cast", "phi") and not _check_repeat_guard(P_port, c_port, L_d, port_shape):
             return mech0, or_branches
     else:
         pi_raw = solve_left_pi(L_d, L_s)
@@ -301,7 +301,7 @@ def apply_axis_equivariance(
             return mech0, or_branches
         P_port, c_port = conj
         port_shape = op.shape
-        if not _check_repeat_guard(P_port, c_port, L_s, port_shape):
+        if op.kind not in ("elem", "cast", "phi") and not _check_repeat_guard(P_port, c_port, L_s, port_shape):
             return mech0, or_branches
 
     # -----------------------------------------------------------------------
@@ -339,7 +339,7 @@ def apply_axis_equivariance(
                         return mech0, or_branches
                     sib_L_d_new = apply_left_pi(bwd[sib_e.id], sib_pi[0], sib_pi[1])
                     sib_L_s = (
-                        apply_view_forward(fwd[sib_e.id], sib_e.view_matrix)
+                        apply_view_forward(fwd[sib_e.id], sib_e.view_matrix, sib_e.view_perm)
                         if sib_e.id in fwd
                         else bwd[sib_e.id]
                     )
@@ -375,8 +375,8 @@ def apply_axis_equivariance(
                     for oe in graph.out_edges(op.id):
                         if oe.id not in fwd:
                             continue
-                        new_ls = apply_view_forward(apply_left_pi(fwd[oe.id], c_pi[0], c_pi[1]), oe.view_matrix)
-                        cur_ld = bwd.get(oe.id, apply_view_forward(fwd[oe.id], oe.view_matrix))
+                        new_ls = apply_view_forward(apply_left_pi(fwd[oe.id], c_pi[0], c_pi[1]), oe.view_matrix, oe.view_perm)
+                        cur_ld = bwd.get(oe.id, apply_view_forward(fwd[oe.id], oe.view_matrix, oe.view_perm))
                         and_steps.append(
                             PropStep(
                                 edge_id=oe.id, L_s=new_ls, L_d=cur_ld,
@@ -386,7 +386,7 @@ def apply_axis_equivariance(
                         )
                     for ae in graph.in_edges(op.id):
                         if ae.dst_port == "acc" and ae.id in bwd:
-                            acc_ls = apply_view_forward(fwd[ae.id], ae.view_matrix) if ae.id in fwd else bwd[ae.id]
+                            acc_ls = apply_view_forward(fwd[ae.id], ae.view_matrix, ae.view_perm) if ae.id in fwd else bwd[ae.id]
                             acc_ld = apply_left_pi(bwd[ae.id], c_pi[0], c_pi[1])
                             and_steps.append(
                                 PropStep(
@@ -404,7 +404,12 @@ def apply_axis_equivariance(
             # Special exact GEMM transpose identity: (A @ B)^T = B^T @ A^T!
             # Allows pushing a (1, 0) transpose UP across GEMM1 (e.g. act(A@B)^T @ D) to Load(A), Load(B)
             # with 0 inter-GEMM SMEM transpose bridge (handles BOTH square M==N and rectangular M!=N tiles!).
-            V_c_t = axis_perm_view_matrix(op.shape, (1, 0)) if len(op.shape) == 2 else None
+            m_dual_gran = (arch.mma_atom.m_atom * 4) if arch.mma_isa == "wgmma" else arch.mma_atom.m_atom
+            V_c_t = (
+                axis_perm_view_matrix(op.shape, (1, 0))
+                if (len(op.shape) == 2 and op.shape[1] % m_dual_gran == 0)
+                else None
+            )
             is_transpose_dual = False
             if V_c_t is not None:
                 if c_port == 0 and P_port == V_c_t:
@@ -415,8 +420,8 @@ def apply_axis_equivariance(
                         (op.shape[1], op.shape[0]), op.elem_bits, n_warp_chk,
                         is_fp8_wgmma_a=False, arch=arch, port="acc",
                     )
-                    ct_in_orig = apply_view_backward(ct_acc, V_c_t)
-                    ld_op_chk = apply_view_backward(L_d, edge.view_matrix) if edge is not None else L_d
+                    ct_in_orig = apply_view_backward(ct_acc, V_c_t, (1, 0))
+                    ld_op_chk = apply_view_backward(L_d, edge.view_matrix, edge.view_perm) if edge is not None else L_d
                     if ct_in_orig.dims != ld_op_chk.dims and (
                         ct_in_orig.dims[0] + ct_in_orig.dims[1] == ld_op_chk.dims[0] + ld_op_chk.dims[1]
                     ):
@@ -445,13 +450,13 @@ def apply_axis_equivariance(
                         return mech0, or_branches
                     # B^T moves to lhs, A^T moves to rhs
                     b_req = apply_view_backward(
-                        get_hardware_port_layout(op, "lhs", bt_sh, rhs_e.elem_bits, arch, n_warp), V_b
+                        get_hardware_port_layout(op, "lhs", bt_sh, rhs_e.elem_bits, arch, n_warp), V_b, (1, 0)
                     )
                     a_req = apply_view_backward(
-                        get_hardware_port_layout(op, "rhs", at_sh, lhs_e.elem_bits, arch, n_warp), V_a
+                        get_hardware_port_layout(op, "rhs", at_sh, lhs_e.elem_bits, arch, n_warp), V_a, (1, 0)
                     )
-                    b_ls = apply_view_forward(fwd[rhs_e.id], rhs_e.view_matrix) if rhs_e.id in fwd else bwd[rhs_e.id]
-                    a_ls = apply_view_forward(fwd[lhs_e.id], lhs_e.view_matrix) if lhs_e.id in fwd else bwd[lhs_e.id]
+                    b_ls = apply_view_forward(fwd[rhs_e.id], rhs_e.view_matrix, rhs_e.view_perm) if rhs_e.id in fwd else bwd[rhs_e.id]
+                    a_ls = apply_view_forward(fwd[lhs_e.id], lhs_e.view_matrix, lhs_e.view_perm) if lhs_e.id in fwd else bwd[lhs_e.id]
                     rw_t = {
                         "kind": "gemm_transpose_dual",
                         "op_id": op.id,
@@ -480,7 +485,7 @@ def apply_axis_equivariance(
                     l_pi = embed_axis_pis(esh, {0: sub_m})
                     if l_pi is None:
                         return mech0, or_branches
-                    ls = apply_view_forward(fwd[ie.id], ie.view_matrix) if ie.id in fwd else bwd[ie.id]
+                    ls = apply_view_forward(fwd[ie.id], ie.view_matrix, ie.view_perm) if ie.id in fwd else bwd[ie.id]
                     and_steps.append(
                         PropStep(ie.id, ls, apply_left_pi(bwd[ie.id], l_pi[0], l_pi[1]),
                                  frozenset({"up"}), op.id, (P_port, c_port), "gemm_m_up")
@@ -489,13 +494,13 @@ def apply_axis_equivariance(
                     r_pi = embed_axis_pis(esh, {1: sub_n})
                     if r_pi is None:
                         return mech0, or_branches
-                    ls = apply_view_forward(fwd[ie.id], ie.view_matrix) if ie.id in fwd else bwd[ie.id]
+                    ls = apply_view_forward(fwd[ie.id], ie.view_matrix, ie.view_perm) if ie.id in fwd else bwd[ie.id]
                     and_steps.append(
                         PropStep(ie.id, ls, apply_left_pi(bwd[ie.id], r_pi[0], r_pi[1]),
                                  frozenset({"up"}), op.id, (P_port, c_port), "gemm_n_up")
                     )
                 elif ie.dst_port == "acc" and (m_moved or n_moved):
-                    ls = apply_view_forward(fwd[ie.id], ie.view_matrix) if ie.id in fwd else bwd[ie.id]
+                    ls = apply_view_forward(fwd[ie.id], ie.view_matrix, ie.view_perm) if ie.id in fwd else bwd[ie.id]
                     and_steps.append(
                         PropStep(ie.id, ls, apply_left_pi(bwd[ie.id], P_port, c_port),
                                  frozenset({"up"}), op.id, (P_port, c_port), "gemm_acc_up")
@@ -536,8 +541,8 @@ def apply_axis_equivariance(
             and_steps = []
             for oe in graph.out_edges(op.id):
                 if oe.id in fwd:
-                    new_ls = apply_view_forward(apply_left_pi(fwd[oe.id], out_pi[0], out_pi[1]), oe.view_matrix)
-                    cur_ld = bwd.get(oe.id, apply_view_forward(fwd[oe.id], oe.view_matrix))
+                    new_ls = apply_view_forward(apply_left_pi(fwd[oe.id], out_pi[0], out_pi[1]), oe.view_matrix, oe.view_perm)
+                    cur_ld = bwd.get(oe.id, apply_view_forward(fwd[oe.id], oe.view_matrix, oe.view_perm))
                     and_steps.append(PropStep(oe.id, new_ls, cur_ld, frozenset({"down"}), op.id, out_pi, "reduce_free_down"))
             if and_steps:
                 or_branches.append(and_steps)
@@ -561,7 +566,7 @@ def apply_axis_equivariance(
             in_pi = embed_axis_pis(in_shape, in_axis_map)
             if in_pi is None or in_e.id not in fwd:
                 return mech0, or_branches
-            in_ls = apply_view_forward(fwd[in_e.id], in_e.view_matrix)
+            in_ls = apply_view_forward(fwd[in_e.id], in_e.view_matrix, in_e.view_perm)
             or_branches.append([
                 PropStep(in_e.id, in_ls, apply_left_pi(in_ls, in_pi[0], in_pi[1]),
                          frozenset({"up"}), op.id, (P_port, c_port), "reduce_free_up")
@@ -573,7 +578,7 @@ def apply_axis_equivariance(
     # -----------------------------------------------------------------------
     if op.kind in ("elem", "cast", "phi"):
         if direction == "up":
-            ld_op = apply_view_backward(L_d, edge.view_matrix) if edge is not None else L_d
+            ld_op = apply_view_backward(L_d, edge.view_matrix, edge.view_perm) if edge is not None else L_d
             and_steps = []
             for ie in graph.in_edges(op.id):
                 src_n = graph.nodes[ie.src_op]
@@ -584,7 +589,7 @@ def apply_axis_equivariance(
                     ):
                         continue
                 cur_ld_base = bwd.get(ie.id)
-                cur_ls = apply_view_forward(fwd[ie.id], ie.view_matrix) if ie.id in fwd else None
+                cur_ls = apply_view_forward(fwd[ie.id], ie.view_matrix, ie.view_perm) if ie.id in fwd else None
                 if cur_ld_base is None and cur_ls is None:
                     continue
                 target_ld = repack_cast_layout(ld_op, ie.elem_bits) if op.kind == "cast" else ld_op
@@ -610,12 +615,12 @@ def apply_axis_equivariance(
             # 4a. Push down to every outgoing edge of `op`
             for oe in graph.out_edges(op.id):
                 out_ls_raw = repack_cast_layout(L_s, op.elem_bits) if op.kind == "cast" else L_s
-                out_ls = apply_view_forward(out_ls_raw, oe.view_matrix)
+                out_ls = apply_view_forward(out_ls_raw, oe.view_matrix, oe.view_perm)
                 if oe.id in bwd:
                     out_ld = bwd[oe.id]
                 else:
                     out_ld_raw = repack_cast_layout(L_d, op.elem_bits) if op.kind == "cast" else L_d
-                    out_ld = apply_view_forward(out_ld_raw, oe.view_matrix)
+                    out_ld = apply_view_forward(out_ld_raw, oe.view_matrix, oe.view_perm)
                 and_steps.append(
                     PropStep(
                         edge_id=oe.id,
@@ -637,7 +642,7 @@ def apply_axis_equivariance(
                         axis_is_identity(P_port, c_port, op.shape, ax) for ax in src_n.free_axes
                     ):
                         continue
-                sib_ls = apply_view_forward(fwd[ie.id], ie.view_matrix) if ie.id in fwd else bwd.get(ie.id)
+                sib_ls = apply_view_forward(fwd[ie.id], ie.view_matrix, ie.view_perm) if ie.id in fwd else bwd.get(ie.id)
                 if sib_ls is None:
                     continue
                 and_steps.append(
@@ -688,6 +693,10 @@ def try_wgmma_bilinear_dual(
     if "shared" not in lhs_out_scopes:
         return []
 
+    # Hopper WGMMA dual puts original N on M_dual -> requires N % 64 == 0 (e.g. 64, 128, 192, 256; rejects 96)
+    m_dual_gran = arch.mma_atom.m_atom * 4
+    if op.shape[1] % m_dual_gran != 0:
+        return []
     V_c = axis_perm_view_matrix(op.shape, (1, 0))
     n_warp = _cta_warp_bits(graph, arch)
     b_sh = _effective_edge_shape(edge)  # (K, N)
@@ -696,7 +705,7 @@ def try_wgmma_bilinear_dual(
     if V_c is None or V_b is None:
         return []
     b_marlin_req = apply_view_backward(
-        get_hardware_port_layout(op, "lhs", bt_sh, edge.elem_bits, arch, n_warp), V_b
+        get_hardware_port_layout(op, "lhs", bt_sh, edge.elem_bits, arch, n_warp), V_b, (1, 0)
     )
     rw = {
         "kind": "wgmma_bilinear_dual",
@@ -726,8 +735,8 @@ def try_wgmma_bilinear_dual(
             continue
         if oe.is_loop_carried and graph.nodes[oe.dst_op].attrs.get("const_init", False):
             continue
-        c_ls = apply_view_forward(apply_left_pi(fwd[oe.id], V_c, 0), oe.view_matrix)
-        c_ld = bwd.get(oe.id, apply_view_forward(fwd[oe.id], oe.view_matrix))
+        c_ls = apply_view_forward(apply_left_pi(fwd[oe.id], V_c, 0), oe.view_matrix, oe.view_perm)
+        c_ld = bwd.get(oe.id, apply_view_forward(fwd[oe.id], oe.view_matrix, oe.view_perm))
         and_steps.append(
             PropStep(
                 edge_id=oe.id,

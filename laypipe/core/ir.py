@@ -64,18 +64,20 @@ def axis_perm_view_matrix(in_shape: tuple[int, ...], perm: tuple[int, ...]) -> F
     """Build exact GF(2) view_matrix for an axis permutation `out[k] = in[perm[k]]`.
 
     Bit layout convention (little-endian per axis, last axis occupies lowest logical bits,
-    matching C-contiguous row-major layout where innermost dim is bit 0..log2(d_last)-1):
-      For shape (d_0, d_1, ..., d_{r-1}) with each d_i a power of 2:
-      bit ranges are ordered from innermost axis (r-1) at bit 0 to outermost axis (0) at top bits.
-    Returns None if any axis extent > 1 is not a power of 2 (handled via repeat / non-F2 guard).
+    matching C-contiguous row-major layout where innermost dim is bit 0..log2(atom_last)-1):
+      Supports both exact powers of 2 and 8-multiple repeat-factored dimensions (`d = atom * R`,
+      `atom = d & -d >= 8`, e.g., `N=48, 96, 192`). Returns None for ragged non-8-multiple extents.
     """
     if len(in_shape) != len(perm) or sorted(perm) != list(range(len(in_shape))):
         raise ValueError(f"Invalid axis permutation {perm} for shape {in_shape}")
     in_bits: list[int] = []
     for d in in_shape:
-        if d <= 0 or (d & (d - 1)) != 0:
+        if d <= 0:
             return None
-        in_bits.append(d.bit_length() - 1)
+        atom_d = d & -d
+        if atom_d != d and atom_d < 8:
+            return None
+        in_bits.append(atom_d.bit_length() - 1)
 
     # Map each input axis -> starting bit offset (innermost axis at bit 0)
     in_offsets = [0] * len(in_shape)
@@ -394,7 +396,7 @@ class HbmBoundary:
         Supports sub-byte types (`elem_bits < 8`, e.g. INT4/FP4/INT2) whose innermost `log2(8/elem_bits)`
         intra-byte slot bits have byte stride 0 followed by distinct power-of-2 byte strides starting at 1.
         """
-        if self.base_bytes != 0 or not self.bit_strides or any(d <= 0 for d in self.valid_shape):
+        if self.base_bytes != 0 or not self.bit_strides or any(d <= 0 or (d & (d - 1)) != 0 for d in self.valid_shape):
             return False
         sub_bits = (8 // self.elem_bits).bit_length() - 1 if (0 < self.elem_bits < 8 and (8 % self.elem_bits) == 0) else 0
         if sub_bits > 0:
@@ -413,8 +415,9 @@ class HbmBoundary:
 
         Strict superset of `can_fold_to_f2()` that also admits real LLM non-power-of-2 global
         dimensions (e.g., Llama-3 70B `N=14336 = 112 * 128`) and sub-byte precisions (INT4/FP4/INT2) whenever:
-        1. `base_bytes == 0` and every tile dimension in `valid_shape` is a positive power of 2
-           (so the on-chip SMEM tile box is an exact GF(2) space `F_2^m`);
+        1. `base_bytes == 0` and every tile dimension in `valid_shape` is either a positive power of 2
+           or an 8-multiple repeat-factored dimension (`d = atom * R, atom = d & -d >= 8`, with 16B-aligned
+           tile byte span) so the on-chip atom box is an exact GF(2) space `F_2^m`;
         2. Within each tile axis, bit strides double linearly (allowing `log2(8/elem_bits)` leading 0-byte
            intra-byte slot bits on the contiguous axis for sub-byte types);
         3. In physical memory order (ascending axis base bit stride), the innermost axis has a power-of-2
@@ -425,12 +428,16 @@ class HbmBoundary:
             return True
         if self.base_bytes != 0 or not self.bit_strides or not self.valid_shape:
             return False
-        if any(d <= 0 or (d & (d - 1)) != 0 for d in self.valid_shape):
-            return False
+        for d in self.valid_shape:
+            if d <= 0:
+                return False
+            atom_d = d & -d
+            if atom_d != d and atom_d < 8:
+                return False
         active_dims = [d for d in reversed(self.valid_shape) if d > 1]
         if not active_dims:
             return False
-        total_bits = sum((d - 1).bit_length() for d in active_dims)
+        total_bits = sum(((d & -d).bit_length() - 1) for d in active_dims)
         if len(self.bit_strides) != total_bits:
             return False
 
@@ -438,7 +445,8 @@ class HbmBoundary:
         axes: list[tuple[int, int]] = []  # (base_bit_stride, tile_byte_span)
         off = 0
         for d in active_dims:
-            nb = (d - 1).bit_length()
+            atom_d = d & -d
+            nb = atom_d.bit_length() - 1
             sl = self.bit_strides[off : off + nb]
             off += nb
             if sub_bits > 0 and nb > sub_bits and all(x == 0 for x in sl[:sub_bits]) and sl[sub_bits] > 0:
@@ -457,6 +465,8 @@ class HbmBoundary:
                         return False
                 base_bit_s = s0 * 8
                 span_bytes = s0 * d
+            if atom_d != d and (span_bytes % 16) != 0:
+                return False
             axes.append((base_bit_s, span_bytes))
 
         axes.sort(key=lambda x: x[0])
@@ -491,9 +501,10 @@ def build_hbm_bit_strides(
     for dim, estride in zip(reversed(tile_shape), reversed(elem_strides)):
         if dim <= 1:
             continue
-        # Only exact powers of 2 fold bit-by-bit; for non-power-of-2 extents emit ceil(log2) bits
-        # with exact integer strides so non-power-of-2 extents never silently fake power-of-2 folding.
-        n_bits = (dim - 1).bit_length()
+        # Exact powers of 2 and 8-multiple repeat-factored dims (d = atom * R, atom >= 8) fold
+        # their GF(2) atom bits cleanly; ragged dims emit ceil(log2) bits so they fail TMA guards.
+        atom_d = dim & -dim
+        n_bits = (atom_d.bit_length() - 1) if (atom_d == dim or atom_d >= 8) else (dim - 1).bit_length()
         for b in range(n_bits):
             byte_s = (estride * (1 << b) * elem_bits) // 8 if elem_bytes == 0 else estride * (1 << b) * elem_bytes
             strides.append(int(byte_s))
@@ -534,6 +545,8 @@ class CarrierContract:
     bank_conflict_way: int = 1
     prep_action: str | None = None
     call_action: str = ""
+    transpose_microtile: tuple[int, int] = ()   # F0 2D bilateral-vectorized micro-tile `(vec_out, vec_in)` for mech3 transpose
+    is_m_independent_bridge: bool = False       # True iff in-loop mech3 bridge feeds GEMM RHS (invariant to Consumer M-split)
 
 
 # ---------------------------------------------------------------------------
@@ -779,11 +792,13 @@ class PipelinePlan:
     num_stages: int = 2
     num_warps: int = 4
     warp_specialize: bool = False
-    prep_mode: str = "consumer"         # "consumer" | "producer_unified" | "producer_split"
+    prep_mode: str = "consumer"         # "consumer" | "producer_unified" | "producer_split" | "producer_transpose"
     num_consumer_groups: int = 1        # 1 (standard) | 2 (Hopper 2-Consumer Split-M WS)
     ping_pong: bool = False             # Cross-WG mbarrier TC/SFU Ping-Pong token handoff (requires num_consumer_groups==2)
     k_sub_stages: int = 1               # 1 | 2 | 4 Sub-K micro-pipelining factor (ALU(sub+1) || MMA(sub))
     async_wgmma_overlap: bool = False   # Hopper async WGMMA (`wgmma_gemm` + deferred `wait_wgmma`) overlapping ALU/multi-GEMM
+    cross_iter_compute_overlap: bool = False  # Cross-iter modulo schedule (`GEMM1[k+1] || SFU[k] || GEMM2[k]` + `wait_wgmma(1)`)
+    causal_mask_peel: bool = False      # Peel/skip causal mask on guaranteed-unmasked main loop iterations
     per_buf_last_use_prefetch: bool = False  # 1-Group per-buffer prefetch right after each buffer's last_use
 
     @property

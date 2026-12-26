@@ -194,32 +194,59 @@ def extend_to_invertible_f2(
     return matmul_f2(from_cols_f2(d_full, n_rows), S_inv)
 
 
-def apply_left_pi(lay: Layout, P: F2Matrix, c: int) -> Layout:
+def apply_left_pi(
+    lay: Layout,
+    P: F2Matrix,
+    c: int,
+    *,
+    new_repeat: tuple[int, ...] | None = None,
+) -> Layout:
     """Apply left affine permutation pi(y) = P @ y ^ c directly onto Layout."""
     return Layout(
         M=matmul_f2(P, lay.M),
         b=matvec_f2(P, lay.b) ^ c,
         dims=lay.dims,
-        repeat=lay.repeat,
+        repeat=(new_repeat if new_repeat is not None else lay.repeat),
     )
 
 
-def apply_view_forward(lay: Layout, view_matrix: F2Matrix | None) -> Layout:
-    """Push Layout forward through a folded zero-copy Edge.view_matrix."""
+def _permute_repeat(repeat: tuple[int, ...], view_perm: tuple[int, ...] | None, *, inverse: bool = False) -> tuple[int, ...]:
+    if not repeat or view_perm is None or len(view_perm) != len(repeat):
+        return repeat
+    if not inverse:
+        return tuple(repeat[p] for p in view_perm)
+    inv = [0] * len(view_perm)
+    for k, p in enumerate(view_perm):
+        inv[p] = k
+    return tuple(repeat[i] for i in inv)
+
+
+def apply_view_forward(
+    lay: Layout,
+    view_matrix: F2Matrix | None,
+    view_perm: tuple[int, ...] | None = None,
+) -> Layout:
+    """Push Layout forward through a folded zero-copy Edge.view_matrix (permuting outer repeat when set)."""
+    new_rep = _permute_repeat(lay.repeat, view_perm, inverse=False)
     if view_matrix is None or view_matrix.is_identity():
-        return lay
+        return Layout(M=lay.M, b=lay.b, dims=lay.dims, repeat=new_rep) if new_rep != lay.repeat else lay
     return Layout(
         M=matmul_f2(view_matrix, lay.M),
         b=matvec_f2(view_matrix, lay.b),
         dims=lay.dims,
-        repeat=lay.repeat,
+        repeat=new_rep,
     )
 
 
-def apply_view_backward(lay: Layout, view_matrix: F2Matrix | None) -> Layout:
-    """Pull Layout backward through an invertible Edge.view_matrix."""
+def apply_view_backward(
+    lay: Layout,
+    view_matrix: F2Matrix | None,
+    view_perm: tuple[int, ...] | None = None,
+) -> Layout:
+    """Pull Layout backward through an invertible Edge.view_matrix (inverse-permuting outer repeat when set)."""
+    new_rep = _permute_repeat(lay.repeat, view_perm, inverse=True)
     if view_matrix is None or view_matrix.is_identity():
-        return lay
+        return Layout(M=lay.M, b=lay.b, dims=lay.dims, repeat=new_rep) if new_rep != lay.repeat else lay
     inv_v = invert_f2(view_matrix)
     if inv_v is None:
         raise ValueError("Non-invertible view_matrix cannot be pulled backward")
@@ -227,7 +254,7 @@ def apply_view_backward(lay: Layout, view_matrix: F2Matrix | None) -> Layout:
         M=matmul_f2(inv_v, lay.M),
         b=matvec_f2(inv_v, lay.b),
         dims=lay.dims,
-        repeat=lay.repeat,
+        repeat=new_rep,
     )
 
 
@@ -238,6 +265,13 @@ def check_affine_preserves_box(P: F2Matrix, c: int, valid_shape: tuple[int, ...]
     # Fast exact path: if every dim is a power of 2, B_valid is the entire F2 hypercube -> every bijection preserves it!
     if all(d > 0 and (d & (d - 1)) == 0 for d in valid_shape):
         return invert_f2(P) is not None
+
+    # Repeat-factored 8-multiple tile (`d = atom * R`, `atom = d & -d >= 8`, e.g., N=48, 96, 192):
+    # P operates strictly inside the power-of-2 atom box F_2^{m_atom}, replicated cleanly across R strips!
+    if all(d > 0 and ((d & -d) == d or (d & -d) >= 8) for d in valid_shape):
+        atom_bits = sum(((d & -d).bit_length() - 1) for d in valid_shape if d > 1)
+        if P.n_rows == atom_bits:
+            return invert_f2(P) is not None
 
     # General tail-block check: verify each non-power-of-2 axis stays fixed (identity on its bit slice)
     # or check directly when total box size is small.
@@ -810,8 +844,11 @@ def derive_intra_tile_pack_matrix(
     `0 .. n_f0_strip_bits-1` so `ld.shared.v4` / `ld.global.v4` is 100% 128-bit coalesced with zero scalar loads,
     while preserving identity high-order strip tiling across arbitrary global shapes `(N % strip_H == 0, K % strip_W == 0)`.
     """
-    h, w = int(tile_shape[0]), int(tile_shape[1])
-    if h <= 0 or w <= 0 or (h & (h - 1)) != 0 or (w & (w - 1)) != 0:
+    h_full, w_full = int(tile_shape[0]), int(tile_shape[1])
+    if h_full <= 0 or w_full <= 0:
+        return None
+    h, w = (h_full & -h_full), (w_full & -w_full)
+    if (h != h_full and h < 8) or (w != w_full and w < 8):
         return None
     bh = h.bit_length() - 1
     bw = w.bit_length() - 1

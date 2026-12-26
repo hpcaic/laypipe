@@ -10,7 +10,9 @@ Solves the Layout x Pipeline 2x2 discrete Nash trap without blind Cartesian blow
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import time
 from typing import Any, Callable
 
 from laypipe.core.ir import (
@@ -92,7 +94,12 @@ def layout_family_tag(layout: LayoutPlan) -> str:
 def pipeline_mode_tag(pipe: PipelinePlan) -> str:
     """Compact human-readable structural tag for a `PipelinePlan`."""
     if pipe.warp_specialize:
-        pm_short = {"consumer": "c", "producer_unified": "pu", "producer_split": "ps"}.get(pipe.prep_mode, "c")
+        pm_short = {
+            "consumer": "c",
+            "producer_unified": "pu",
+            "producer_split": "ps",
+            "producer_transpose": "pt",
+        }.get(pipe.prep_mode, "c")
         n_v = len(set(pipe.versions.values())) if pipe.versions else 1
         base = f"ws_{pm_short}_d{pipe.num_stages}_{n_v}v"
         if pipe.num_consumer_groups == 2:
@@ -104,8 +111,12 @@ def pipeline_mode_tag(pipe: PipelinePlan) -> str:
             base += "_lu"
     if pipe.k_sub_stages > 1:
         base += f"_k{pipe.k_sub_stages}"
+    elif pipe.cross_iter_compute_overlap:
+        base += "_cm"
     elif pipe.async_wgmma_overlap:
         base += "_aw"
+    if pipe.causal_mask_peel:
+        base += "_cp"
     return base
 
 
@@ -141,7 +152,12 @@ def loop_weighted_score(
 
     # Keep stage progression strictly monotonic (`0.05 * s`) within each structural pipeline mode
     stage_tiebreak = 0.05 * min(4, max(1, pipe.num_stages))
-    prep_tiebreak = {"consumer": 0.0, "producer_unified": 0.5, "producer_split": 0.6}.get(
+    prep_tiebreak = {
+        "consumer": 0.0,
+        "producer_transpose": -0.02,
+        "producer_unified": 0.5,
+        "producer_split": 0.6,
+    }.get(
         pipe.prep_mode, 0.0
     )
 
@@ -153,6 +169,9 @@ def loop_weighted_score(
             roofline_bonus -= 0.032 if not pipe.ping_pong else 0.028
         else:
             roofline_bonus -= 0.012
+    if pipe.cross_iter_compute_overlap and sg.can_cross_iter_compute_overlap:
+        # Cross-iter modulo schedule overlaps GEMM1[k+1] || SFU[k] || GEMM2[k] with wait_wgmma(1)
+        roofline_bonus -= 0.014 if pipe.num_consumer_groups == 1 else 0.006
     has_inloop_mech3 = any(c.loop_depth > 0 and "mech3" in c.call_action for c in plan.layout.contracts.values())
     if pipe.async_wgmma_overlap and sg.can_async_wgmma_overlap and pipe.k_sub_stages == 1:
         # Multi-GEMM async WGMMA overlap (`WGMMA(Cg) || dequant(Wu)`, `Q@K + Qpe@Kpe`) beats Sub-K on multi-GEMM!
@@ -168,17 +187,14 @@ def loop_weighted_score(
     if len(set(pipe.versions.values())) >= 2 and over_2cta_cliff == 0 and can_2cta_regs:
         # Knapsack asymmetric depths that keep SMEM under 2-CTA cliff while deepening critical buffers
         roofline_bonus -= 0.008
-    if (not pipe.warp_specialize) and pipe.per_buf_last_use_prefetch and (not has_inloop_mech3) and graph.frontend != "tilelang":
+    if (not pipe.warp_specialize) and pipe.per_buf_last_use_prefetch and (not has_inloop_mech3):
         # Per-buffer `last_use` prefetch hides TMA latency in 1G loops without scratch-bridge reg pressure
         roofline_bonus -= 0.006
     if pipe.warp_specialize and any(bool(se.get("early_release", False)) for se in pipe.sync_edges):
-        # Reward explicit Early_Release sync scheduling (on TileLang, reserve for 2-CTA-eligible asymmetric
-        # depths so 8-warp WS 2-buffer GEMMs prefer the lighter fused-barrier WS schedule when symmetric fits).
-        if graph.frontend != "tilelang" or (len(set(pipe.versions.values())) >= 2 and can_2cta_regs):
-            roofline_bonus -= 0.004
+        # Reward explicit Early_Release sync scheduling
+        roofline_bonus -= 0.004
     elif (
-        graph.frontend == "tilelang"
-        and pipe.warp_specialize
+        pipe.warp_specialize
         and (not pipe.sync_edges)
         and pipe.prep_mode == "consumer"
         and pipe.k_sub_stages == 1
@@ -239,15 +255,16 @@ def suggest_ws_reg_profile(
       `total_cta_regs <= arch.reg_file_per_sm // 2` — unlocking `2 CTA/SM`!
     """
     pipe = plan.pipeline
-    if not (arch.supports_ws and pipe.warp_specialize and pipe.prep_mode == "consumer"):
+    if not (arch.supports_ws and pipe.warp_specialize and pipe.prep_mode in ("consumer", "producer_transpose")):
         return None
     cons_threads = pipe.num_warps * arch.warp_size
     prod_threads = 4 * arch.warp_size
     if cons_threads <= 0:
         return None
 
+    min_prod_r = 56 if pipe.prep_mode == "producer_transpose" else 24
     if mode == "rescue":
-        prod_r = 24
+        prod_r = min_prod_r
         max_cons = ((arch.reg_file_per_sm - prod_threads * prod_r) // cons_threads) // 8 * 8
         cons_r = min(240, max(64, max_cons))
         cand = (prod_r, cons_r)
@@ -264,7 +281,7 @@ def suggest_ws_reg_profile(
             return None
         # Need total CTA regs <= reg_file_per_sm // 2 to co-schedule 2 CTAs/SM
         half_file = arch.reg_file_per_sm // 2
-        prod_r = 24
+        prod_r = min_prod_r
         max_2cta_cons = ((half_file - prod_threads * prod_r) // cons_threads) // 8 * 8
         need_cons = ((ledger.regs_per_thread + 7) // 8) * 8
         if need_cons > max_2cta_cons or max_2cta_cons < 48:
@@ -308,7 +325,7 @@ def build_conditional_joint_pool(
             sg = materialize_sched_graph(g, lp, arch)
             for pipe in pipes:
                 profiles: list[tuple[int, int] | None] = [None]
-                if include_ws_profiles and pipe.warp_specialize and pipe.sync_edges and arch.ws_reg_profiles:
+                if include_ws_profiles and pipe.warp_specialize and pipe.sync_edges and arch.ws_reg_profiles and pipe.prep_mode != "producer_transpose":
                     profiles.append(arch.ws_reg_profiles[1] if len(arch.ws_reg_profiles) > 1 else arch.ws_reg_profiles[0])
                 for rp in profiles:
                     mode_tag = pipeline_mode_tag(pipe)
@@ -540,15 +557,18 @@ def ptxas_guided_tune(
     include_native: bool = True,
     include_ws_profiles: bool = True,
     enable_dynamic_setmaxnreg: bool | None = None,
+    compile_workers: int = 1,
 ) -> TuneResult:
     """Execute contract-driven conditional joint tuning with IR SHA-256 dedup, `ptxas`-First cliff pruning,
-    and `ptxas`-feedback dynamic `setmaxnreg` refinement (spill rescue + 2-CTA occupancy unlock).
+    `ptxas`-feedback dynamic `setmaxnreg` refinement (spill rescue + 2-CTA occupancy unlock), and optional
+    parallel wave compilation (`compile_workers > 1`) with strictly serialized main-thread GPU timing.
 
     Callbacks (100% backend-agnostic):
     - `compile_fn(joint_plan) -> (artifact, ledger, ir_sha256)`
     - `bench_fn(artifact, joint_plan) -> (t_call_ms, t_prep_ms, max_err, ok)`
     """
     use_dyn_nreg = bool(include_ws_profiles) if enable_dynamic_setmaxnreg is None else bool(enable_dynamic_setmaxnreg)
+    n_workers = max(1, int(compile_workers))
     pool = build_conditional_joint_pool(
         graph_by_tile, arch,
         max_stages=max_stages,
@@ -571,6 +591,7 @@ def ptxas_guided_tune(
     compile_fails = 0
     reg_refinements = 0
     tried_reg_refines: set[tuple] = set()
+    compile_wall_s = 0.0
 
     def _family_key(jp: JointPlan) -> tuple:
         p = jp.pipeline
@@ -593,26 +614,24 @@ def ptxas_guided_tune(
         measured.append(rec)
         return rec
 
-    for jp in shortlist:
-        if len(measured) >= budget:
-            break
-        fam = _family_key(jp)
-        if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
-            pruned_ptxas += 1
-            killed_skipped.append(jp)
-            continue
-
+    def _safe_compile(jp: JointPlan) -> tuple[bool, Any]:
         try:
-            art, ledger, ir_sha = compile_fn(jp)
-        except Exception:
-            compile_fails += 1
-            continue
+            return True, compile_fn(jp)
+        except Exception as exc:
+            return False, exc
 
+    def _consume_compiled(jp: JointPlan, ok_c: bool, payload: Any) -> None:
+        nonlocal pruned_ptxas, deduped, compile_fails, reg_refinements, compile_wall_s
+        if not ok_c:
+            compile_fails += 1
+            return
+        art, ledger, ir_sha = payload
         if ir_sha in seen_ir:
             deduped += 1
-            continue
+            return
         seen_ir.add(ir_sha)
 
+        fam = _family_key(jp)
         # ptxas-First real hardware-cliff gate BEFORE GPU timing!
         is_spill = ledger.spill_bytes > arch.max_tolerable_spill_bytes
         is_smem_oom = ledger.smem_bytes > arch.smem_cap_bytes
@@ -641,17 +660,20 @@ def ptxas_guided_tune(
                     tile=jp.tile, layout=jp.layout, pipeline=jp.pipeline,
                     reg_profile=rp_rescue, tag=f"{jp.tag}_r{rp_rescue[0]}_{rp_rescue[1]}",
                 )
-                try:
-                    art_r, led_r, sha_r = compile_fn(jp_r)
+                t0 = time.perf_counter()
+                ok_r, pay_r = _safe_compile(jp_r)
+                compile_wall_s += time.perf_counter() - t0
+                if ok_r:
+                    art_r, led_r, sha_r = pay_r
                     if sha_r not in seen_ir:
                         seen_ir.add(sha_r)
                         if led_r.spill_bytes <= arch.max_tolerable_spill_bytes and led_r.smem_bytes <= arch.smem_cap_bytes:
                             reg_refinements += 1
                             _try_measure(jp_r, art_r, led_r, sha_r)
-                            continue
+                            return
                         if led_r.smem_bytes <= arch.smem_cap_bytes and led_r.spill_bytes < ledger.spill_bytes:
                             spilled_fallback.append((jp_r, art_r, led_r, sha_r))
-                except Exception:
+                else:
                     compile_fails += 1
 
         if is_smem_oom or ((not jp.layout.native_equivalent) and (is_spill or is_fake_async)):
@@ -660,7 +682,7 @@ def ptxas_guided_tune(
             prev_min = killed_min_stage.get(fam, 10**9)
             killed_min_stage[fam] = min(prev_min, jp.pipeline.num_stages)
             pruned_ptxas += 1
-            continue
+            return
 
         rec = _try_measure(jp, art, ledger, ir_sha)
 
@@ -680,8 +702,11 @@ def ptxas_guided_tune(
                     tile=jp.tile, layout=jp.layout, pipeline=jp.pipeline,
                     reg_profile=rp_occ, tag=f"{jp.tag}_r{rp_occ[0]}_{rp_occ[1]}",
                 )
-                try:
-                    art_o, led_o, sha_o = compile_fn(jp_o)
+                t0 = time.perf_counter()
+                ok_o, pay_o = _safe_compile(jp_o)
+                compile_wall_s += time.perf_counter() - t0
+                if ok_o:
+                    art_o, led_o, sha_o = pay_o
                     if (
                         sha_o not in seen_ir
                         and led_o.spill_bytes <= arch.max_tolerable_spill_bytes
@@ -690,8 +715,54 @@ def ptxas_guided_tune(
                         seen_ir.add(sha_o)
                         reg_refinements += 1
                         _try_measure(jp_o, art_o, led_o, sha_o)
-                except Exception:
+                else:
                     compile_fails += 1
+
+    if n_workers <= 1:
+        for jp in shortlist:
+            if len(measured) >= budget:
+                break
+            fam = _family_key(jp)
+            if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
+                pruned_ptxas += 1
+                killed_skipped.append(jp)
+                continue
+            t0 = time.perf_counter()
+            ok_c, pay_c = _safe_compile(jp)
+            compile_wall_s += time.perf_counter() - t0
+            _consume_compiled(jp, ok_c, pay_c)
+    else:
+        cursor = 0
+        n_short = len(shortlist)
+        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="lp-comp") as executor:
+            while cursor < n_short and len(measured) < budget:
+                rem_budget = max(1, budget - len(measured))
+                wave_cap = min(n_workers, rem_budget)
+                wave: list[JointPlan] = []
+                while cursor < n_short and len(wave) < wave_cap:
+                    jp = shortlist[cursor]
+                    cursor += 1
+                    fam = _family_key(jp)
+                    if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
+                        pruned_ptxas += 1
+                        killed_skipped.append(jp)
+                        continue
+                    wave.append(jp)
+                if not wave:
+                    break
+                t0 = time.perf_counter()
+                futs = [executor.submit(_safe_compile, jp) for jp in wave]
+                wave_results = [f.result() for f in futs]
+                compile_wall_s += time.perf_counter() - t0
+                for jp, (ok_c, pay_c) in zip(wave, wave_results):
+                    if len(measured) >= budget:
+                        break
+                    fam = _family_key(jp)
+                    if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
+                        pruned_ptxas += 1
+                        killed_skipped.append(jp)
+                        continue
+                    _consume_compiled(jp, ok_c, pay_c)
 
     # Inherent-spill fallback (e.g., DeepSeek-V3 MLA D=512 where `acc_o` alone occupies >=256 regs/thread,
     # making 0B spill physically impossible for every non-OOM plan): adaptively relax spill ceiling to
@@ -708,11 +779,13 @@ def ptxas_guided_tune(
         for jp_k in killed_skipped:
             if len(measured) >= budget:
                 break
-            try:
-                art_k, led_k, sha_k = compile_fn(jp_k)
-            except Exception:
+            t0 = time.perf_counter()
+            ok_k, pay_k = _safe_compile(jp_k)
+            compile_wall_s += time.perf_counter() - t0
+            if not ok_k:
                 compile_fails += 1
                 continue
+            art_k, led_k, sha_k = pay_k
             if sha_k in seen_ir:
                 deduped += 1
                 continue
@@ -735,5 +808,7 @@ def ptxas_guided_tune(
             "measured_count": len(measured),
             "killed_families": len(killed_min_stage),
             "reg_refinements": reg_refinements,
+            "compile_workers": n_workers,
+            "compile_wall_s": round(compile_wall_s, 4),
         },
     )

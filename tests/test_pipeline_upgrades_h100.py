@@ -10,8 +10,6 @@ Covers:
    on GF(2)-prepacked Marlin & Gated GEMM, and Multi-Depth Knapsack 1-Group & WS on DeepSeek-V3 MLA.
 """
 
-from __future__ import annotations
-
 import math
 import pytest
 import torch
@@ -551,3 +549,576 @@ def test_triton_rs_wgmma_sync_no_war_race():
             launch()
             torch.cuda.synchronize()
             assert (Y - ref).abs().max().item() < 2e-2
+
+
+@pytest.mark.skipif(not _is_h100(), reason="Requires Hopper H100 GPU")
+def test_tilelang_2consumer_pingpong_and_core_parity_h100():
+    """Verify Core is 100% DSL-agnostic and TileLang honors 2-Consumer Split-M + Cross-WG Ping-Pong + producer_transpose."""
+    import math
+    import pathlib
+    import tilelang.language as T
+    from benchmarks.bench_joint_ablation import _make_fp8_fa_online_v_pf
+    from laypipe.backends.tilelang import extract_graph, lower_and_compile
+
+    # 1. Core must contain zero `graph.frontend` branches
+    core_dir = pathlib.Path(__file__).resolve().parents[1] / "laypipe" / "core"
+    for p in core_dir.glob("*.py"):
+        src = p.read_text(encoding="utf-8")
+        assert ".frontend ==" not in src and ".frontend !=" not in src, f"Core frontend branch in {p.name}"
+
+    torch.manual_seed(7)
+    BH, S, D = 4, 512, 128
+    scale = 1.4426950408889634 / math.sqrt(D)
+
+    def _pf16_fn(Q_t, K_t, V_t, O_t):
+        with T.Kernel(S // 128, BH, threads=256) as (bx, by):
+            Q_s = T.alloc_shared((128, D), "float16")
+            K_s = T.alloc_shared((64, D), "float16")
+            V_s = T.alloc_shared((64, D), "float16")
+            S_f = T.alloc_fragment((128, 64), "float16")
+            acc_s = T.alloc_fragment((128, 64), "float32")
+            acc_o = T.alloc_fragment((128, D), "float32")
+            O_s = T.alloc_shared((128, D), "float16")
+            m_max = T.alloc_fragment((128,), "float32")
+            m_prev = T.alloc_fragment((128,), "float32")
+            m_scale = T.alloc_fragment((128,), "float32")
+            s_sum = T.alloc_fragment((128,), "float32")
+            logsum = T.alloc_fragment((128,), "float32")
+            T.copy(Q_t[by, bx * 128:(bx + 1) * 128, :], Q_s)
+            T.fill(acc_o, 0.0)
+            T.fill(logsum, 0.0)
+            T.fill(m_max, -1e9)
+            for k in T.Pipelined(S // 64, num_stages=2):
+                T.copy(K_t[by, k * 64:(k + 1) * 64, :], K_s)
+                T.copy(V_t[by, k * 64:(k + 1) * 64, :], V_s)
+                T.gemm(Q_s, K_s, acc_s, transpose_B=True, clear_accum=True)
+                T.copy(m_max, m_prev)
+                T.reduce_max(acc_s, m_max, dim=1, clear=False)
+                for i in T.Parallel(128):
+                    m_scale[i] = T.exp2((m_prev[i] - m_max[i]) * scale)
+                for i, j in T.Parallel(128, 64):
+                    acc_s[i, j] = T.exp2((acc_s[i, j] - m_max[i]) * scale)
+                T.reduce_sum(acc_s, s_sum, dim=1)
+                for i in T.Parallel(128):
+                    logsum[i] = logsum[i] * m_scale[i] + s_sum[i]
+                T.copy(acc_s, S_f)
+                for i, j in T.Parallel(128, D):
+                    acc_o[i, j] *= m_scale[i]
+                T.gemm(S_f, V_s, acc_o)
+            for i, j in T.Parallel(128, D):
+                acc_o[i, j] /= logsum[i]
+            T.copy(acc_o, O_s)
+            T.copy(O_s, O_t[by, bx * 128:(bx + 1) * 128, :])
+
+    _pf16_fn.__annotations__ = {
+        "Q_t": T.Tensor((BH, S, D), "float16"),
+        "K_t": T.Tensor((BH, S, D), "float16"),
+        "V_t": T.Tensor((BH, S, D), "float16"),
+        "O_t": T.Tensor((BH, S, D), "float16"),
+    }
+    pf16 = T.prim_func(_pf16_fn)
+
+    # 2. TileLang FP16 FlashAttention: 2-Consumer Split-M & Ping-Pong via T.WSSchedule + shared.barrier
+    g16 = extract_graph(pf16, static_weights=(), arch=H100_SPEC)
+    _, plans16 = solve_graph_layouts(g16, H100_SPEC)
+    lp16 = next(p for p in plans16 if not p.native_equivalent)
+    sg16 = materialize_sched_graph(g16, lp16, H100_SPEC)
+    assert sg16.can_split_m_2cons
+    pipes16 = synthesize_pipelines(g16, lp16, H100_SPEC, max_stages=3, num_warps=8)
+
+    Q16 = torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.2
+    K16 = torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.2
+    V16 = torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.2
+    ref16 = torch.nn.functional.scaled_dot_product_attention(
+        Q16.unsqueeze(0), K16.unsqueeze(0), V16.unsqueeze(0), scale=D ** -0.5
+    ).squeeze(0)
+
+    for pp_flag in (False, True):
+        pp = next(p for p in pipes16 if p.warp_specialize and p.num_consumer_groups == 2 and p.ping_pong == pp_flag and p.num_stages == 2)
+        art = lower_and_compile(pf16, JointPlan({"BM": 128, "BN": 64}, lp16, pp), graph=g16, arch=H100_SPEC)
+        assert art.ledger.spill_bytes == 0
+        assert ("lp_pp_tok" in art.cuda_source) == pp_flag
+        O16 = torch.empty(BH, S, D, device="cuda", dtype=torch.float16)
+        for _ in range(10):
+            O16.zero_()
+            art.kernel(Q16, K16, V16, O16)
+        torch.cuda.synchronize()
+        assert (O16 - ref16).abs().max().item() < 1e-3
+
+    # 3. TileLang FP8 FlashAttention V:(S,D): producer_transpose + 2-Consumer + Ping-Pong (zero ld.b8, zero spill)
+    from benchmarks.bench_joint_ablation import is_all_g2s_tma_layout
+    pf8 = _make_fp8_fa_online_v_pf(BH, S, S, D, 128, 64, 256)
+    g8 = extract_graph(pf8, static_weights=(), arch=H100_SPEC)
+    _, plans8 = solve_graph_layouts(g8, H100_SPEC)
+    lp8 = next(p for p in plans8 if (not p.native_equivalent) and is_all_g2s_tma_layout(g8, p))
+    pipes8 = synthesize_pipelines(g8, lp8, H100_SPEC, max_stages=3, num_warps=8)
+    pp8 = next(
+        p for p in pipes8
+        if p.warp_specialize and p.prep_mode == "producer_transpose" and p.num_consumer_groups == 2 and p.ping_pong and p.num_stages == 2
+    )
+    art8 = lower_and_compile(pf8, JointPlan({"BM": 128, "BN": 64}, lp8, pp8), graph=g8, arch=H100_SPEC, extract_ptx=True)
+    assert art8.ledger.spill_bytes == 0
+    assert "lp_pp_tok" in art8.cuda_source
+    Q8 = (torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    K8 = (torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    V8 = (torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.25).to(torch.float8_e4m3fn)
+    ref8 = torch.nn.functional.scaled_dot_product_attention(
+        Q8.float().unsqueeze(0), K8.float().unsqueeze(0), V8.float().unsqueeze(0), scale=D ** -0.5
+    ).squeeze(0).half()
+    O8 = torch.empty(BH, S, D, device="cuda", dtype=torch.float16)
+    for _ in range(10):
+        O8.zero_()
+        art8.kernel(Q8, K8, V8, O8)
+    torch.cuda.synchronize()
+    assert (O8 - ref8).abs().max().item() < 5e-3
+
+    # 4. Cross-Iteration Compute Modulo Scheduling (`cross_iter_compute_overlap=True`, `wait_wgmma(1)`) on TileLang
+    pp16_cm = next(
+        p for p in pipes16
+        if p.warp_specialize and p.num_consumer_groups == 2 and p.cross_iter_compute_overlap and p.num_stages == 2
+    )
+    art16_cm = lower_and_compile(pf16, JointPlan({"BM": 128, "BN": 64}, lp16, pp16_cm), graph=g16, arch=H100_SPEC)
+    assert art16_cm.ledger.spill_bytes == 0
+    assert "wait_wgmma<1>" in art16_cm.cuda_source
+    O16_cm = torch.empty(BH, S, D, device="cuda", dtype=torch.float16)
+    for _ in range(10):
+        O16_cm.zero_()
+        art16_cm.kernel(Q16, K16, V16, O16_cm)
+    torch.cuda.synchronize()
+    assert (O16_cm - ref16).abs().max().item() < 1e-3
+
+
+def test_causal_mask_peeling_parity_h100():
+    """Verify Causal Attention dynamic loop peeling (`causal_mask_peel=True`, `_cp` & `_cm_cp`) on BOTH
+    Triton/Gluon and TileLang backends with identical synthesized tags and exact H100 accuracy."""
+    import torch
+    import triton
+    import triton.language as tl
+    from triton.tools.tensor_descriptor import TensorDescriptor
+    import tilelang.language as T
+    from laypipe import H100_SPEC, JointPlan, solve_graph_layouts, synthesize_pipelines
+    from laypipe.backends.triton import extract_graph as tr_extract, lower_and_compile as tr_compile
+    from laypipe.backends.tilelang import extract_graph as tl_extract, lower_and_compile as tl_compile
+    from laypipe.core.tuner import pipeline_mode_tag
+
+    BH, S, D, BM, BN = 2, 512, 128, 128, 64
+    sm_scale = D ** -0.5
+
+    @triton.jit
+    def _tr_causal_fa(Q_d, K_d, V_d, O_d, S_len, BM: tl.constexpr, BN: tl.constexpr, D: tl.constexpr, SM_SCALE: tl.constexpr):
+        pid_m = tl.program_id(0)
+        pid_bh = tl.program_id(1)
+        q_off = pid_bh * S_len + pid_m * BM
+        kv_base = pid_bh * S_len
+        q = Q_d.load([q_off, 0])
+        m_i = tl.full([BM], float("-inf"), dtype=tl.float32)
+        l_i = tl.zeros([BM], dtype=tl.float32)
+        acc = tl.zeros([BM, D], dtype=tl.float32)
+        offs_m = pid_m * BM + tl.arange(0, BM)
+        k_end = tl.minimum(S_len, (pid_m + 1) * BM)
+        for k in range(0, k_end, BN):
+            k_t = K_d.load([kv_base + k, 0])
+            qk = tl.dot(q, tl.trans(k_t)) * SM_SCALE
+            offs_n = k + tl.arange(0, BN)
+            qk = tl.where(offs_m[:, None] >= offs_n[None, :], qk, -1.0e9)
+            m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
+            p = tl.exp(qk - m_ij[:, None])
+            alpha = tl.exp(m_i - m_ij)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = V_d.load([kv_base + k, 0])
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v)
+            m_i = m_ij
+        acc = acc / l_i[:, None]
+        O_d.store([q_off, 0], acc.to(tl.float16))
+
+    @T.prim_func
+    def _tl_causal_fa(
+        Q: T.Tensor((BH, S, D), "float16"),
+        K: T.Tensor((BH, S, D), "float16"),
+        V: T.Tensor((BH, S, D), "float16"),
+        O: T.Tensor((BH, S, D), "float16"),
+    ):
+        with T.Kernel(S // BM, BH, threads=256) as (bx, by):
+            Q_s = T.alloc_shared((BM, D), "float16")
+            K_s = T.alloc_shared((BN, D), "float16")
+            V_s = T.alloc_shared((BN, D), "float16")
+            acc_s = T.alloc_fragment((BM, BN), "float32")
+            acc_p = T.alloc_fragment((BM, BN), "float16")
+            acc_o = T.alloc_fragment((BM, D), "float32")
+            m_i = T.alloc_fragment((BM,), "float32")
+            m_prev = T.alloc_fragment((BM,), "float32")
+            l_i = T.alloc_fragment((BM,), "float32")
+            l_cur = T.alloc_fragment((BM,), "float32")
+            m_scale = T.alloc_fragment((BM,), "float32")
+            O_s = T.alloc_shared((BM, D), "float16")
+            T.copy(Q[by, bx * BM, 0], Q_s)
+            T.fill(acc_o, 0.0)
+            T.fill(l_i, 0.0)
+            T.fill(m_i, -1.0e9)
+            loop_range = T.ceildiv((bx + 1) * BM, BN)
+            for k in T.Pipelined(loop_range, num_stages=2):
+                T.copy(K[by, k * BN, 0], K_s)
+                T.gemm(Q_s, K_s, acc_s, transpose_B=True, clear_accum=True)
+                for i, j in T.Parallel(BM, BN):
+                    acc_s[i, j] = T.if_then_else(bx * BM + i >= k * BN + j, acc_s[i, j] * sm_scale, -1.0e9)
+                T.copy(m_i, m_prev)
+                T.reduce_max(acc_s, m_i, dim=1, clear=False)
+                for i in T.Parallel(BM):
+                    m_scale[i] = T.exp(m_prev[i] - m_i[i])
+                for i, j in T.Parallel(BM, BN):
+                    acc_s[i, j] = T.exp(acc_s[i, j] - m_i[i])
+                T.reduce_sum(acc_s, l_cur, dim=1, clear=True)
+                for i in T.Parallel(BM):
+                    l_i[i] = l_i[i] * m_scale[i] + l_cur[i]
+                for i, j in T.Parallel(BM, D):
+                    acc_o[i, j] = acc_o[i, j] * m_scale[i]
+                for i, j in T.Parallel(BM, BN):
+                    acc_p[i, j] = T.cast(acc_s[i, j], "float16")
+                T.copy(V[by, k * BN, 0], V_s)
+                T.gemm(acc_p, V_s, acc_o)
+            for i, j in T.Parallel(BM, D):
+                acc_o[i, j] = acc_o[i, j] / l_i[i]
+            T.copy(acc_o, O_s)
+            T.copy(O_s, O[by, bx * BM, 0])
+
+    torch.manual_seed(7)
+    Q = torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.25
+    K = torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.25
+    V = torch.randn(BH, S, D, device="cuda", dtype=torch.float16) * 0.25
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        Q.float().unsqueeze(0), K.float().unsqueeze(0), V.float().unsqueeze(0),
+        is_causal=True, scale=sm_scale,
+    ).squeeze(0).half()
+
+    Q2, K2, V2 = Q.reshape(BH * S, D).contiguous(), K.reshape(BH * S, D).contiguous(), V.reshape(BH * S, D).contiguous()
+    O_tr = torch.empty_like(Q2)
+    Qd, Kd, Vd, Od = (
+        TensorDescriptor.from_tensor(Q2, [BM, D]),
+        TensorDescriptor.from_tensor(K2, [BN, D]),
+        TensorDescriptor.from_tensor(V2, [BN, D]),
+        TensorDescriptor.from_tensor(O_tr, [BM, D]),
+    )
+    g_tr = tr_extract(
+        _tr_causal_fa, (Qd, Kd, Vd, Od, S),
+        constexprs={"BM": BM, "BN": BN, "D": D, "SM_SCALE": sm_scale}, grid=(S // BM, BH), num_warps=8, arch=H100_SPEC,
+    )
+    g_tl = tl_extract(_tl_causal_fa, arch=H100_SPEC)
+    _, lps_tr = solve_graph_layouts(g_tr, H100_SPEC)
+    _, lps_tl = solve_graph_layouts(g_tl, H100_SPEC)
+    lp_tr = next(p for p in lps_tr if all(p.contracts[e.id].scope == "shared" for e in g_tr.edges.values() if g_tr.nodes[e.src_op].kind == "load"))
+    lp_tl = next(p for p in lps_tl if all(p.contracts[e.id].scope == "shared" for e in g_tl.edges.values() if g_tl.nodes[e.src_op].kind == "load"))
+    pipes_tr = synthesize_pipelines(g_tr, lp_tr, H100_SPEC, max_stages=3, num_warps=8)
+    pipes_tl = synthesize_pipelines(g_tl, lp_tl, H100_SPEC, max_stages=3, num_warps=8)
+    assert all(p.causal_mask_peel for p in pipes_tr) and all(p.causal_mask_peel for p in pipes_tl)
+    assert sorted(pipeline_mode_tag(p) for p in pipes_tr) == sorted(pipeline_mode_tag(p) for p in pipes_tl)
+
+    # Verify Modulo + Causal Peeling (`_cm_cp`) on BOTH Triton/Gluon and TileLang
+    pp_tr = next(p for p in pipes_tr if p.warp_specialize and p.num_consumer_groups == 2 and p.cross_iter_compute_overlap and p.num_stages == 2)
+    art_tr = tr_compile(
+        _tr_causal_fa, JointPlan({}, lp_tr, pp_tr),
+        sample_args=(Qd, Kd, Vd, Od, S),
+        constexprs={"BM": BM, "BN": BN, "D": D, "SM_SCALE": sm_scale}, grid=(S // BM, BH), arch=H100_SPEC, graph=g_tr,
+    )
+    art_tr.prepare_launch(Q2, K2, V2, O_tr, S)()
+    torch.cuda.synchronize()
+    assert (O_tr.reshape(BH, S, D) - ref).abs().max().item() < 1e-3
+
+    pp_tl = next(p for p in pipes_tl if p.warp_specialize and p.num_consumer_groups == 2 and p.cross_iter_compute_overlap and p.num_stages == 2)
+    art_tl = tl_compile(_tl_causal_fa, JointPlan({}, lp_tl, pp_tl), graph=g_tl, arch=H100_SPEC)
+    O_tl = torch.empty(BH, S, D, device="cuda", dtype=torch.float16)
+    art_tl.kernel(Q, K, V, O_tl)
+    torch.cuda.synchronize()
+    assert (O_tl - ref).abs().max().item() < 1e-3
+
+
+def test_generic_subbyte_and_group_blockwise_scale_h100():
+    """Verify generic parameterized sub-byte (`W4A16 g=128` & `W2A16 g=128`) and DeepSeek-V3 FP8
+    Blockwise (`1x128` Sa + `128x128` Sb) end-to-end across BOTH Triton/Gluon and TileLang on H100."""
+    import re
+    import torch
+    import triton
+    import triton.language as tl
+    from triton.tools.tensor_descriptor import TensorDescriptor
+    import tilelang.language as T
+    from laypipe import H100_SPEC, JointPlan, solve_graph_layouts, synthesize_pipelines
+    from laypipe.backends.triton import extract_graph as tr_extract, lower_and_compile as tr_compile
+    from laypipe.backends.tilelang import extract_graph as tl_extract, lower_and_compile as tl_compile
+    from laypipe.runtime.repack import _pack_subbyte_last_dim
+
+    M, N, K, BM, BN, BK, G = 256, 256, 256, 64, 64, 64, 128
+
+    @triton.jit
+    def _tr_w4(X_d, Wq_d, S_ptr, Y_d, K, N, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, G: tl.constexpr):
+        pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+        offs_n = pid_n * BN + tl.arange(0, BN)
+        acc = tl.zeros([BM, BN], dtype=tl.float32)
+        for k in range(0, K, BK):
+            x = X_d.load([pid_m * BM, k])
+            wq = Wq_d.load([k, pid_n * (BN // 2)])
+            w = tl.interleave((wq & 0x0F).to(tl.float16) - 8.0, ((wq >> 4) & 0x0F).to(tl.float16) - 8.0)
+            s = tl.load(S_ptr + (k // G) * N + offs_n)
+            acc = tl.dot(x, w * s[None, :], acc=acc)
+        Y_d.store([pid_m * BM, pid_n * BN], acc.to(tl.float16))
+
+    @triton.jit
+    def _tr_w2(X_d, Wq_d, S_ptr, Y_d, K, N, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, G: tl.constexpr):
+        pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+        offs_n = pid_n * BN + tl.arange(0, BN)
+        acc = tl.zeros([BM, BN], dtype=tl.float32)
+        for k in range(0, K, BK):
+            x = X_d.load([pid_m * BM, k])
+            wq = Wq_d.load([k, pid_n * (BN // 4)])
+            w0 = (wq & 0x03).to(tl.float16) - 2.0
+            w1 = ((wq >> 2) & 0x03).to(tl.float16) - 2.0
+            w2 = ((wq >> 4) & 0x03).to(tl.float16) - 2.0
+            w3 = ((wq >> 6) & 0x03).to(tl.float16) - 2.0
+            w = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
+            s = tl.load(S_ptr + (k // G) * N + offs_n)
+            acc = tl.dot(x, w * s[None, :], acc=acc)
+        Y_d.store([pid_m * BM, pid_n * BN], acc.to(tl.float16))
+
+    @T.prim_func
+    def _tl_w4_g128(
+        X: T.Tensor((M, K), "float16"),
+        Wq: T.Tensor((K, N), "uint4"),
+        S: T.Tensor((K // G, N), "float16"),
+        Y: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=128) as (bx, by):
+            X_s = T.alloc_shared((BM, BK), "float16")
+            Wq_s = T.alloc_shared((BK, BN), "uint4")
+            W_f = T.alloc_fragment((BK, BN), "float16")
+            W_s = T.alloc_shared((BK, BN), "float16")
+            C_f = T.alloc_fragment((BM, BN), "float32")
+            C_s = T.alloc_shared((BM, BN), "float16")
+            T.clear(C_f)
+            for k in T.Pipelined(K // BK, num_stages=3):
+                T.copy(X[by * BM, k * BK], X_s)
+                T.copy(Wq[k * BK, bx * BN], Wq_s)
+                for i, j in T.Parallel(BK, BN):
+                    W_f[i, j] = (T.cast(Wq_s[i, j], "float16") - T.float16(8.0)) * S[(k * BK) // G, bx * BN + j]
+                T.copy(W_f, W_s)
+                T.gemm(X_s, W_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, Y[by * BM, bx * BN])
+
+    torch.manual_seed(3)
+    X = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.2
+    S_g = torch.rand(K // G, N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    W4 = torch.randint(0, 16, (K, N), device="cuda", dtype=torch.uint8)
+    Wq4_p = _pack_subbyte_last_dim(W4, 4)
+    ref4 = (X.float() @ ((W4.float() - 8.0) * S_g.float().repeat_interleave(G, dim=0))).half()
+
+    # 1. Triton/Gluon W4A16 g=128 (`lds128 >= 1`, `shfl == 0`, `sp == 0`)
+    Y_tmp = torch.empty(M, N, device="cuda", dtype=torch.float16)
+    Xd, W4d, Yd = TensorDescriptor.from_tensor(X, [BM, BK]), TensorDescriptor.from_tensor(Wq4_p, [BK, BN // 2]), TensorDescriptor.from_tensor(Y_tmp, [BM, BN])
+    g4_tr = tr_extract(_tr_w4, (Xd, W4d, S_g, Yd, K, N), constexprs={"BM": BM, "BN": BN, "BK": BK, "G": G}, static_weights=("Wq_d",), arch=H100_SPEC)
+    _, lps4_tr = solve_graph_layouts(g4_tr, H100_SPEC)
+    lp4_tr = next(p for p in lps4_tr if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites) and p.contracts[0].scope == "shared" and p.contracts[0].prep_action is not None)
+    pp4_tr = next(p for p in synthesize_pipelines(g4_tr, lp4_tr, H100_SPEC) if (not p.warp_specialize) and p.k_sub_stages == 1 and p.num_stages == 3)
+    art4_tr = tr_compile(_tr_w4, JointPlan({}, lp4_tr, pp4_tr), sample_args=(Xd, W4d, S_g, Yd, K, N), constexprs={"BM": BM, "BN": BN, "BK": BK, "G": G}, grid=(M // BM, N // BN), arch=H100_SPEC, graph=g4_tr)
+    art4_tr.prepare_launch(X, Wq4_p, S_g, Y_tmp, K, N)()
+    torch.cuda.synchronize()
+    assert (Y_tmp - ref4).abs().max().item() < 5e-2
+    ptx4_tr = art4_tr.compiled.asm.get("ptx", "")
+    assert len(re.findall(r"ld\.shared\.v4\.b32|ld\.shared\.b128", ptx4_tr)) >= 1
+    assert len(re.findall(r"shfl\.sync", ptx4_tr)) == 0 and art4_tr.ledger.spill_bytes == 0
+
+    # 2. Triton/Gluon W2A16 g=128 (`pack_factor=4`, zero W2-specific hardcoding!)
+    W2 = torch.randint(0, 4, (K, N), device="cuda", dtype=torch.uint8)
+    Wq2_p = _pack_subbyte_last_dim(W2, 2)
+    ref2 = (X.float() @ ((W2.float() - 2.0) * S_g.float().repeat_interleave(G, dim=0))).half()
+    W2d = TensorDescriptor.from_tensor(Wq2_p, [BK, BN // 4])
+    g2_tr = tr_extract(_tr_w2, (Xd, W2d, S_g, Yd, K, N), constexprs={"BM": BM, "BN": BN, "BK": BK, "G": G}, static_weights=("Wq_d",), arch=H100_SPEC)
+    _, lps2_tr = solve_graph_layouts(g2_tr, H100_SPEC)
+    lp2_tr = next(p for p in lps2_tr if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites) and p.contracts[0].scope == "shared" and p.contracts[0].prep_action is not None)
+    pp2_tr = next(p for p in synthesize_pipelines(g2_tr, lp2_tr, H100_SPEC) if (not p.warp_specialize) and p.k_sub_stages == 1 and p.num_stages == 3)
+    art2_tr = tr_compile(_tr_w2, JointPlan({}, lp2_tr, pp2_tr), sample_args=(Xd, W2d, S_g, Yd, K, N), constexprs={"BM": BM, "BN": BN, "BK": BK, "G": G}, grid=(M // BM, N // BN), arch=H100_SPEC, graph=g2_tr)
+    Y_w2 = torch.empty_like(Y_tmp)
+    art2_tr.prepare_launch(X, Wq2_p, S_g, Y_w2, K, N)()
+    torch.cuda.synchronize()
+    assert (Y_w2 - ref2).abs().max().item() < 5e-2
+    assert art2_tr.ledger.spill_bytes == 0
+
+    # 3. TileLang W4A16 g=128 (auto-disables TMA for uint4 + 128-bit PrepackHBM)
+    g4_tl = tl_extract(_tl_w4_g128, static_weights=("Wq",), arch=H100_SPEC)
+    _, lps4_tl = solve_graph_layouts(g4_tl, H100_SPEC)
+    wq_eid = next(e.id for e in g4_tl.edges.values() if g4_tl.nodes[e.src_op].kind == "load" and g4_tl.nodes[e.src_op].hbm_boundary.tensor_name == "Wq")
+    lp4_tl = next(p for p in lps4_tl if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites) and p.contracts[wq_eid].scope == "shared" and p.contracts[wq_eid].prep_action is not None)
+    pp4_tl = next(p for p in synthesize_pipelines(g4_tl, lp4_tl, H100_SPEC) if (not p.warp_specialize) and p.num_stages == 3 and p.k_sub_stages == 1)
+    art4_tl = tl_compile(_tl_w4_g128, JointPlan({}, lp4_tl, pp4_tl), graph=g4_tl, arch=H100_SPEC, extract_ptx=True)
+    Y_tl = torch.empty_like(Y_tmp)
+    art4_tl.kernel(X, art4_tl.repack_fns["Wq"](Wq4_p), S_g, Y_tl)
+    torch.cuda.synchronize()
+    assert (Y_tl - ref4).abs().max().item() < 5e-2
+    assert len(re.findall(r"ld\.shared(?:\.\w+)*\.v4", str(art4_tl.kernel._get_ptx()))) >= 1
+
+    # 4. DeepSeek-V3 FP8 Blockwise (`1x128` Sa + `128x128` Sb) on BOTH Triton/Gluon and TileLang
+    DM, DN, DK, DBM, DBN, DBK = 256, 256, 256, 128, 128, 128
+
+    @triton.jit
+    def _tr_ds_fp8(Ad, Bd, Sa_p, Sb_p, Cd, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+        pm, pn = tl.program_id(0), tl.program_id(1)
+        om = pm * BM + tl.arange(0, BM)
+        kblks, nblks = K // BK, N // BN
+        acc = tl.zeros([BM, BN], dtype=tl.float32)
+        for k in range(0, K, BK):
+            a = Ad.load([pm * BM, k])
+            b = Bd.load([pn * BN, k])
+            kb = k // BK
+            sa = tl.load(Sa_p + om * kblks + kb)
+            sb = tl.load(Sb_p + kb * nblks + pn)
+            acc = acc + tl.dot(a, tl.trans(b)) * (sa[:, None] * sb)
+        Cd.store([pm * BM, pn * BN], acc.to(tl.float16))
+
+    @T.prim_func
+    def _tl_ds_fp8(
+        A: T.Tensor((DM, DK), "float8_e4m3fn"),
+        B: T.Tensor((DN, DK), "float8_e4m3fn"),
+        Sa: T.Tensor((DM, DK // DBK), "float32"),
+        Sb: T.Tensor((DK // DBK, DN // DBN), "float32"),
+        C: T.Tensor((DM, DN), "float16"),
+    ):
+        with T.Kernel(DN // DBN, DM // DBM, threads=128) as (bx, by):
+            A_s = T.alloc_shared((DBM, DBK), "float8_e4m3fn")
+            B_s = T.alloc_shared((DBN, DBK), "float8_e4m3fn")
+            C_f = T.alloc_fragment((DBM, DBN), "float32")
+            Acc_f = T.alloc_fragment((DBM, DBN), "float32")
+            C_s = T.alloc_shared((DBM, DBN), "float16")
+            T.clear(Acc_f)
+            for k in T.Pipelined(DK // DBK, num_stages=2):
+                T.copy(A[by * DBM, k * DBK], A_s)
+                T.copy(B[bx * DBN, k * DBK], B_s)
+                T.gemm(A_s, B_s, C_f, transpose_B=True, clear_accum=True)
+                for i, j in T.Parallel(DBM, DBN):
+                    Acc_f[i, j] = Acc_f[i, j] + C_f[i, j] * (Sa[by * DBM + i, k] * Sb[k, bx])
+            T.copy(Acc_f, C_s)
+            T.copy(C_s, C[by * DBM, bx * DBN])
+
+    A8 = (torch.randn(DM, DK, device="cuda", dtype=torch.float16) * 0.5).to(torch.float8_e4m3fn)
+    B8 = (torch.randn(DN, DK, device="cuda", dtype=torch.float16) * 0.5).to(torch.float8_e4m3fn)
+    Sa = torch.rand(DM, DK // DBK, device="cuda", dtype=torch.float32) * 0.5 + 0.5
+    Sb = torch.rand(DK // DBK, DN // DBN, device="cuda", dtype=torch.float32) * 0.5 + 0.5
+    C_ref = torch.zeros(DM, DN, device="cuda", dtype=torch.float32)
+    for kb in range(DK // DBK):
+        C_ref += (A8[:, kb * DBK:(kb + 1) * DBK].float() @ B8[:, kb * DBK:(kb + 1) * DBK].float().T) * (Sa[:, kb:kb + 1] * Sb[kb].repeat_interleave(DBN)[None, :])
+    C_ref = C_ref.half()
+
+    C_tr = torch.empty(DM, DN, device="cuda", dtype=torch.float16)
+    Ad, Bd, Cd = TensorDescriptor.from_tensor(A8, [DBM, DBK]), TensorDescriptor.from_tensor(B8, [DBN, DBK]), TensorDescriptor.from_tensor(C_tr, [DBM, DBN])
+    gd_tr = tr_extract(_tr_ds_fp8, (Ad, Bd, Sa, Sb, Cd, DM, DN, DK), constexprs={"BM": DBM, "BN": DBN, "BK": DBK}, num_warps=8, arch=H100_SPEC)
+    _, lpsd_tr = solve_graph_layouts(gd_tr, H100_SPEC)
+    lpd_tr = next(p for p in lpsd_tr if all(p.contracts[e.id].scope == "shared" for e in gd_tr.edges.values() if gd_tr.nodes[e.src_op].kind == "load" and len(e.shape) == 2))
+    ppd_tr = next(p for p in synthesize_pipelines(gd_tr, lpd_tr, H100_SPEC, num_warps=8) if (not p.warp_specialize) and p.num_stages == 2)
+    artd_tr = tr_compile(_tr_ds_fp8, JointPlan({}, lpd_tr, ppd_tr), sample_args=(Ad, Bd, Sa, Sb, Cd, DM, DN, DK), constexprs={"BM": DBM, "BN": DBN, "BK": DBK}, grid=(DM // DBM, DN // DBN), arch=H100_SPEC, graph=gd_tr)
+    artd_tr.prepare_launch(A8, B8, Sa, Sb, C_tr, DM, DN, DK)()
+    torch.cuda.synchronize()
+    assert (C_tr - C_ref).abs().max().item() < 5e-2 and artd_tr.ledger.spill_bytes == 0
+
+    gd_tl = tl_extract(_tl_ds_fp8, arch=H100_SPEC)
+    _, lpsd_tl = solve_graph_layouts(gd_tl, H100_SPEC)
+    lpd_tl = next(p for p in lpsd_tl if all(p.contracts[e.id].scope == "shared" for e in gd_tl.edges.values() if gd_tl.nodes[e.src_op].kind == "load" and len(e.shape) == 2))
+    ppd_tl = next(p for p in synthesize_pipelines(gd_tl, lpd_tl, H100_SPEC) if p.warp_specialize and p.num_stages == 2)
+    artd_tl = tl_compile(_tl_ds_fp8, JointPlan({}, lpd_tl, ppd_tl), graph=gd_tl, arch=H100_SPEC)
+    C_tl = torch.empty(DM, DN, device="cuda", dtype=torch.float16)
+    artd_tl.kernel(A8, B8, Sa, Sb, C_tl)
+    torch.cuda.synchronize()
+    assert (C_tl - C_ref).abs().max().item() < 5e-2
+
+
+def test_gf2_repeat_factor_and_parallel_compile_pool_h100():
+    """Verify GF(2) outer repeat factor (`BN=96`, `BN=192`, Marlin W8A16 `BN=192` dual + 128b PrepackHBM)
+    AND deterministic parallel wave compilation (`compile_workers=4` vs `compile_workers=1`)."""
+    import re
+    import torch
+    import tilelang.language as T
+    from laypipe import H100_SPEC, JointPlan, solve_graph_layouts, synthesize_pipelines
+    from laypipe.backends.tilelang import extract_graph, lower_and_compile, tune_tilelang_kernel
+    from laypipe.core.verify import verify_plan
+
+    M, N, K, BM, BK = 256, 384, 256, 64, 64  # 384 = 4*96 = 2*192
+
+    @T.prim_func
+    def _gemm_n96(A: T.Tensor((M, K), "float16"), B: T.Tensor((K, N), "float16"), C: T.Tensor((M, N), "float16")):
+        with T.Kernel(N // 96, M // BM, threads=128) as (bx, by):
+            A_s = T.alloc_shared((BM, BK), "float16")
+            B_s = T.alloc_shared((BK, 96), "float16")
+            C_f = T.alloc_fragment((BM, 96), "float32")
+            C_s = T.alloc_shared((BM, 96), "float16")
+            T.clear(C_f)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(A[by * BM, k * BK], A_s)
+                T.copy(B[k * BK, bx * 96], B_s)
+                T.gemm(A_s, B_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, C[by * BM, bx * 96])
+
+    @T.prim_func
+    def _marlin_n192(
+        X: T.Tensor((M, K), "float16"),
+        Wq: T.Tensor((K, N), "int8"),
+        S: T.Tensor((N,), "float16"),
+        Y: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(N // 192, M // BM, threads=128) as (bx, by):
+            X_s = T.alloc_shared((BM, BK), "float16")
+            Wq_s = T.alloc_shared((BK, 192), "int8")
+            W_f = T.alloc_fragment((BK, 192), "float16")
+            W_s = T.alloc_shared((BK, 192), "float16")
+            Sc_f = T.alloc_fragment((192,), "float16")
+            C_f = T.alloc_fragment((BM, 192), "float32")
+            C_s = T.alloc_shared((BM, 192), "float16")
+            T.clear(C_f)
+            T.copy(S[bx * 192], Sc_f)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(X[by * BM, k * BK], X_s)
+                T.copy(Wq[k * BK, bx * 192], Wq_s)
+                for i, j in T.Parallel(BK, 192):
+                    W_f[i, j] = T.cast(Wq_s[i, j], "float16") * Sc_f[j]
+                T.copy(W_f, W_s)
+                T.gemm(X_s, W_s, C_f)
+            T.copy(C_f, C_s)
+            T.copy(C_s, Y[by * BM, bx * 192])
+
+    torch.manual_seed(9)
+    A = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.1
+    B = torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.1
+    C_ref = (A.float() @ B.float()).half()
+
+    # 1. BN=96 FP16 GEMM (`repeat=(1, 3)`, Route B1 fragment lock!)
+    g96 = extract_graph(_gemm_n96, arch=H100_SPEC)
+    _, lps96 = solve_graph_layouts(g96, H100_SPEC)
+    assert lps96 and all(verify_plan(g96, lp, H100_SPEC)[0] for lp in lps96)
+    lp96 = next(p for p in lps96 if all(p.contracts[e.id].scope == "shared" for e in g96.edges.values() if g96.nodes[e.src_op].kind == "load"))
+    assert lp96.mutated_layouts[1].repeat == (1, 3)
+    pp96 = next(p for p in synthesize_pipelines(g96, lp96, H100_SPEC) if (not p.warp_specialize) and p.num_stages == 2)
+    art96 = lower_and_compile(_gemm_n96, JointPlan({}, lp96, pp96), graph=g96, arch=H100_SPEC)
+    C96 = torch.empty(M, N, device="cuda", dtype=torch.float16)
+    art96.kernel(A, B, C96)
+    torch.cuda.synchronize()
+    assert (C96 - C_ref).abs().max().item() < 2e-3
+
+    # 2. BN=192 Marlin W8A16 (`repeat=(3, 1)`, wgmma_bilinear_dual + 128b PrepackHBM + Route B1 fragment lock!)
+    Wq8 = torch.randint(-8, 8, (K, N), device="cuda", dtype=torch.int8)
+    Sc = torch.rand(N, device="cuda", dtype=torch.float16) * 0.2 + 0.1
+    Y_ref8 = (A.float() @ (Wq8.float() * Sc.float()[None, :])).half()
+    g192 = extract_graph(_marlin_n192, static_weights=("Wq",), arch=H100_SPEC)
+    _, lps192 = solve_graph_layouts(g192, H100_SPEC)
+    wq_eid = next(e.id for e in g192.edges.values() if g192.nodes[e.src_op].kind == "load" and g192.nodes[e.src_op].hbm_boundary.tensor_name == "Wq")
+    lp192 = next(p for p in lps192 if any(rw.get("kind") == "wgmma_bilinear_dual" for rw in p.rewrites) and p.contracts[wq_eid].scope == "shared" and p.contracts[wq_eid].prep_action is not None)
+    pp192 = next(p for p in synthesize_pipelines(g192, lp192, H100_SPEC) if (not p.warp_specialize) and p.num_stages == 2 and p.k_sub_stages == 1)
+    art192 = lower_and_compile(_marlin_n192, JointPlan({}, lp192, pp192), graph=g192, arch=H100_SPEC, extract_ptx=True)
+    Y192 = torch.empty(M, N, device="cuda", dtype=torch.float16)
+    art192.kernel(A, art192.repack_fns["Wq"](Wq8), Sc, Y192)
+    torch.cuda.synchronize()
+    assert (Y192 - Y_ref8).abs().max().item() < 2e-2
+    assert len(re.findall(r"ld\.shared(?:\.\w+)*\.v4", str(art192.kernel._get_ptx()))) >= 1
+    assert art192.ledger.spill_bytes == 0
+
+    # 3. Deterministic parallel wave compilation pool (`compile_workers=4` matches `compile_workers=1` IR sequence!)
+    C_t = torch.empty(M, N, device="cuda", dtype=torch.float16)
+    r1 = tune_tilelang_kernel(_gemm_n96, (A, B, C_t), arch=H100_SPEC, max_measure=4, per_bucket=2, extract_ptx=False, bench_warmup=2, bench_rep=5, compile_workers=1)
+    r4 = tune_tilelang_kernel(_gemm_n96, (A, B, C_t), arch=H100_SPEC, max_measure=4, per_bucket=2, extract_ptx=False, bench_warmup=2, bench_rep=5, compile_workers=4)
+    assert r1.best is not None and r4.best is not None
+    assert r4.stats["compile_workers"] == 4
+    assert [m.ir_sha256 for m in r1.measured] == [m.ir_sha256 for m in r4.measured]

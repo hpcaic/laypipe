@@ -51,6 +51,7 @@ def _analyze_tir_stmt(
     stmt: Any,
     global_names: set[str],
     shared_names: set[str],
+    local_names: set[str] | None = None,
 ) -> _StmtInfo:
     """Extract exact buffer read/write sets and op kind for a single TIR loop-body statement."""
     from tvm import tirx
@@ -108,14 +109,26 @@ def _analyze_tir_stmt(
 
         def _visit(n: Any) -> None:
             if isinstance(n, tirx.BufferLoad):
-                reads_s.add(str(n.buffer.name))
+                bn = str(n.buffer.name)
+                if not local_names or bn not in local_names:
+                    reads_s.add(bn)
             elif isinstance(n, tirx.BufferStore):
-                writes_s.add(str(n.buffer.name))
+                bn = str(n.buffer.name)
+                if not local_names or bn not in local_names:
+                    writes_s.add(bn)
             elif isinstance(n, tirx.Call) and str(n.op.name).startswith("tl."):
                 has_tl_call[0] = True
 
         post_order_visit(stmt.body, _visit)
         return _StmtInfo("parallel", frozenset(reads_s), frozenset(writes_s), has_tl_call[0])
+
+    if (
+        isinstance(stmt, tirx.IfThenElse)
+        and stmt.else_case is None
+        and isinstance(stmt.then_case, tirx.For)
+        and int(stmt.then_case.kind) == int(tirx.ForKind.PARALLEL)
+    ):
+        return _analyze_tir_stmt(stmt.then_case, global_names, shared_names, local_names)
 
     used = _collect_used_buffer_names(stmt)
     return _StmtInfo("other", frozenset(used), frozenset(used), True)
@@ -315,6 +328,7 @@ def _apply_subk_micro_pipeline(
     allocs = {str(b.name): b for b in root.alloc_buffers}
     shared_names = {bn for bn, b in allocs.items() if "shared" in str(b.scope())}
     frag_names = {bn for bn, b in allocs.items() if "fragment" in str(b.scope())}
+    local_names = {bn for bn, b in allocs.items() if str(b.scope()) == "local"}
 
     stmts = list(root.body.seq) if isinstance(root.body, tirx.SeqStmt) else [root.body]
     pipelined_idxs = [
@@ -326,7 +340,7 @@ def _apply_subk_micro_pipeline(
     loop_idx = pipelined_idxs[0]
     k_for = stmts[loop_idx]
     body_stmts = list(k_for.body.seq) if isinstance(k_for.body, tirx.SeqStmt) else [k_for.body]
-    infos = [_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts]
+    infos = [_analyze_tir_stmt(st, global_names, shared_names, local_names) for st in body_stmts]
 
     root_other_used: set[str] = set()
     for idx, st in enumerate(stmts):
@@ -381,7 +395,7 @@ def _apply_subk_micro_pipeline(
                 if len(frag_reads_2d) == 1 and new_body_stmts:
                     mid_name = frag_reads_2d[0]
                     cand_prev = new_body_stmts[-1]
-                    cand_prev_inf = _analyze_tir_stmt(cand_prev, global_names, shared_names)
+                    cand_prev_inf = _analyze_tir_stmt(cand_prev, global_names, shared_names, local_names)
                     mid_other_uses = any(
                         (mid_name in infos[j].reads or mid_name in infos[j].writes)
                         for j in range(len(body_stmts))
@@ -642,6 +656,7 @@ def _apply_async_wgmma_overlap(prim_func: Any, arch: Any | None = None) -> Any:
 
     global_names = {str(b.name) for b in prim_func.buffer_map.values()}
     shared_names = {str(b.name) for b in root.alloc_buffers if "shared" in str(b.scope())}
+    local_names = {str(b.name) for b in root.alloc_buffers if str(b.scope()) == "local"}
 
     stmts = list(root.body.seq) if isinstance(root.body, tirx.SeqStmt) else [root.body]
     pipelined_idxs = [
@@ -653,7 +668,7 @@ def _apply_async_wgmma_overlap(prim_func: Any, arch: Any | None = None) -> Any:
     loop_idx = pipelined_idxs[0]
     k_for = stmts[loop_idx]
     body_stmts = list(k_for.body.seq) if isinstance(k_for.body, tirx.SeqStmt) else [k_for.body]
-    infos = [_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts]
+    infos = [_analyze_tir_stmt(st, global_names, shared_names, local_names) for st in body_stmts]
 
     gemm_idxs = [idx for idx, inf in enumerate(infos) if inf.kind == "gemm"]
     if len(gemm_idxs) < 2:
@@ -743,12 +758,15 @@ def _lower_1group_pipeline(prim_func: Any, pipeline: PipelinePlan) -> Any:
 
     global_names = {str(b.name) for b in prim_func.buffer_map.values()}
     shared_names = {str(b.name) for b in root.alloc_buffers if "shared" in str(b.scope())}
+    local_names = {str(b.name) for b in root.alloc_buffers if str(b.scope()) == "local"}
 
     def _rw_for(node: Any) -> Any:
         if not (isinstance(node, tirx.For) and node.annotations and "num_stages" in node.annotations):
             return None
         body_stmts = list(node.body.seq) if isinstance(node.body, tirx.SeqStmt) else [node.body]
-        infos = _propagate_async_wgmma_deps([_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts])
+        infos = _propagate_async_wgmma_deps(
+            [_analyze_tir_stmt(st, global_names, shared_names, local_names) for st in body_stmts]
+        )
         g2s_idxs = [idx for idx, inf in enumerate(infos) if inf.kind == "g2s"]
         comp_idxs = [idx for idx, inf in enumerate(infos) if inf.kind != "g2s"]
         if not (g2s_idxs and comp_idxs):
@@ -909,6 +927,226 @@ def _detect_tir_prep_ops(
     return [idx for idx in prep_indices if idx in prep_set]
 
 
+def _find_launch_thread_x_var(prim_func: Any) -> Any | None:
+    """Locate the TIR `tx = T.launch_thread_idx(0)` variable bound outside `tilelang_root`."""
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import post_order_visit
+
+    found: list[Any] = []
+
+    def _visit(n: Any) -> None:
+        if found:
+            return
+        if type(n).__name__ == "Bind" and isinstance(n.value, tirx.Call):
+            if str(n.value.op.name) == "tl.launch_thread_idx" and n.value.args and _as_int(n.value.args[0], -1) == 0:
+                found.append(n.var)
+
+    post_order_visit(prim_func.body, _visit)
+    return found[0] if found else None
+
+
+def _enforce_full_row_policy_in_stmt(stmt: Any, min_m: int) -> Any:
+    """Force `GemmWarpPolicy.FullRow (1)` on eligible `tl.gemm`/`tl.wgmma_gemm` calls so 2-WG Consumers split M cleanly."""
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import ir_transform
+
+    def _rw_call(node: Any) -> Any:
+        op = str(node.op.name)
+        if op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py", "tl.tileop.wgmma_gemm", "tl.wgmma_gemm"):
+            args = list(node.args)
+            if len(args) > 8:
+                m_dim = _as_int(args[5], 0)
+                if m_dim >= min_m and m_dim % min_m == 0 and _as_int(args[8], 0) != 1:
+                    args[8] = tirx.IntImm("int32", 1)
+                    anns = getattr(node, "annotations", None)
+                    return tirx.Call(node.dtype, node.op, args, anns)
+        return None
+
+    return ir_transform(stmt, None, _rw_call, ["tirx.Call"])
+
+
+def _replace_buf_in_stmt(stmt: Any, old_buf: Any, new_buf: Any, *, reads_only: bool = False) -> Any:
+    """Replace accesses to `old_buf` with `new_buf` (all accesses, or read accesses only)."""
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import ir_transform
+
+    old_data = old_buf.data
+
+    def _rw_load(node: Any) -> Any:
+        if node.buffer.data.same_as(old_data):
+            return tirx.BufferLoad(new_buf, node.indices, node.predicate)
+        return None
+
+    def _rw_store(node: Any) -> Any:
+        if (not reads_only) and node.buffer.data.same_as(old_data):
+            return tirx.BufferStore(new_buf, node.value, node.indices, node.predicate)
+        return None
+
+    def _rw_call(node: Any) -> Any:
+        if str(node.op.name) == "tl.region" and len(node.args) >= 2:
+            load_arg = node.args[0]
+            if isinstance(load_arg, tirx.BufferLoad) and load_arg.buffer.data.same_as(old_data):
+                mask = _as_int(node.args[1], 3)
+                if (not reads_only) or (mask == 1):
+                    new_args = [tirx.BufferLoad(new_buf, load_arg.indices, load_arg.predicate)] + list(node.args[1:])
+                    return tirx.Call(node.dtype, node.op, new_args, getattr(node, "annotations", None))
+        return None
+
+    out = ir_transform(stmt, None, _rw_call, ["tirx.Call"])
+    out = ir_transform(out, None, _rw_load, ["tirx.BufferLoad"])
+    if not reads_only:
+        out = ir_transform(out, None, _rw_store, ["tirx.BufferStore"])
+    return out
+
+
+def _try_build_cross_iter_modulo_consumer(
+    body_stmts: list[Any],
+    infos: list[_StmtInfo],
+    cons_orig_indices: list[int],
+    cons_piped_bufs: list[str],
+    allocs: dict[str, Any],
+    k_for: Any,
+) -> dict[str, Any] | None:
+    """Detect and construct TileLang `T.WSSchedule` cross-iteration compute modulo lowering:
+    - `stage=0`: `wait(K)` -> async `GEMM1 -> acc_s_next` -> `wait_wgmma(k==0 ? 0 : 1)` -> `release(K)` -> `SFU1(acc_s_next -> acc_s)`
+    - `stage=1`: `wait(V)` -> `SFU2 + async GEMM2` (`lp_cm_pv_blk`, single `delta=1` block!) -> `wait_wgmma(0)` -> `release(V)`.
+    """
+    import tilelang.language as T
+    from tvm import tirx
+
+    gemm_js = [j for j in cons_orig_indices if infos[j].kind == "gemm"]
+    if len(gemm_js) != 2:
+        return None
+    qk_j, pv_j = gemm_js[0], gemm_js[1]
+    qk_call = body_stmts[qk_j].value
+    pv_call = body_stmts[pv_j].value
+    if not (isinstance(qk_call, tirx.Call) and isinstance(pv_call, tirx.Call)):
+        return None
+    qk_clear = bool(_as_int(qk_call.args[9], 0)) if len(qk_call.args) > 9 else False
+    if not qk_clear:
+        return None
+    if len(infos[qk_j].writes) != 1 or len(infos[pv_j].writes) != 1:
+        return None
+    acc_s_name = next(iter(infos[qk_j].writes))
+    acc_o_name = next(iter(infos[pv_j].writes))
+    if acc_s_name == acc_o_name or acc_s_name not in allocs:
+        return None
+    acc_s_buf = allocs[acc_s_name]
+    if "fragment" not in str(acc_s_buf.scope()):
+        return None
+
+    piped_set = set(cons_piped_bufs)
+    k_bufs = [pb for pb in cons_piped_bufs if pb in infos[qk_j].reads]
+    if not k_bufs:
+        return None
+    k_set = set(k_bufs)
+    v_bufs = [pb for pb in cons_piped_bufs if pb not in k_set]
+    if not v_bufs:
+        return None
+    v_set = set(v_bufs)
+
+    other_js = [j for j in cons_orig_indices if j not in (qk_j, pv_j)]
+    pv_a_bufs = {r for r in infos[pv_j].reads if r not in v_set and r != acc_o_name}
+
+    sfu2_set: set[int] = set()
+    for j in other_js:
+        rw = infos[j].reads | infos[j].writes
+        if (acc_o_name in rw) or (infos[j].writes & pv_a_bufs) or (infos[j].reads & v_set):
+            sfu2_set.add(j)
+    # Forward closure inside `other_js` from `sfu2_set` (excluding `acc_s_name`)
+    changed = True
+    while changed:
+        changed = False
+        s2_written = set().union(*(infos[j].writes for j in sfu2_set)) - {acc_s_name} if sfu2_set else set()
+        for j in other_js:
+            if j not in sfu2_set and (infos[j].reads & s2_written):
+                sfu2_set.add(j)
+                changed = True
+
+    sfu2_js = [j for j in other_js if j in sfu2_set]
+    sfu1_js = [j for j in other_js if j not in sfu2_set]
+    if not sfu1_js:
+        return None
+    # Soundness: `sfu1` must not touch `v_bufs` or `acc_o`; `sfu2` must not touch `k_bufs`
+    for j in sfu1_js:
+        if (infos[j].reads | infos[j].writes) & (v_set | {acc_o_name}):
+            return None
+    for j in sfu2_js:
+        if (infos[j].reads | infos[j].writes) & k_set:
+            return None
+
+    next_name = f"{acc_s_name}_next"
+    suf = 0
+    while next_name in allocs:
+        suf += 1
+        next_name = f"{acc_s_name}_next_{suf}"
+    acc_s_next = tirx.decl_buffer(
+        shape=list(acc_s_buf.shape), dtype=acc_s_buf.dtype, name=next_name, scope=str(acc_s_buf.scope()),
+    )
+
+    # Rewrite QK -> async wgmma_gemm into `acc_s_next`
+    qk_async = _make_wgmma_call_from_gemm(qk_call, use_async=True)
+    qk_rewritten = _replace_buf_in_stmt(qk_async, acc_s_buf, acc_s_next, reads_only=False)
+
+    # Rewrite SFU1: everything strictly before the LAST `acc_s`-writing op (e.g. causal mask + reduce_max)
+    # maps ALL `acc_s -> acc_s_next`; the LAST `acc_s`-writing op (e.g. exp2) reads `acc_s_next` and writes `acc_s`;
+    # subsequent ops (e.g. reduce_sum) read `acc_s` untouched!
+    acc_s_writers = [idx for idx, j in enumerate(sfu1_js) if acc_s_name in infos[j].writes]
+    if not acc_s_writers:
+        return None
+    last_w_pos = acc_s_writers[-1]
+    sfu1_stmts: list[Any] = []
+    for idx, j in enumerate(sfu1_js):
+        st = body_stmts[j]
+        if idx < last_w_pos:
+            st = _replace_buf_in_stmt(st, acc_s_buf, acc_s_next, reads_only=False)
+        elif idx == last_w_pos:
+            st = _replace_buf_in_stmt(st, acc_s_buf, acc_s_next, reads_only=True)
+        sfu1_stmts.append(st)
+    sfu1_blk = tirx.SeqStmt(sfu1_stmts) if len(sfu1_stmts) > 1 else sfu1_stmts[0]
+
+    # Bundle SFU2 + async PV into one op so `MaterializeWSSchedule` assigns all of them `delta = 1`!
+    pv_async = _make_wgmma_call_from_gemm(pv_call, use_async=True)
+    pv_blk_stmts = [body_stmts[j] for j in sfu2_js] + [pv_async]
+    pv_blk = tirx.SeqStmt(pv_blk_stmts) if len(pv_blk_stmts) > 1 else pv_blk_stmts[0]
+
+    k_var = k_for.loop_var
+    zero_i = tirx.IntImm("int32", 0)
+    k_iter = k_var if _as_int(k_for.min, -1) == 0 else (k_var - k_for.min)
+    wait_qk = tirx.IfThenElse(tirx.EQ(k_iter, zero_i), _make_wait_wgmma_stmt(0), _make_wait_wgmma_stmt(1))
+    wait_pv = tirx.IfThenElse(k_iter > zero_i, _make_wait_wgmma_stmt(0), None)
+
+    cons_tagged = [
+        _tag_ws_stmt(qk_rewritten, "lp_cm_qk"),
+        _tag_ws_stmt(pv_blk, "lp_cm_pv_blk"),
+        _tag_ws_stmt(wait_qk, "lp_cm_wait_qk"),
+        _tag_ws_stmt(sfu1_blk, "lp_cm_sfu1"),
+        _tag_ws_stmt(wait_pv, "lp_cm_wait_pv"),
+    ]
+    cons_body: list[Any] = []
+    for kb in k_bufs:
+        cons_body.append(T.WSSync.consumer_wait(f"pipe_{kb}", stage=0))
+    cons_body.append("lp_cm_qk")
+    for vb in v_bufs:
+        cons_body.append(T.WSSync.consumer_wait(f"pipe_{vb}", stage=1))
+    cons_body.extend(["lp_cm_pv_blk", "lp_cm_wait_qk"])
+    for kb in k_bufs:
+        cons_body.append(T.WSSync.consumer_release(f"pipe_{kb}", stage=0))
+    cons_body.extend(["lp_cm_sfu1", "lp_cm_wait_pv"])
+    for vb in v_bufs:
+        cons_body.append(T.WSSync.consumer_release(f"pipe_{vb}", stage=1))
+
+    first_use_cm = {kb: 0 for kb in k_bufs}
+    for vb in v_bufs:
+        first_use_cm[vb] = 1
+    return {
+        "extra_alloc": acc_s_next,
+        "cons_tagged": cons_tagged,
+        "cons_body": cons_body,
+        "first_use": first_use_cm,
+    }
+
+
 def _lower_ws_schedule(
     prim_func: Any,
     pipeline: PipelinePlan,
@@ -917,7 +1155,8 @@ def _lower_ws_schedule(
     """Lower WS `PipelinePlan` into typed `T.WSSchedule` with:
     - Dependency-safe `issue_prio` Consumer ordering + exact `first_use` wait & `Early_Release`;
     - Consumer `first_use` urgency Producer ordering + Cliff-Constrained Knapsack per-buffer depths;
-    - Optional Producer Data-Prep Offload (`producer_unified` & `producer_split`);
+    - Optional Producer Data-Prep Offload (`producer_unified`, `producer_split`, `producer_transpose`);
+    - 2-Consumer Split-M (`num_consumer_groups=2` -> `FullRow`) & Cross-WG Ping-Pong (`ping_pong=True` via `shared.barrier`);
     - Dynamic `setmaxnreg` register profiles (`reg_profile`).
     """
     import tilelang.language as T
@@ -927,9 +1166,19 @@ def _lower_ws_schedule(
     if root is None or has_inloop_global_to_frag_copy(prim_func):
         return None
 
+    block_threads = 128
+    if root.annotations and "tl.launch_threads" in root.annotations and root.annotations["tl.launch_threads"]:
+        block_threads = max(32, _as_int(root.annotations["tl.launch_threads"][0], 128))
+    cons_warps = max(4, ((block_threads // 32) + 3) // 4 * 4)
+    total_warps = 4 + cons_warps
+    use_2cons_fullrow = bool(pipeline.num_consumer_groups == 2 and cons_warps >= 8)
+    use_ping_pong = bool(pipeline.ping_pong and pipeline.num_consumer_groups == 2 and cons_warps == 8)
+    use_cross_iter_modulo = bool(pipeline.cross_iter_compute_overlap and not use_ping_pong)
+
     global_names = {str(b.name) for b in prim_func.buffer_map.values()}
     allocs = {str(b.name): b for b in root.alloc_buffers}
     shared_names = {bn for bn, b in allocs.items() if "shared" in str(b.scope())}
+    local_names = {bn for bn, b in allocs.items() if str(b.scope()) == "local"}
 
     stmts = list(root.body.seq) if isinstance(root.body, tirx.SeqStmt) else [root.body]
     pipelined_idxs = [
@@ -941,7 +1190,12 @@ def _lower_ws_schedule(
     loop_idx = pipelined_idxs[0]
     k_for = stmts[loop_idx]
     body_stmts = list(k_for.body.seq) if isinstance(k_for.body, tirx.SeqStmt) else [k_for.body]
-    infos = _propagate_async_wgmma_deps([_analyze_tir_stmt(st, global_names, shared_names) for st in body_stmts])
+    if use_2cons_fullrow:
+        min_m = 64 * (cons_warps // 4)
+        body_stmts = [_enforce_full_row_policy_in_stmt(st, min_m) for st in body_stmts]
+    infos = _propagate_async_wgmma_deps(
+        [_analyze_tir_stmt(st, global_names, shared_names, local_names) for st in body_stmts]
+    )
 
     root_touched_bufs: set[str] = set()
     for idx, st in enumerate(stmts):
@@ -967,7 +1221,11 @@ def _lower_ws_schedule(
     if not g2s_indices:
         return None
 
-    eff_mode = pipeline.prep_mode if pipeline.prep_mode in ("consumer", "producer_unified", "producer_split") else "consumer"
+    eff_mode = (
+        "producer_split"
+        if pipeline.prep_mode == "producer_transpose"
+        else (pipeline.prep_mode if pipeline.prep_mode in ("consumer", "producer_unified", "producer_split") else "consumer")
+    )
     prep_indices: list[int] = []
     if eff_mode in ("producer_unified", "producer_split"):
         prep_indices = _detect_tir_prep_ops(infos, g2s_indices, shared_names, root_touched_bufs)
@@ -1017,50 +1275,111 @@ def _lower_ws_schedule(
     if not cons_piped_bufs:
         return None
 
-    # --- Step 1: Dependency-Safe `issue_prio` Reordering of Consumer Statements ---
-    cons_infos = [infos[j] for j in cons_orig_indices]
-    init_last: dict[str, int] = {}
-    for c_i, cinf in enumerate(cons_infos):
-        for pb in cons_piped_bufs:
-            if pb in cinf.reads:
-                init_last[pb] = c_i
-    early_last_cidxs = {ci for pb, ci in init_last.items() if ci < len(cons_infos) - 1}
+    # --- Step 1: Cross-Iteration Compute Modulo Scheduling OR Dependency-Safe Consumer Reordering ---
+    cm_plan: dict[str, Any] | None = None
+    if use_cross_iter_modulo and eff_mode in ("consumer", "producer_split"):
+        cm_plan = _try_build_cross_iter_modulo_consumer(
+            body_stmts, infos, cons_orig_indices, cons_piped_bufs, allocs, k_for,
+        )
 
-    def _prio_cons(ci: int) -> tuple[int, int]:
-        inf = cons_infos[ci]
-        if inf.kind in ("gemm", "wgmma_async"):
-            return (3, 0)
-        if ci in early_last_cidxs:
-            return (2, 0)
-        if inf.kind in ("parallel", "smem_copy", "reduce"):
-            return (1, 0)
-        return (0, 0)
+    pp_tok_buf: Any | None = None
+    pp_gemm_cpos: int | None = None
+    if cm_plan is not None:
+        # Replace Consumer-only tagged statements with modulo-scheduled QK/PV/SFU1/wait ops
+        non_cons_tagged = [tagged_body[j] for j in range(len(body_stmts)) if j in g2s_set or j in prep_set]
+        tagged_body = non_cons_tagged + cm_plan["cons_tagged"]
+        cons_body = cm_plan["cons_body"]
+        first_use = cm_plan["first_use"]
+    else:
+        cons_infos = [infos[j] for j in cons_orig_indices]
+        init_last: dict[str, int] = {}
+        for c_i, cinf in enumerate(cons_infos):
+            for pb in cons_piped_bufs:
+                if pb in cinf.reads:
+                    init_last[pb] = c_i
+        early_last_cidxs = {ci for pb, ci in init_last.items() if ci < len(cons_infos) - 1}
 
-    cons_sched_rel = _schedule_tir_stmts(cons_infos, _prio_cons)
-    cons_sched = [cons_orig_indices[r] for r in cons_sched_rel]
+        def _prio_cons(ci: int) -> tuple[int, int]:
+            inf = cons_infos[ci]
+            if inf.kind in ("gemm", "wgmma_async"):
+                return (3, 0)
+            if ci in early_last_cidxs:
+                return (2, 0)
+            if inf.kind in ("parallel", "smem_copy", "reduce"):
+                return (1, 0)
+            return (0, 0)
 
-    first_use: dict[str, int] = {}
-    last_use: dict[str, int] = {}
-    for c_pos, orig_j in enumerate(cons_sched):
-        rset = infos[orig_j].reads
-        for pb in cons_piped_bufs:
-            if pb in rset:
-                first_use.setdefault(pb, c_pos)
-                last_use[pb] = c_pos
-    if any(pb not in first_use for pb in cons_piped_bufs):
-        return None
+        cons_sched_rel = _schedule_tir_stmts(cons_infos, _prio_cons)
+        cons_sched = [cons_orig_indices[r] for r in cons_sched_rel]
 
-    cons_body: list[Any] = []
-    for c_pos, orig_j in enumerate(cons_sched):
-        for pb in cons_piped_bufs:
-            if first_use[pb] == c_pos:
-                cons_body.append(T.WSSync.consumer_wait(f"pipe_{pb}", stage=0))
-        cons_body.append(op_ids[orig_j])
-        for pb in cons_piped_bufs:
-            use_early = early_by_buf.get(pb, True)
-            rel_pos = last_use[pb] if use_early else (len(cons_sched) - 1)
-            if rel_pos == c_pos:
-                cons_body.append(T.WSSync.consumer_release(f"pipe_{pb}", stage=0))
+        first_use = {}
+        last_use: dict[str, int] = {}
+        for c_pos, orig_j in enumerate(cons_sched):
+            rset = infos[orig_j].reads
+            for pb in cons_piped_bufs:
+                if pb in rset:
+                    first_use.setdefault(pb, c_pos)
+                    last_use[pb] = c_pos
+        if any(pb not in first_use for pb in cons_piped_bufs):
+            return None
+
+        # Optional Cross-WG Ping-Pong token mbarriers (`tok[0], tok[1]`, count=128) bracketing primary GEMM
+        if use_ping_pong:
+            tx_var = _find_launch_thread_x_var(prim_func)
+            first_g_cpos = next(
+                (c_pos for c_pos, orig_j in enumerate(cons_sched) if infos[orig_j].kind in ("gemm", "wgmma_async")),
+                None,
+            )
+            if tx_var is not None and first_g_cpos is not None:
+                tok_name = "lp_pp_tok"
+                suf = 0
+                while tok_name in allocs:
+                    suf += 1
+                    tok_name = f"lp_pp_tok_{suf}"
+                pp_tok_buf = tirx.decl_buffer(
+                    shape=[tirx.IntImm("int32", 2)], dtype="uint64", name=tok_name, scope="shared.barrier",
+                )
+                k_var = k_for.loop_var
+                zero_i = tirx.IntImm("int32", 0)
+                one_i = tirx.IntImm("int32", 1)
+                k_iter = k_var if _as_int(k_for.min, -1) == 0 else (k_var - k_for.min)
+                wg_sz = tirx.IntImm("int32", 128)
+                wg_expr = tirx.floordiv(tx_var - wg_sz, wg_sz)  # Consumer warps [4..12) -> tx in [128, 384) -> wg in {0, 1}
+                tok0 = tirx.BufferLoad(pp_tok_buf, [zero_i])
+                tok1 = tirx.BufferLoad(pp_tok_buf, [one_i])
+                wait_op = tirx.op.Op.get("tl.mbarrier_wait_parity")
+                arr_op = tirx.op.Op.get("tirx.ptx_arrive_barrier")
+                wait_t0 = tirx.Evaluate(tirx.Call("handle", wait_op, [tok0, tirx.bitwise_and(k_iter, one_i)]))
+                wait_t1 = tirx.IfThenElse(
+                    k_iter > zero_i,
+                    tirx.Evaluate(tirx.Call("handle", wait_op, [tok1, tirx.bitwise_and(k_iter - one_i, one_i)])),
+                    None,
+                )
+                pp_wait_stmt = tirx.IfThenElse(tirx.EQ(wg_expr, one_i), wait_t0, wait_t1)
+                pp_arr_stmt = tirx.IfThenElse(
+                    tirx.EQ(wg_expr, zero_i),
+                    tirx.Evaluate(tirx.Call("void", arr_op, [tok0])),
+                    tirx.Evaluate(tirx.Call("void", arr_op, [tok1])),
+                )
+                tagged_body.append(_tag_ws_stmt(pp_wait_stmt, "lp_pp_wait"))
+                tagged_body.append(_tag_ws_stmt(pp_arr_stmt, "lp_pp_arr"))
+                pp_gemm_cpos = first_g_cpos
+
+        cons_body = []
+        for c_pos, orig_j in enumerate(cons_sched):
+            for pb in cons_piped_bufs:
+                if first_use[pb] == c_pos:
+                    cons_body.append(T.WSSync.consumer_wait(f"pipe_{pb}", stage=0))
+            if pp_gemm_cpos is not None and c_pos == pp_gemm_cpos:
+                cons_body.append("lp_pp_wait")
+            cons_body.append(op_ids[orig_j])
+            if pp_gemm_cpos is not None and c_pos == pp_gemm_cpos:
+                cons_body.append("lp_pp_arr")
+            for pb in cons_piped_bufs:
+                use_early = early_by_buf.get(pb, True)
+                rel_pos = last_use[pb] if use_early else (len(cons_sched) - 1)
+                if rel_pos == c_pos:
+                    cons_body.append(T.WSSync.consumer_release(f"pipe_{pb}", stage=0))
 
     # --- Step 2: Tag ROOT Statements ---
     loop_id = "lp_loop_k"
@@ -1076,17 +1395,15 @@ def _lower_ws_schedule(
             )
             new_root_stmts.append(new_for)
             cons_root_ops.append(loop_id)
+            if cm_plan is not None:
+                new_root_stmts.append(_tag_ws_stmt(_make_wait_wgmma_stmt(0), "lp_cm_epi_wait"))
+                cons_root_ops.append("lp_cm_epi_wait")
         else:
             oid = f"lp_root_{idx}"
             new_root_stmts.append(_tag_ws_stmt(st, oid))
             cons_root_ops.append(oid)
 
-    # --- Step 3: Warp Allocation & Register-File Safe Profiles ---
-    block_threads = 128
-    if root.annotations and "tl.launch_threads" in root.annotations and root.annotations["tl.launch_threads"]:
-        block_threads = max(32, _as_int(root.annotations["tl.launch_threads"][0], 128))
-    cons_warps = max(4, ((block_threads // 32) + 3) // 4 * 4)
-    total_warps = 4 + cons_warps
+    # --- Step 3: Register-File Safe Profiles ---
     if reg_profile is not None:
         prod_nreg = max(24, (int(reg_profile[0]) // 8) * 8)
         cons_nreg = min(240, max(32, (int(reg_profile[1]) // 8) * 8))
@@ -1095,10 +1412,13 @@ def _lower_ws_schedule(
         cons_nreg = min(cons_nreg, max(32, max_safe))
     else:
         # Pure TMA Producer needs only 24 regs (`warpgroup_reg_dealloc<24>` -> 240 regs for Consumer!),
-        # whereas Producer Prep Offload (`producer_unified`/`producer_split`) runs ALU and keeps 40 regs.
-        prod_nreg = 24 if eff_mode == "consumer" else 40
+        # whereas Producer Prep Offload (`producer_unified`/`producer_split`) runs 2D transpose ALU and keeps 56 regs.
+        prod_nreg = 24 if eff_mode == "consumer" else 56
         max_safe_cons = ((64512 - 128 * prod_nreg) // (cons_warps * 32)) // 8 * 8
-        cons_nreg = min(240 if eff_mode == "consumer" else 232, max(32, max_safe_cons))
+        cons_nreg = min(240 if eff_mode == "consumer" else 224, max(32, max_safe_cons))
+        if cm_plan is not None and cons_warps == 8:
+            # 12-warp (384t) launch_bounds caps nvcc at 168 regs/thread; avoid stalling setmaxnreg.inc above 168
+            cons_nreg = min(cons_nreg, 168)
 
     # --- Step 4: Build Role Bodies & Pipelines per `eff_mode` ---
     ws_pipelines: list[Any] = []
@@ -1244,11 +1564,166 @@ def _lower_ws_schedule(
             T.WSScope(T.WSScope.ROOT, root_scope_map),
         ],
     )
+    extra_anns: dict[str, Any] = {"tl.ws_schedule": sched}
+    extra_allocs: list[Any] = []
+    if cm_plan is not None:
+        extra_allocs.append(cm_plan["extra_alloc"])
+    if pp_tok_buf is not None:
+        extra_allocs.append(pp_tok_buf)
+        bar_init = dict(root.annotations["barrier_init"]) if (root.annotations and "barrier_init" in root.annotations) else {}
+        bar_init[pp_tok_buf.data] = [tirx.IntImm("int32", 128), tirx.IntImm("int32", 128)]
+        extra_anns["barrier_init"] = bar_init
+    new_allocs = (list(root.alloc_buffers) + extra_allocs) if extra_allocs else None
     return _update_root_sblock(
         prim_func,
+        new_alloc_buffers=new_allocs,
         new_root_body=tirx.SeqStmt(new_root_stmts),
-        extra_annotations={"tl.ws_schedule": sched},
+        extra_annotations=extra_anns,
     )
+
+
+def _apply_causal_mask_peeling(prim_func: Any) -> Any:
+    """Wrap in-loop 2D causal mask `T.Parallel` statements with a CTA-uniform guard `if k >= main_iters:`.
+
+    For causal attention (`q_base + i >= k * BK + j`), every iteration `k < main_iters` is guaranteed
+    100% unmasked; guarding the mask loop skips 100% of mask ALU (`cmp + sel`) across all main iterations
+    while preserving a single unified TMA pipeline (compatible with 1G, WS, 2C, Ping-Pong, and Modulo!).
+    """
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import post_order_visit
+
+    root = _find_root_sblock(prim_func)
+    if root is None:
+        return prim_func
+
+    stmts = list(root.body.seq) if isinstance(root.body, tirx.SeqStmt) else [root.body]
+    pipelined_idxs = [
+        idx for idx, st in enumerate(stmts)
+        if isinstance(st, tirx.For) and st.annotations and "num_stages" in st.annotations
+    ]
+    if len(pipelined_idxs) != 1:
+        return prim_func
+    loop_idx = pipelined_idxs[0]
+    k_for = stmts[loop_idx]
+    k_var = k_for.loop_var
+    k_name = str(k_var.name)
+    body_stmts = list(k_for.body.seq) if isinstance(k_for.body, tirx.SeqStmt) else [k_for.body]
+
+    def _extract_linear_base_and_step(expr: Any, target_var_name: str) -> tuple[Any, int] | None:
+        """If `expr` is `base + target_var * step` (or `target_var * step`), return `(base_expr, step)`."""
+        if isinstance(expr, tirx.Var) and str(expr.name) == target_var_name:
+            return tirx.IntImm("int32", 0), 1
+        if isinstance(expr, tirx.Mul):
+            if isinstance(expr.a, tirx.Var) and str(expr.a.name) == target_var_name:
+                st_v = _as_int(expr.b, None)
+                if st_v is not None and st_v > 0:
+                    return tirx.IntImm("int32", 0), st_v
+            if isinstance(expr.b, tirx.Var) and str(expr.b.name) == target_var_name:
+                st_v = _as_int(expr.a, None)
+                if st_v is not None and st_v > 0:
+                    return tirx.IntImm("int32", 0), st_v
+        if isinstance(expr, tirx.Add):
+            r_a = _extract_linear_base_and_step(expr.a, target_var_name)
+            if r_a is not None:
+                return expr.b if _as_int(r_a[0], -1) == 0 else (r_a[0] + expr.b), r_a[1]
+            r_b = _extract_linear_base_and_step(expr.b, target_var_name)
+            if r_b is not None:
+                return expr.a if _as_int(r_b[0], -1) == 0 else (expr.a + r_b[0]), r_b[1]
+        return None
+
+    def _try_peel_mask_stmt(st: Any) -> Any | None:
+        if not (isinstance(st, tirx.For) and int(st.kind) == int(tirx.ForKind.PARALLEL)):
+            return None
+        if not (isinstance(st.body, tirx.For) and int(st.body.kind) == int(tirx.ForKind.PARALLEL)):
+            return None
+        i_for, j_for = st, st.body
+        bk = _as_int(j_for.extent, None)
+        if bk is None or bk <= 0:
+            return None
+        stores: list[Any] = []
+        post_order_visit(j_for.body, lambda n: stores.append(n) if isinstance(n, tirx.BufferStore) else None)
+        if len(stores) != 1:
+            return None
+        st_store = stores[0]
+        val = st_store.value
+        cond, t_val, f_val = None, None, None
+        if isinstance(val, tirx.Call) and str(val.op.name) == "tirx.if_then_else" and len(val.args) == 3:
+            cond, t_val, f_val = val.args[0], val.args[1], val.args[2]
+        elif isinstance(val, tirx.Select):
+            cond, t_val, f_val = val.condition, val.true_value, val.false_value
+        if cond is None:
+            return None
+
+        # Normalize to `q_base + i >=/> k * step + j` -> `unmasked_val`
+        if isinstance(cond, (tirx.GE, tirx.GT)):
+            unmasked_val = t_val
+            is_ge = isinstance(cond, tirx.GE)
+            lhs_c, rhs_c = cond.a, cond.b
+        elif isinstance(cond, (tirx.LT, tirx.LE)):
+            unmasked_val = f_val
+            is_ge = isinstance(cond, tirx.LT)
+            lhs_c, rhs_c = cond.a, cond.b
+        else:
+            return None
+
+        # Parse `q_base + i >= k * step + j`
+        q_part = _extract_linear_base_and_step(lhs_c, str(i_for.loop_var.name))
+        k_j_part = _extract_linear_base_and_step(rhs_c, str(j_for.loop_var.name))
+        if q_part is None or k_j_part is None or q_part[1] != 1 or k_j_part[1] != 1:
+            return None
+        k_part = _extract_linear_base_and_step(k_j_part[0], k_name)
+        if k_part is None or _as_int(k_part[0], -1) != 0:
+            return None
+        q_base, k_step = q_part[0], k_part[1]
+        slack = (k_step - bk) + (1 if is_ge else 0)
+        num = q_base + tirx.IntImm("int32", slack) if slack != 0 else q_base
+        main_iters = tirx.floordiv(tirx.Max(tirx.IntImm("int32", 0), num), tirx.IntImm("int32", k_step))
+
+        # Pure self-copy `acc_s[i, j] = if_then_else(..., acc_s[i, j], -inf)` skips the entire loop on main blocks;
+        # fused expression `acc_s[i, j] = if_then_else(..., acc_s[i, j] * scale, -inf)` runs the unmasked expr in else!
+        is_pure_noop = (
+            isinstance(unmasked_val, tirx.BufferLoad)
+            and str(unmasked_val.buffer.name) == str(st_store.buffer.name)
+            and len(unmasked_val.indices) == len(st_store.indices)
+            and all(str(a) == str(b) for a, b in zip(unmasked_val.indices, st_store.indices))
+        )
+        if is_pure_noop:
+            else_st = None
+        else:
+            from tvm.tirx.stmt_functor import substitute
+
+            i_u = tirx.Var(f"{i_for.loop_var.name}_um", i_for.loop_var.dtype)
+            j_u = tirx.Var(f"{j_for.loop_var.name}_um", j_for.loop_var.dtype)
+            vmap = {i_for.loop_var: i_u, j_for.loop_var: j_u}
+            um_store = tirx.BufferStore(
+                st_store.buffer,
+                substitute(unmasked_val, vmap),
+                [substitute(ix, vmap) for ix in st_store.indices],
+                substitute(st_store.predicate, vmap) if st_store.predicate is not None else None,
+            )
+            else_st = tirx.For(
+                i_u, i_for.min, i_for.extent, i_for.kind,
+                tirx.For(j_u, j_for.min, j_for.extent, j_for.kind, um_store),
+            )
+        return tirx.IfThenElse(k_var >= main_iters, st, else_st)
+
+    changed = False
+    new_body: list[Any] = []
+    for st in body_stmts:
+        peeled = _try_peel_mask_stmt(st)
+        if peeled is not None:
+            new_body.append(peeled)
+            changed = True
+        else:
+            new_body.append(st)
+    if not changed:
+        return prim_func
+
+    stmts[loop_idx] = tirx.For(
+        k_for.loop_var, k_for.min, k_for.extent, k_for.kind,
+        tirx.SeqStmt(new_body), k_for.thread_binding, k_for.annotations,
+    )
+    return _update_root_sblock(prim_func, new_root_body=tirx.SeqStmt(stmts) if len(stmts) > 1 else stmts[0])
 
 
 def lower_tilelang_pipeline_plan(
@@ -1260,6 +1735,10 @@ def lower_tilelang_pipeline_plan(
 ) -> tuple[Any, bool]:
     """Lower `pipeline` onto `prim_func`. Returns `(new_prim_func, used_explicit_ws_schedule)`."""
     work_pf = prim_func
+
+    # Step 0: Causal Mask Peeling (CTA-uniform skip `if k >= main_iters:` on guaranteed-unmasked main blocks)
+    if pipeline.causal_mask_peel:
+        work_pf = _apply_causal_mask_peeling(work_pf)
 
     # Step 1: Apply Sub-K micro-pipelining OR Hopper multi-GEMM async WGMMA overlap before stage/WS lowering
     if pipeline.k_sub_stages > 1:
@@ -1282,8 +1761,11 @@ def lower_tilelang_pipeline_plan(
         pipeline.sync_edges
         or reg_profile is not None
         or pipeline.prep_mode != "consumer"
+        or pipeline.num_consumer_groups > 1
+        or pipeline.ping_pong
         or pipeline.k_sub_stages > 1
         or pipeline.async_wgmma_overlap
+        or pipeline.cross_iter_compute_overlap
     ):
         ws_pf = _lower_ws_schedule(work_pf, pipeline, reg_profile=reg_profile)
         if ws_pf is not None:

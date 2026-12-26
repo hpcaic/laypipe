@@ -384,7 +384,7 @@ def _make_default_carrier(
         smem_bits = lay.M.n_rows if lay is not None else 12
         sw, bc = (
             synthesize_swizzle(
-                [_smem_read_port_phi(apply_view_backward(lay, edge.view_matrix), smem_bits)],
+                [_smem_read_port_phi(apply_view_backward(lay, edge.view_matrix, edge.view_perm), smem_bits)],
                 smem_bits, edge.elem_bits, tma_restricted=arch.supports_tma, access_bytes=16,
             )
             if lay is not None
@@ -449,7 +449,7 @@ def materialize_unconflicted_edges(
         tbytes = _tile_bytes(e.shape, e.elem_bits)
 
         is_dual_wgmma_a = (dst_n.kind == "wgmma" and eff_port == "lhs" and {"reg", "shared"}.issubset(dst_allow))
-        is_inloop_load_reg = (src_n.kind == "load" and src_n.loop_id is not None and "reg" in dst_allow)
+        is_inloop_load_reg = (src_n.kind == "load" and src_n.loop_id is not None and len(src_n.shape) >= 2 and "reg" in dst_allow)
 
         if expand_dual_ss and dual_count < 3 and (is_dual_wgmma_a or is_inloop_load_reg):
             dual_count += 1
@@ -457,7 +457,7 @@ def materialize_unconflicted_edges(
             smem_bits = lay.M.n_rows if lay is not None else 12
             sw, bc = (
                 synthesize_swizzle(
-                    [_smem_read_port_phi(apply_view_backward(lay, e.view_matrix), smem_bits)],
+                    [_smem_read_port_phi(apply_view_backward(lay, e.view_matrix, e.view_perm), smem_bits)],
                     smem_bits, e.elem_bits, tma_restricted=arch.supports_tma, access_bytes=16,
                 )
                 if lay is not None

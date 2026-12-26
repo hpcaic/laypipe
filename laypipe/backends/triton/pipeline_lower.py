@@ -36,8 +36,28 @@ def _k_expr(ctx: _LowerContext, idx_expr: str) -> str:
 
 def _emit_num_iters(ctx: _LowerContext, ind: str) -> str:
     if ctx.loop_lb == "0":
-        return f"{ind}_num_iters = (({ctx.loop_ub}) + {ctx.loop_step - 1}) // {ctx.loop_step}"
-    return f"{ind}_num_iters = (({ctx.loop_ub}) - ({ctx.loop_lb}) + {ctx.loop_step - 1}) // {ctx.loop_step}"
+        return f"{ind}_num_iters = gl.maximum(0, (({ctx.loop_ub}) + {ctx.loop_step - 1}) // {ctx.loop_step})"
+    return f"{ind}_num_iters = gl.maximum(0, (({ctx.loop_ub}) - ({ctx.loop_lb}) + {ctx.loop_step - 1}) // {ctx.loop_step})"
+
+
+def _find_causal_mask(ctx: _LowerContext) -> dict[str, Any] | None:
+    if not ctx.pipeline_plan.causal_mask_peel:
+        return None
+    for n in ctx.graph.nodes.values():
+        if n.kind == "elem" and n.loop_id == ctx.loop_id and n.attrs.get("causal_mask") is not None:
+            return n.attrs["causal_mask"]
+    return None
+
+
+def _emit_causal_main_iters(ctx: _LowerContext, cm: dict[str, Any], ind: str) -> str:
+    """Compute exact leading unmasked iteration count `_main_iters` (0.._main_iters-1 are 100% unmasked!)."""
+    q_b = str(cm["q_base_expr"])
+    step = max(1, int(ctx.loop_step))
+    col_d = int(cm["col_dim"])
+    slack = (step - col_d) + (1 if cm["cmp"] == ">=" else 0)
+    lb_sub = "" if ctx.loop_lb == "0" else f" - ({ctx.loop_lb})"
+    adj = f" + ({slack})" if slack != 0 else ""
+    return f"{ind}_main_iters = gl.minimum(_num_iters, gl.maximum(0, ({q_b}){lb_sub}{adj}) // {step})"
 
 
 def _emit_ring_init(s_var: str, ph_var: str, depth: int, ind: str, prev_var: str | None = None) -> list[str]:
@@ -77,21 +97,147 @@ def _slot_phase_exprs(s_var: str, ph_var: str, depth: int) -> tuple[str, str]:
     return ("0", "(_ki & 1)") if depth <= 1 else (s_var, ph_var)
 
 
-def _emit_tma_producer_step(ctx: _LowerContext, lb: _LoadBufPlan, ind: str) -> list[str]:
+def _emit_tma_producer_step(
+    ctx: _LowerContext,
+    lb: _LoadBufPlan,
+    ind: str,
+    *,
+    iter_expr: str = "_ki",
+    skip_wait: bool = False,
+) -> list[str]:
     """Emit one producer TMA ring-buffer step: `wait(_empty) -> expect(_full) -> tma.async_copy -> ring_step`."""
     from laypipe.backends.triton.lower import _subst_ivar
 
     v = lb.depth
     s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v)
-    coords_s = ", ".join(_subst_ivar(c, ctx.loop_ivar, _k_expr(ctx, "_ki")) for c in lb.phys_coords)
-    lines = [
-        f"{ind}if _ki >= {v}:",
-        f"{ind}    mbarrier.wait(_empty_{lb.node_id}.index({s_e}), {ph_e} ^ 1)",
+    coords_s = ", ".join(_subst_ivar(c, ctx.loop_ivar, _k_expr(ctx, iter_expr)) for c in lb.phys_coords)
+    lines: list[str] = []
+    if not skip_wait:
+        lines.extend([
+            f"{ind}if {iter_expr} >= {v}:",
+            f"{ind}    mbarrier.wait(_empty_{lb.node_id}.index({s_e}), {ph_e} ^ 1)",
+        ])
+    lines.extend([
         f"{ind}mbarrier.expect(_full_{lb.node_id}.index({s_e}), {lb.tile_bytes})",
         f"{ind}tma.async_copy_global_to_shared({lb.param_name}, [{coords_s}], "
         f"_full_{lb.node_id}.index({s_e}), _smem_{lb.node_id}.index({s_e}))",
-    ]
+    ])
     lines.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v, ind))
+    return lines
+
+
+def _emit_producer_transpose_body(
+    ctx: _LowerContext,
+    loads: list[_LoadBufPlan],
+    pi: str,
+    pbi: str,
+    *,
+    m_split_load_ids: set[int] = frozenset(),
+    half_inloop: dict[int, _LoadBufPlan] | None = None,
+    m_half: int = 0,
+) -> list[str]:
+    """Emit 4-warp Producer WG0 body with K-first 1-step TMA lookahead + F0 2D micro-tile V->VT transpose.
+
+    Overlaps `TMA(K[ki+1])` and `TMA(V[ki+1] -> _vraw)` with 2D bilateral `ldmatrix + prmt.b32 + st.shared.v4`
+    transpose of `V[ki] -> VT[ki]`, hiding transpose latency completely behind Consumer `QK + Softmax`!
+    Uses Gluon's partition-local `gl.barrier()` (`bar.sync 2, 128`) for zero-race 4-warp Producer sync.
+    """
+    from laypipe.backends.triton.lower import (
+        _bilateral_transpose_blocked_expr,
+        _build_f2_axis_perm_gluon_expr,
+        _subst_ivar,
+    )
+
+    direct_loads = [lb for lb in loads if lb.node_id not in ctx.producer_trans_bridges]
+    trans_loads = [lb for lb in loads if lb.node_id in ctx.producer_trans_bridges]
+    lines: list[str] = []
+
+    for lb in trans_loads:
+        br = ctx.producer_trans_bridges[lb.node_id]
+        lines.append(
+            f"{pi}_blk_pt_{lb.node_id}: gl.constexpr = "
+            f"{_bilateral_transpose_blocked_expr(lb.phys_shape, lb.elem_bits, 4, br.microtile)}"
+        )
+    for lb in loads:
+        lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, pi))
+
+    def _emit_direct_step(lb: _LoadBufPlan, ind: str, iter_expr: str, skip_wait: bool) -> list[str]:
+        if lb.node_id in m_split_load_ids and half_inloop is not None:
+            hlb = half_inloop[lb.node_id]
+            v = hlb.depth
+            s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v)
+            c0_b = _subst_ivar(hlb.phys_coords[0], ctx.loop_ivar, _k_expr(ctx, iter_expr))
+            c1_b = _subst_ivar(hlb.phys_coords[1], ctx.loop_ivar, _k_expr(ctx, iter_expr))
+            out_s: list[str] = []
+            if not skip_wait:
+                out_s.extend([
+                    f"{ind}if {iter_expr} >= {v}:",
+                    f"{ind}    mbarrier.wait(_empty_{lb.node_id}_0.index({s_e}), {ph_e} ^ 1)",
+                ])
+            out_s.extend([
+                f"{ind}mbarrier.expect(_full_{lb.node_id}_0.index({s_e}), {hlb.tile_bytes})",
+                f"{ind}tma.async_copy_global_to_shared({hlb.param_name}, [{c0_b}, {c1_b}], "
+                f"_full_{lb.node_id}_0.index({s_e}), _smem_{lb.node_id}_0.index({s_e}))",
+            ])
+            if not skip_wait:
+                out_s.extend([
+                    f"{ind}if {iter_expr} >= {v}:",
+                    f"{ind}    mbarrier.wait(_empty_{lb.node_id}_1.index({s_e}), {ph_e} ^ 1)",
+                ])
+            out_s.extend([
+                f"{ind}mbarrier.expect(_full_{lb.node_id}_1.index({s_e}), {hlb.tile_bytes})",
+                f"{ind}tma.async_copy_global_to_shared({hlb.param_name}, [({c0_b}) + {m_half}, {c1_b}], "
+                f"_full_{lb.node_id}_1.index({s_e}), _smem_{lb.node_id}_1.index({s_e}))",
+            ])
+            out_s.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v, ind))
+            return out_s
+        return _emit_tma_producer_step(ctx, lb, ind, iter_expr=iter_expr, skip_wait=skip_wait)
+
+    # Iter-0 TMA prologue: push K[0] & V[0] -> _vraw immediately so Consumer starts QK_0 with 0 stall!
+    lines.append(f"{pi}if _num_iters > 0:")
+    for lb in direct_loads:
+        lines.extend(_emit_direct_step(lb, pbi, "0", skip_wait=True))
+    for lb in trans_loads:
+        c0_s = ", ".join(_subst_ivar(c, ctx.loop_ivar, _k_expr(ctx, "0")) for c in lb.phys_coords)
+        lines.extend([
+            f"{pbi}mbarrier.expect(_vraw_full_{lb.node_id}.index(0), {lb.tile_bytes})",
+            f"{pbi}tma.async_copy_global_to_shared({lb.param_name}, [{c0_s}], "
+            f"_vraw_full_{lb.node_id}.index(0), _vraw_{lb.node_id})",
+        ])
+
+    # Main Producer loop: stay 1 step ahead on direct_loads (K) and overlap TMA(V[ki+1]) with V[ki]->VT[ki]!
+    lines.append(f"{pi}for _ki in range(_num_iters):")
+    if direct_loads:
+        lines.append(f"{pbi}if (_ki + 1) < _num_iters:")
+        for lb in direct_loads:
+            lines.extend(_emit_direct_step(lb, pbi + "    ", "(_ki + 1)", skip_wait=False))
+    for lb in trans_loads:
+        br = ctx.producer_trans_bridges[lb.node_id]
+        v = lb.depth
+        s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v)
+        c_nxt = ", ".join(_subst_ivar(c, ctx.loop_ivar, _k_expr(ctx, "(_ki + 1)")) for c in lb.phys_coords)
+        lines.extend([
+            f"{pbi}mbarrier.wait(_vraw_full_{lb.node_id}.index(0), _ki & 1)",
+            f"{pbi}_x_pt_{lb.node_id} = _vraw_{lb.node_id}.load(_blk_pt_{lb.node_id})",
+            f"{pbi}gl.barrier()",
+            f"{pbi}if (_ki + 1) < _num_iters:",
+            f"{pbi}    mbarrier.expect(_vraw_full_{lb.node_id}.index(0), {lb.tile_bytes})",
+            f"{pbi}    tma.async_copy_global_to_shared({lb.param_name}, [{c_nxt}], "
+            f"_vraw_full_{lb.node_id}.index(0), _vraw_{lb.node_id})",
+            f"{pbi}_xt_pt_{lb.node_id} = gl.permute(_x_pt_{lb.node_id}, (1, 0))",
+        ])
+        st_e = f"_xt_pt_{lb.node_id}"
+        if br.paired_k is not None:
+            st_e = _build_f2_axis_perm_gluon_expr(st_e, br.shape, br.paired_k[0], br.paired_k[1], axis=1)
+        lines.extend([
+            f"{pbi}if _ki >= {v}:",
+            f"{pbi}    mbarrier.wait(_empty_{lb.node_id}.index({s_e}), {ph_e} ^ 1)",
+            f"{pbi}_smem_{lb.node_id}.index({s_e}).store({st_e})",
+            f"{pbi}hopper.fence_async_shared()",
+            f"{pbi}gl.barrier()",
+            f"{pbi}mbarrier.arrive(_full_{lb.node_id}.index({s_e}), count=1)",
+        ])
+        lines.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v, pbi))
     return lines
 
 
@@ -125,12 +271,301 @@ def _emit_tuple_expr(items: list[str]) -> str:
     return f"({items[0]},)" if len(items) == 1 else f"({', '.join(items)})"
 
 
+def _plan_cross_iter_modulo(ctx: _LowerContext) -> dict[str, Any] | None:
+    """Partition a chained 2-stage WGMMA + SFU loop (`GEMM1 -> SFU1 -> SFU2 -> GEMM2`) for
+    cross-iteration compute modulo scheduling (`GEMM1[k+1] || SFU2[k] -> GEMM2[k] || SFU1[k+1]` + `wait_wgmma(1)`).
+
+    Returns None if the loop does not satisfy every safety invariant.
+    """
+    from laypipe.backends.triton.lower import _has_inloop_scratch, _scheduled_inloop_nodes
+
+    if (
+        not ctx.pipeline_plan.cross_iter_compute_overlap
+        or ctx.pipeline_plan.ping_pong
+        or ctx.sub_k_wgmmas
+        or ctx.prep_ops
+        or _has_inloop_scratch(ctx)
+        or len(ctx.wgmmas) != 2
+    ):
+        return None
+
+    inloop_nodes = _scheduled_inloop_nodes(ctx)
+    inloop_ids = {n.id for n in inloop_nodes}
+    w_list = [n.id for n in inloop_nodes if n.id in ctx.wgmmas]
+    if len(w_list) != 2:
+        return None
+    g1_id, g2_id = w_list[0], w_list[1]
+    wi1, wi2 = ctx.wgmmas[g1_id], ctx.wgmmas[g2_id]
+
+    # Stage 1 (`g1`) must be non-loop-carried SS-WGMMA reading prologue/in-loop direct async shared loads
+    if (not wi1.a_is_smem) or (not wi1.b_is_smem) or (wi1.acc_phi_id is not None):
+        return None
+    if any(oe.is_loop_carried for oe in ctx.graph.out_edges(g1_id)):
+        return None
+    k_load_ids: set[int] = set()
+    for e_op in (wi1.a_edge, wi1.b_edge):
+        if e_op.src_op in ctx.inloop_loads:
+            k_load_ids.add(e_op.src_op)
+        elif e_op.src_op not in ctx.prologue_2d_loads:
+            return None
+    if not k_load_ids:
+        return None
+
+    # Stage 2 (`g2`) must update a loop-carried accumulator phi and read disjoint in-loop shared loads
+    g2_fused_add: int | None = None
+    g2_phi_id: int | None = wi2.acc_phi_id
+    if g2_id in ctx.scaled_acc_fusions:
+        g2_fused_add, g2_phi_id, _ = ctx.scaled_acc_fusions[g2_id]
+    if g2_phi_id is None:
+        for oe in ctx.graph.out_edges(g2_id):
+            if oe.is_loop_carried and oe.dst_op in ctx.phis:
+                g2_phi_id = oe.dst_op
+                break
+    if g2_phi_id is None:
+        return None
+    # Ensure `g2` has no un-fused post-GEMM intra-iter consumer (so `g2` can stay async until wait(0))
+    for oe in ctx.graph.out_edges(g2_id):
+        if (not oe.is_loop_carried) and oe.dst_op in inloop_ids and oe.dst_op != g2_fused_add:
+            return None
+    v_load_ids: set[int] = set()
+    for e_op in (wi2.a_edge, wi2.b_edge):
+        if e_op.src_op in ctx.inloop_loads:
+            v_load_ids.add(e_op.src_op)
+    if not v_load_ids or (k_load_ids & v_load_ids):
+        return None
+    # Verify all in-loop loads are strictly partitioned into `k_load_ids` vs `v_load_ids` and have depth >= 2
+    if (k_load_ids | v_load_ids) != set(ctx.inloop_loads.keys()):
+        return None
+    if any(ctx.inloop_loads[lid].depth < 2 for lid in (k_load_ids | v_load_ids)):
+        return None
+
+    # Partition in-loop non-load nodes into `stage1_gemm = {g1_id}`, `stage2_nodes` (`sfu2 + g2`), and `sfu1_nodes`
+    adj: dict[int, list[int]] = {}
+    for e in ctx.graph.edges.values():
+        if (not e.is_loop_carried) and e.src_op in inloop_ids and e.dst_op in inloop_ids:
+            adj.setdefault(e.src_op, []).append(e.dst_op)
+
+    stage2_seed: set[int] = {g2_id}
+    if g2_fused_add is not None:
+        stage2_seed.add(g2_fused_add)
+    # Any op touching `g2_phi_id` (e.g., `acc_o *= m_scale`) must run AFTER `PV[k-1]` drains!
+    for oe in ctx.graph.out_edges(g2_phi_id):
+        if (not oe.is_loop_carried) and oe.dst_op in inloop_ids:
+            stage2_seed.add(oe.dst_op)
+    # Immediate `cast` producing `g2`'s A-operand (`P = p_cur.to(fp16/fp8)`) must run AFTER `PV[k-1]` drains!
+    if wi2.a_edge.src_op in inloop_ids:
+        a_src = ctx.graph.nodes[wi2.a_edge.src_op]
+        if a_src.kind == "cast" and all(oe.dst_op == g2_id for oe in ctx.graph.out_edges(a_src.id) if not oe.is_loop_carried):
+            stage2_seed.add(a_src.id)
+
+    # Forward closure from `stage2_seed` inside the loop
+    stage2_nodes: set[int] = set()
+    st = list(stage2_seed)
+    while st:
+        u = st.pop()
+        if u in stage2_nodes or u not in inloop_ids:
+            continue
+        stage2_nodes.add(u)
+        st.extend(adj.get(u, ()))
+
+    # Pull any `broadcast` node whose ONLY intra-iter consumers are in `stage2_nodes` into `stage2_nodes`
+    # (prevents carrying a huge `(M, D)` broadcast across iterations instead of a tiny `(M,)` row vector!)
+    changed = True
+    while changed:
+        changed = False
+        for nd in inloop_nodes:
+            if nd.id in stage2_nodes or nd.id == g1_id or nd.kind != "broadcast":
+                continue
+            outs_in = [oe.dst_op for oe in ctx.graph.out_edges(nd.id) if (not oe.is_loop_carried) and oe.dst_op in inloop_ids]
+            if outs_in and all(dst in stage2_nodes for dst in outs_in):
+                stage2_nodes.add(nd.id)
+                changed = True
+
+    if g1_id in stage2_nodes:
+        return None
+    sfu1_nodes = inloop_ids - {g1_id} - stage2_nodes
+    if not sfu1_nodes:
+        return None
+
+    # Soundness: `sfu1_nodes` must not read `v_load_ids` or `stage2_nodes`; `stage2_nodes` must not read `k_load_ids`
+    for e in ctx.graph.edges.values():
+        if e.is_loop_carried:
+            continue
+        if e.dst_op in sfu1_nodes and (e.src_op in v_load_ids or e.src_op in stage2_nodes):
+            return None
+        if e.dst_op in stage2_nodes and (e.src_op in k_load_ids or e.src_op == g1_id):
+            return None
+
+    carry_nids = sorted({
+        e.src_op for e in ctx.graph.edges.values()
+        if (not e.is_loop_carried) and e.src_op in sfu1_nodes and e.dst_op in stage2_nodes
+    })
+    sfu1_phis = [p for p in ctx.phis.values() if p.back_edge is not None and p.back_edge.src_op in sfu1_nodes]
+    stage2_phis = [p for p in ctx.phis.values() if p.back_edge is not None and p.back_edge.src_op in stage2_nodes]
+    if len(sfu1_phis) + len(stage2_phis) != sum(1 for p in ctx.phis.values() if p.back_edge is not None):
+        return None
+
+    return {
+        "g1_id": g1_id,
+        "g2_id": g2_id,
+        "k_loads": [ctx.inloop_loads[lid] for lid in sorted(k_load_ids)],
+        "v_loads": [ctx.inloop_loads[lid] for lid in sorted(v_load_ids)],
+        "sfu1_nodes": sfu1_nodes,
+        "stage2_nodes": stage2_nodes,
+        "carry_nids": carry_nids,
+        "sfu1_phis": sfu1_phis,
+        "stage2_phis": stage2_phis,
+    }
+
+
+def _emit_modulo_consumer_body(
+    ctx: _LowerContext,
+    mplan: dict[str, Any],
+    loads: list[_LoadBufPlan],
+    pro_vars: dict[int, str],
+    ci: str,
+    *,
+    m_row_offset: str | None = None,
+    m_row_dim: int | None = None,
+) -> list[str]:
+    """Emit cross-iteration modulo Consumer body (`GEMM1[k+1] || SFU2[k] -> GEMM2[k] || SFU1[k+1]` + `wait_wgmma(1)`).
+
+    Shared identically by BOTH 1-Consumer WS (`emit_ws_consumer_kernel`) and 2-Consumer Split-M WS
+    (`emit_ws_2consumer_kernel`, including `producer_transpose`). Supports Causal Mask Peeling (`_main_iters`)!
+    """
+    from laypipe.backends.triton.lower import _emit_inloop_compute_body
+
+    g1_id: int = mplan["g1_id"]
+    g2_id: int = mplan["g2_id"]
+    k_loads: list[_LoadBufPlan] = mplan["k_loads"]
+    v_loads: list[_LoadBufPlan] = mplan["v_loads"]
+    sfu1_nodes: set[int] = mplan["sfu1_nodes"]
+    stage2_nodes: set[int] = mplan["stage2_nodes"]
+    carry_nids: list[int] = mplan["carry_nids"]
+    sfu1_phis = mplan["sfu1_phis"]
+    stage2_phis = mplan["stage2_phis"]
+    cm_peel = _find_causal_mask(ctx)
+
+    lines: list[str] = []
+    for lb in loads:
+        lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, ci))
+    if cm_peel is not None:
+        lines.append(_emit_causal_main_iters(ctx, cm_peel, ci))
+
+    def _slot_wait_for(sub_loads: list[_LoadBufPlan], ind: str) -> tuple[dict[int, str], dict[int, list[str]]]:
+        smap: dict[int, str] = {plb.node_id: f"_pro_smem_{plb.node_id}" for plb in ctx.prologue_2d_loads.values()}
+        wmap: dict[int, list[str]] = {}
+        for lb in sub_loads:
+            s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+            smap[lb.node_id] = f"_smem_{lb.node_id}.index({s_e})"
+            wmap[lb.node_id] = [f"{ind}mbarrier.wait(_full_{lb.node_id}.index({s_e}), {ph_e})"]
+        return smap, wmap
+
+    def _release_and_step(sub_loads: list[_LoadBufPlan], ind: str, do_step: bool = True) -> list[str]:
+        out: list[str] = []
+        for lb in sub_loads:
+            s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+            out.append(f"{ind}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
+            if do_step:
+                out.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, ind))
+        return out
+
+    lines.append(f"{ci}if _num_iters > 0:")
+    bi = ci + "    "
+
+    # --- 1. Prologue (`t = 0`): wait K[0] -> GEMM1[0] (async) -> wait(0) -> release K[0] -> SFU1[0] ---
+    k_smap_p, k_wmap_p = _slot_wait_for(k_loads, bi)
+    g1_p_lines, g1_p_val = _emit_inloop_compute_body(
+        ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=k_smap_p, wait_before_load=k_wmap_p,
+        is_async_wgmma=False, only_nodes={g1_id}, force_async_wgmmas={g1_id}, var_prefix="p0_",
+        k_iter_expr="0", m_row_offset=m_row_offset, m_row_dim=m_row_dim,
+    )
+    lines.extend(g1_p_lines)
+    lines.append(_emit_async_wgmma_wait([g1_p_val[g1_id]], 0, bi))
+    lines.extend(_release_and_step(k_loads, bi, do_step=True))
+
+    # Prologue `t = 0`: apply causal mask (note: `t = 0` runs only once per CTA, and handles `bx == 0`!)
+    sfu1_p_lines, sfu1_p_val = _emit_inloop_compute_body(
+        ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=k_smap_p,
+        is_async_wgmma=False, only_nodes=sfu1_nodes, initial_val_of={g1_id: g1_p_val[g1_id]}, var_prefix="p0_",
+        skip_causal_mask=False, k_iter_expr="0", m_row_offset=m_row_offset, m_row_dim=m_row_dim,
+    )
+    lines.extend(sfu1_p_lines)
+    carry_map: dict[int, str] = {nid: f"_cm_c_{nid}" for nid in carry_nids}
+    for nid in carry_nids:
+        lines.append(f"{bi}{carry_map[nid]} = {sfu1_p_val[nid]}")
+    for p in sfu1_phis:
+        lines.append(f"{bi}{p.var_name} = {sfu1_p_val[p.back_edge.src_op]}")
+
+    def _emit_steady_step(loop_ind: str, *, skip_mask: bool, vp_tag: str) -> list[str]:
+        sl: list[str] = []
+        k_smap_l, k_wmap_l = _slot_wait_for(k_loads, loop_ind)
+        v_smap_l, v_wmap_l = _slot_wait_for(v_loads, loop_ind)
+        g1_l_lines, g1_l_val = _emit_inloop_compute_body(
+            ctx, indent=loop_ind, pro_vars=pro_vars, slot_expr_for_load=k_smap_l, wait_before_load=k_wmap_l,
+            is_async_wgmma=False, only_nodes={g1_id}, force_async_wgmmas={g1_id}, var_prefix=f"{vp_tag}1_",
+            skip_causal_mask=skip_mask, k_iter_expr="_ki", m_row_offset=m_row_offset, m_row_dim=m_row_dim,
+        )
+        sl.extend(g1_l_lines)
+        g2_l_lines, g2_l_val = _emit_inloop_compute_body(
+            ctx, indent=loop_ind, pro_vars=pro_vars, slot_expr_for_load=v_smap_l, wait_before_load=v_wmap_l,
+            is_async_wgmma=False, only_nodes=stage2_nodes, initial_val_of=carry_map,
+            force_async_wgmmas={g2_id}, var_prefix=f"{vp_tag}2_",
+            skip_causal_mask=skip_mask, k_iter_expr="(_ki - 1)", m_row_offset=m_row_offset, m_row_dim=m_row_dim,
+        )
+        sl.extend(g2_l_lines)
+        sl.append(_emit_async_wgmma_wait([g1_l_val[g1_id]], 1, loop_ind))
+        sl.extend(_release_and_step(k_loads, loop_ind, do_step=True))
+        sfu1_l_lines, sfu1_l_val = _emit_inloop_compute_body(
+            ctx, indent=loop_ind, pro_vars=pro_vars, slot_expr_for_load=k_smap_l,
+            is_async_wgmma=False, only_nodes=sfu1_nodes, initial_val_of={g1_id: g1_l_val[g1_id]}, var_prefix=f"{vp_tag}1_",
+            skip_causal_mask=skip_mask, k_iter_expr="_ki", m_row_offset=m_row_offset, m_row_dim=m_row_dim,
+        )
+        sl.extend(sfu1_l_lines)
+        for nid in carry_nids:
+            sl.append(f"{loop_ind}{carry_map[nid]} = {sfu1_l_val[nid]}")
+        for p in sfu1_phis:
+            sl.append(f"{loop_ind}{p.var_name} = {sfu1_l_val[p.back_edge.src_op]}")
+        sl.append(_emit_async_wgmma_wait([g2_l_val[g2_id]], 0, loop_ind))
+        sl.extend(_release_and_step(v_loads, loop_ind, do_step=True))
+        for p in stage2_phis:
+            sl.append(f"{loop_ind}{p.var_name} = {g2_l_val[p.back_edge.src_op]}")
+        return sl
+
+    # --- 2. Steady-State (`t = 1 .. _num_iters - 1`), peeled into mask-free main + diagonal tail when causal! ---
+    lbi = bi + "    "
+    if cm_peel is not None:
+        lines.append(f"{bi}for _ki in range(1, _main_iters):")
+        lines.extend(_emit_steady_step(lbi, skip_mask=True, vp_tag="m"))
+        lines.append(f"{bi}for _ki in range(gl.maximum(1, _main_iters), _num_iters):")
+        lines.extend(_emit_steady_step(lbi, skip_mask=False, vp_tag="t"))
+    else:
+        lines.append(f"{bi}for _ki in range(1, _num_iters):")
+        lines.extend(_emit_steady_step(lbi, skip_mask=False, vp_tag="m"))
+
+    # --- 3. Epilogue (final `t = _num_iters - 1`): SFU2[N-1] + GEMM2[N-1] -> wait(0) -> release V[N-1] ---
+    v_smap_e, v_wmap_e = _slot_wait_for(v_loads, bi)
+    g2_e_lines, g2_e_val = _emit_inloop_compute_body(
+        ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=v_smap_e, wait_before_load=v_wmap_e,
+        is_async_wgmma=False, only_nodes=stage2_nodes, initial_val_of=carry_map,
+        force_async_wgmmas={g2_id}, var_prefix="ep_",
+        skip_causal_mask=True, k_iter_expr="(_num_iters - 1)", m_row_offset=m_row_offset, m_row_dim=m_row_dim,
+    )
+    lines.extend(g2_e_lines)
+    lines.append(_emit_async_wgmma_wait([g2_e_val[g2_id]], 0, bi))
+    lines.extend(_release_and_step(v_loads, bi, do_step=False))
+    for p in stage2_phis:
+        lines.append(f"{bi}{p.var_name} = {g2_e_val[p.back_edge.src_op]}")
+
+    return lines
+
+
 def _ws_shared_param_lists(ctx: _LowerContext, loads: list[_LoadBufPlan]) -> tuple[list[str], list[str], list[str], list[_PhiInfo]]:
     from laypipe.backends.triton.lower import GluonLoweringUnsupported
 
     pro_1d_ptrs = list(dict.fromkeys(
         str(ln.attrs.get("ptr_param", ln.hbm_boundary.tensor_name if ln.hbm_boundary else ln.name))
-        for ln in ctx.prologue_1d_loads.values()
+        for ln in list(ctx.prologue_1d_loads.values()) + list(ctx.inloop_1d_loads.values())
     ))
     load_desc_params = list(dict.fromkeys(lb.param_name for lb in loads))
     scalar_params = [p for p in ctx.runtime_params if p not in ctx.desc_params and p not in pro_1d_ptrs]
@@ -215,7 +650,8 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
             for gi, ((d_g, is_ef, _), g_lbs) in enumerate(sorted(grp_map.items(), key=lambda kv: (not kv[0][1], kv[0][0], kv[0][2])))
         ]
         std_depths = [d_g for _, d_g, is_ef, _ in groups if not is_ef]
-        use_async = (not has_scratch) and bool(async_wgmmas) and all(d >= 2 for d in std_depths)
+        allow_async_multi = (len(async_wgmmas) < 2) or bool(ctx.pipeline_plan.async_wgmma_overlap)
+        use_async = (not has_scratch) and bool(async_wgmmas) and allow_async_multi and all(d >= 2 for d in std_depths)
 
         for lb in loads:
             lines.extend(_emit_load_buf_alloc(lb, lb.depth, ind, with_full_empty=False))
@@ -228,6 +664,9 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
             lines.append(f"{ind}_bytes_g{gi}: gl.constexpr = {sum(lb.tile_bytes for lb in g_lbs)}")
 
         lines.append(_emit_num_iters(ctx, ind))
+        cm_1g_m = _find_causal_mask(ctx)
+        if cm_1g_m is not None:
+            lines.append(_emit_causal_main_iters(ctx, cm_1g_m, ind))
 
         # Prologue prefetch per depth group
         for gi, d_g, is_ef, g_lbs in groups:
@@ -297,6 +736,7 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         body_lines, val_of = _emit_inloop_compute_body(
             ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
             wait_before_load=wait_map, arrive_after_reg_load=arrive_map, is_async_wgmma=use_async,
+            causal_guard_var="_main_iters" if cm_1g_m is not None else None,
         )
         lines.extend(body_lines)
 
@@ -336,7 +776,8 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         return "\n".join(lines) + "\n"
 
     # Single-group fast path (uniform depth S across all in-loop loads)
-    use_async = (S >= 2) and (not has_scratch) and bool(async_wgmmas)
+    allow_async_multi = (len(async_wgmmas) < 2) or bool(ctx.pipeline_plan.async_wgmma_overlap)
+    use_async = (S >= 2) and (not has_scratch) and bool(async_wgmmas) and allow_async_multi
     for lb in loads:
         lines.extend(_emit_load_buf_alloc(lb, S, ind, with_full_empty=False))
     lines.extend(_emit_scratch_allocs(ctx, ind))
@@ -346,6 +787,9 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
     lines.append(f"{ind}    mbarrier.init(_bars.index(_s), count=1)")
     lines.append(f"{ind}_tot_bytes: gl.constexpr = {sum(lb.tile_bytes for lb in loads)}")
     lines.append(_emit_num_iters(ctx, ind))
+    cm_1g_u = _find_causal_mask(ctx)
+    if cm_1g_u is not None:
+        lines.append(_emit_causal_main_iters(ctx, cm_1g_u, ind))
 
     if S >= 2 and loads:
         lines.append(f"{ind}for _p in gl.static_range({S - 1}):")
@@ -384,6 +828,7 @@ def emit_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
 
     body_lines, val_of = _emit_inloop_compute_body(
         ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=slot_map, is_async_wgmma=use_async,
+        causal_guard_var="_main_iters" if cm_1g_u is not None else None,
     )
     lines.extend(body_lines)
 
@@ -470,8 +915,15 @@ def emit_ws_consumer_kernel(ctx: _LowerContext, func_name: str) -> str:
         and any(oe.dst_op in async_wgmma_set for oe in ctx.graph.out_edges(lb.node_id))
     ]
     async_smem_ids = {lb.node_id for lb in async_smem_loads}
+    has_pt = bool(ctx.producer_trans_bridges)
+    min_async_d = 3 if has_pt else 2
+    allow_async_multi = (len(async_wgmmas) < 2) or bool(ctx.pipeline_plan.async_wgmma_overlap)
     use_delayed_async = (
-        (not has_scratch) and bool(async_smem_loads) and all(lb.depth >= 2 for lb in async_smem_loads) and bool(async_wgmmas)
+        (not has_scratch)
+        and bool(async_smem_loads)
+        and all(lb.depth >= min_async_d for lb in async_smem_loads)
+        and bool(async_wgmmas)
+        and allow_async_multi
     )
     # Identify sync-only SMEM WGMMA loads (e.g., `K_s`, `Kpe_s`) whose exact last scheduled consumer finishes before loop end
     sched_inloop = _scheduled_inloop_nodes(ctx)
@@ -487,7 +939,7 @@ def emit_ws_consumer_kernel(ctx: _LowerContext, func_name: str) -> str:
             if last_pos < last_inloop_pos:
                 sync_smem_early_after[lb.node_id] = last_op
 
-    prod_nreg = _resolve_ws_worker_nregs(ctx, [40])[0]
+    prod_nreg = _resolve_ws_worker_nregs(ctx, [56 if has_pt else 40])[0]
 
     pro_1d_ptrs, load_desc_params, scalar_params, ret_phis = _ws_shared_param_lists(ctx, loads)
     ret_vars = [p.var_name for p in ret_phis]
@@ -498,15 +950,20 @@ def emit_ws_consumer_kernel(ctx: _LowerContext, func_name: str) -> str:
     prod_args: list[str] = list(load_desc_params)
     for lb in loads:
         prod_args.extend([f"_smem_{lb.node_id}", f"_full_{lb.node_id}", f"_empty_{lb.node_id}"])
+        if lb.node_id in ctx.producer_trans_bridges:
+            prod_args.extend([f"_vraw_{lb.node_id}", f"_vraw_full_{lb.node_id}"])
     prod_args.extend(scalar_params + ["_num_iters"])
 
     lines.extend(["@gluon.jit", f"def {func_name}_prod({', '.join(prod_args)}):"])
     pi, pbi = "    ", "        "
-    for lb in loads:
-        lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, pi))
-    lines.append(f"{pi}for _ki in range(_num_iters):")
-    for lb in loads:
-        lines.extend(_emit_tma_producer_step(ctx, lb, pbi))
+    if has_pt:
+        lines.extend(_emit_producer_transpose_body(ctx, loads, pi, pbi))
+    else:
+        for lb in loads:
+            lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, pi))
+        lines.append(f"{pi}for _ki in range(_num_iters):")
+        for lb in loads:
+            lines.extend(_emit_tma_producer_step(ctx, lb, pbi))
     lines.append("")
 
     # --- 2. Consumer Partition ---
@@ -524,66 +981,89 @@ def emit_ws_consumer_kernel(ctx: _LowerContext, func_name: str) -> str:
     lines.extend(_emit_scratch_allocs(ctx, ci))
     lines.extend(_emit_phi_inits(ctx, pro_vars, ci))
 
-    for lb in loads:
-        pvar = f"_ps_{lb.node_id}" if (use_delayed_async and lb.node_id in async_smem_ids) else None
-        lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, ci, prev_var=pvar))
-
-    lines.append(f"{ci}for _ki in range(_num_iters):")
-    slot_map: dict[int, str] = {plb.node_id: f"_pro_smem_{plb.node_id}" for plb in ctx.prologue_2d_loads.values()}
-    wait_map: dict[int, list[str]] = {}
-    arrive_map: dict[int, list[str]] = {}
-    after_hook: dict[int, list[str]] = {}
-    for lb in loads:
-        s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
-        slot_map[lb.node_id] = f"_smem_{lb.node_id}.index({s_e})"
-        wait_map[lb.node_id] = [f"{cbi}mbarrier.wait(_full_{lb.node_id}.index({s_e}), {ph_e})"]
-        if lb.early_release:
-            arrive_map[lb.node_id] = [f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)"]
-        elif lb.node_id in sync_smem_early_after:
-            after_hook.setdefault(sync_smem_early_after[lb.node_id], []).append(
-                f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)"
-            )
-
-    body_lines, val_of = _emit_inloop_compute_body(
-        ctx, indent=cbi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
-        wait_before_load=wait_map, arrive_after_reg_load=arrive_map,
-        is_async_wgmma=use_delayed_async, after_node=after_hook or None,
-    )
-    lines.extend(body_lines)
-
-    if use_delayed_async:
-        lines.append(_emit_async_wgmma_wait([val_of[wid] for wid in async_wgmmas], len(async_wgmmas), cbi))
-    for p in ctx.phis.values():
-        if p.back_edge is not None:
-            lines.append(f"{cbi}{p.var_name} = {val_of[p.back_edge.src_op]}")
-
-    if use_delayed_async:
-        lines.append(f"{cbi}if _ki > 0:")
-        for lb in async_smem_loads:
-            lines.append(f"{cbi}    mbarrier.arrive(_empty_{lb.node_id}.index(_ps_{lb.node_id}), count=1)")
-        for lb in loads:
-            if (not lb.early_release) and (lb.node_id not in async_smem_ids) and (lb.node_id not in sync_smem_early_after):
-                s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
-                lines.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
+    mplan_1c = _plan_cross_iter_modulo(ctx)
+    if mplan_1c is not None:
+        lines.extend(_emit_modulo_consumer_body(ctx, mplan_1c, loads, pro_vars, ci))
+        lines.append(f"{ci}return {', '.join(ret_vars)}")
+        lines.append("")
     else:
+        cm_1c = _find_causal_mask(ctx)
         for lb in loads:
-            if (not lb.early_release) and (lb.node_id not in sync_smem_early_after):
-                s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
-                lines.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
+            pvar = f"_ps_{lb.node_id}" if (use_delayed_async and lb.node_id in async_smem_ids) else None
+            lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, ci, prev_var=pvar))
+        if cm_1c is not None:
+            lines.append(_emit_causal_main_iters(ctx, cm_1c, ci))
 
-    for lb in loads:
-        pvar = f"_ps_{lb.node_id}" if (use_delayed_async and lb.node_id in async_smem_ids) else None
-        lines.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, cbi, prev_var=pvar))
+        def _emit_1c_iter_body(skip_m: bool, vp_t: str) -> list[str]:
+            bl: list[str] = []
+            slot_map: dict[int, str] = {plb.node_id: f"_pro_smem_{plb.node_id}" for plb in ctx.prologue_2d_loads.values()}
+            wait_map: dict[int, list[str]] = {}
+            arrive_map: dict[int, list[str]] = {}
+            after_hook: dict[int, list[str]] = {}
+            for lb in loads:
+                s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+                slot_map[lb.node_id] = f"_smem_{lb.node_id}.index({s_e})"
+                wait_map[lb.node_id] = [f"{cbi}mbarrier.wait(_full_{lb.node_id}.index({s_e}), {ph_e})"]
+                if lb.early_release:
+                    arrive_map[lb.node_id] = [f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)"]
+                elif lb.node_id in sync_smem_early_after:
+                    after_hook.setdefault(sync_smem_early_after[lb.node_id], []).append(
+                        f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)"
+                    )
 
-    if use_delayed_async:
-        async_phis = [p.var_name for p in ctx.phis.values() if p.back_edge is not None and p.back_edge.src_op in async_wgmmas]
-        if async_phis:
-            lines.append(_emit_async_wgmma_wait(async_phis, 0, ci))
+            body_lines, val_of = _emit_inloop_compute_body(
+                ctx, indent=cbi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
+                wait_before_load=wait_map, arrive_after_reg_load=arrive_map,
+                is_async_wgmma=use_delayed_async, after_node=after_hook or None,
+                skip_causal_mask=skip_m, var_prefix=vp_t,
+            )
+            bl.extend(body_lines)
 
-    lines.append(f"{ci}return {', '.join(ret_vars)}")
-    lines.append("")
+            if use_delayed_async:
+                bl.append(_emit_async_wgmma_wait([val_of[wid] for wid in async_wgmmas], len(async_wgmmas), cbi))
+            for p in ctx.phis.values():
+                if p.back_edge is not None:
+                    bl.append(f"{cbi}{p.var_name} = {val_of[p.back_edge.src_op]}")
+
+            if use_delayed_async:
+                bl.append(f"{cbi}if _ki > 0:")
+                for lb in async_smem_loads:
+                    bl.append(f"{cbi}    mbarrier.arrive(_empty_{lb.node_id}.index(_ps_{lb.node_id}), count=1)")
+                for lb in loads:
+                    if (not lb.early_release) and (lb.node_id not in async_smem_ids) and (lb.node_id not in sync_smem_early_after):
+                        s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+                        bl.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
+            else:
+                for lb in loads:
+                    if (not lb.early_release) and (lb.node_id not in sync_smem_early_after):
+                        s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+                        bl.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
+
+            for lb in loads:
+                pvar = f"_ps_{lb.node_id}" if (use_delayed_async and lb.node_id in async_smem_ids) else None
+                bl.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, cbi, prev_var=pvar))
+            return bl
+
+        if cm_1c is not None:
+            lines.append(f"{ci}for _ki in range(_main_iters):")
+            lines.extend(_emit_1c_iter_body(True, "cm_"))
+            lines.append(f"{ci}for _ki in range(_main_iters, _num_iters):")
+            lines.extend(_emit_1c_iter_body(False, "ct_"))
+        else:
+            lines.append(f"{ci}for _ki in range(_num_iters):")
+            lines.extend(_emit_1c_iter_body(False, ""))
+
+        if use_delayed_async:
+            async_phis = [p.var_name for p in ctx.phis.values() if p.back_edge is not None and p.back_edge.src_op in async_wgmmas]
+            if async_phis:
+                lines.append(_emit_async_wgmma_wait(async_phis, 0, ci))
+
+        lines.append(f"{ci}return {', '.join(ret_vars)}")
+        lines.append("")
 
     # --- 3. Top-Level Entry ---
+    from laypipe.backends.triton.lower import _gl_dtype
+
     ind = "    "
     lines.extend(["@gluon.jit", f"def {func_name}({', '.join(ctx.runtime_params)}):"])
     for lvar, lexpr in ctx.layout_defs:
@@ -591,7 +1071,27 @@ def emit_ws_consumer_kernel(ctx: _LowerContext, func_name: str) -> str:
     pro2d_lines, _ = _emit_prologue_2d(ctx, ind)
     lines.extend(pro2d_lines)
     for lb in loads:
-        lines.extend(_emit_load_buf_alloc(lb, lb.depth, ind, with_full_empty=True))
+        if lb.node_id in ctx.producer_trans_bridges:
+            br = ctx.producer_trans_bridges[lb.node_id]
+            lines.extend([
+                f"{ind}_sl_{lb.node_id}: gl.constexpr = gl.NVMMASharedLayout("
+                f"swizzle_byte_width={br.swizzle_bytes}, element_bitwidth={lb.elem_bits}, rank=2, transposed=False)",
+                f"{ind}_smem_{lb.node_id} = gl.allocate_shared_memory("
+                f"{_gl_dtype(lb.dtype)}, [{lb.depth}, {br.shape[0]}, {br.shape[1]}], _sl_{lb.node_id})",
+                f"{ind}_full_{lb.node_id} = mbarrier.allocate_mbarrier(batch={lb.depth})",
+                f"{ind}_empty_{lb.node_id} = mbarrier.allocate_mbarrier(batch={lb.depth})",
+                f"{ind}for _s in gl.static_range({lb.depth}):",
+                f"{ind}    mbarrier.init(_full_{lb.node_id}.index(_s), count=1)",
+                f"{ind}    mbarrier.init(_empty_{lb.node_id}.index(_s), count=1)",
+                f"{ind}_vraw_sl_{lb.node_id}: gl.constexpr = gl.NVMMASharedLayout("
+                f"swizzle_byte_width={lb.swizzle_bytes}, element_bitwidth={lb.elem_bits}, rank=2, transposed=False)",
+                f"{ind}_vraw_{lb.node_id} = gl.allocate_shared_memory("
+                f"{_gl_dtype(lb.dtype)}, [{lb.phys_shape[0]}, {lb.phys_shape[1]}], _vraw_sl_{lb.node_id})",
+                f"{ind}_vraw_full_{lb.node_id} = mbarrier.allocate_mbarrier(batch=1)",
+                f"{ind}mbarrier.init(_vraw_full_{lb.node_id}.index(0), count=1)",
+            ])
+        else:
+            lines.extend(_emit_load_buf_alloc(lb, lb.depth, ind, with_full_empty=True))
     lines.append(_emit_num_iters(ctx, ind))
     lines.append(
         f"{ind}{', '.join(ret_vars)} = gl.warp_specialize("
@@ -604,6 +1104,8 @@ def emit_ws_consumer_kernel(ctx: _LowerContext, func_name: str) -> str:
             f"{ind}    mbarrier.invalidate(_full_{lb.node_id}.index(_s))",
             f"{ind}    mbarrier.invalidate(_empty_{lb.node_id}.index(_s))",
         ])
+        if lb.node_id in ctx.producer_trans_bridges:
+            lines.append(f"{ind}mbarrier.invalidate(_vraw_full_{lb.node_id}.index(0))")
     lines.extend(_emit_ws_epilogue(ctx, ret_phis, ind))
     return "\n".join(lines) + "\n"
 
@@ -628,6 +1130,7 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
         GluonLoweringUnsupported,
         _LayoutRegistry,
         _assign_reg_layouts_and_phis,
+        _bind_1d_load_slice_layout,
         _emit_epilogue,
         _emit_inloop_compute_body,
         _emit_phi_inits,
@@ -692,22 +1195,9 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
     half_reg_layout, raw_half_phis = _assign_reg_layouts_and_phis(
         ctx.graph, topo_nodes, half_wgmmas, ctx.node_transposed, ctx.loop_id, half_lreg
     )
-    # Bind 1D prologue loads & cross-MMA broadcasts to exact half-M SliceLayouts
-    for lid, ln in ctx.prologue_1d_loads.items():
-        outs = ctx.graph.out_edges(lid)
-        bcast_n = next((ctx.graph.nodes[oe.dst_op] for oe in outs if ctx.graph.nodes[oe.dst_op].kind == "broadcast"), None)
-        if bcast_n is None:
-            raise GluonLoweringUnsupported(f"Prologue 1D load '{ln.name}' without broadcast unsupported")
-        parent_lv = half_reg_layout.get(bcast_n.id) or next(
-            (half_reg_layout[boe.dst_op] for boe in ctx.graph.out_edges(bcast_n.id) if boe.dst_op in half_reg_layout),
-            next(iter(half_wgmmas.values())).dot_a_layout_var,
-        )
-        orig_ax = int(bcast_n.attrs["expanded_axis"]) if bcast_n.attrs.get("expanded_axis") is not None else 0
-        sl_var = half_lreg.get_slice(orig_ax, parent_lv)
-        half_reg_layout[lid] = sl_var
-        for oe in outs:
-            if ctx.graph.nodes[oe.dst_op].kind == "cast":
-                half_reg_layout[oe.dst_op] = sl_var
+    # Bind 1D prologue & in-loop loads + cross-MMA broadcasts to exact half-M SliceLayouts
+    for lid, ln in list(ctx.prologue_1d_loads.items()) + list(ctx.inloop_1d_loads.items()):
+        _bind_1d_load_slice_layout(lid, ln, ctx.graph, half_reg_layout, ctx.node_transposed, half_wgmmas, half_lreg)
     for n in topo_nodes:
         if n.kind == "broadcast" and n.id in half_reg_layout:
             orig_ax = int(n.attrs["expanded_axis"]) if n.attrs.get("expanded_axis") is not None else 0
@@ -766,17 +1256,21 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
     )
 
     # Resolve Hopper 3-WG register budget (`128 * prod_r + 256 * cons_r <= 65536`)
+    has_pt = bool(ctx.producer_trans_bridges)
     if ctx.reg_profile is not None and len(ctx.reg_profile) >= 2:
-        prod_nreg = max(24, min(168, (int(ctx.reg_profile[0]) // 8) * 8))
+        min_pr = 56 if has_pt else 24
+        prod_nreg = max(min_pr, min(168, (int(ctx.reg_profile[0]) // 8) * 8))
         max_c = ((65536 - 128 * prod_nreg) // 256) // 8 * 8
         cons_nreg = max(64, min(232, min(max_c, (int(ctx.reg_profile[1]) // 8) * 8)))
+    elif has_pt:
+        prod_nreg, cons_nreg = 56, 224
     else:
         prod_nreg, cons_nreg = 40, 232
 
     use_pp = bool(ctx.pipeline_plan.ping_pong)
     pro_1d_ptrs = list(dict.fromkeys(
         str(ln.attrs.get("ptr_param", ln.hbm_boundary.tensor_name if ln.hbm_boundary else ln.name))
-        for ln in ctx.prologue_1d_loads.values()
+        for ln in list(ctx.prologue_1d_loads.values()) + list(ctx.inloop_1d_loads.values())
     ))
     load_desc_params = list(dict.fromkeys(lb.param_name for lb in loads))
     store_desc_params = list(dict.fromkeys(
@@ -786,7 +1280,7 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
 
     lines: list[str] = list(_GLUON_HEADER)
 
-    # --- 1. Producer Partition (4 warps, 40 regs) ---
+    # --- 1. Producer Partition (4 warps, 40/56 regs) ---
     prod_args: list[str] = list(load_desc_params)
     for lb in loads:
         if lb.node_id in m_split_load_ids:
@@ -796,35 +1290,43 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
             ])
         else:
             prod_args.extend([f"_smem_{lb.node_id}", f"_full_{lb.node_id}", f"_empty_{lb.node_id}"])
+            if lb.node_id in ctx.producer_trans_bridges:
+                prod_args.extend([f"_vraw_{lb.node_id}", f"_vraw_full_{lb.node_id}"])
     prod_args.extend(scalar_params + ["_num_iters"])
 
     lines.extend(["@gluon.jit", f"def {func_name}_prod({', '.join(prod_args)}):"])
     pi, pbi = "    ", "        "
-    for lb in loads:
-        lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, pi))
-    lines.append(f"{pi}for _ki in range(_num_iters):")
-    for lb in loads:
-        hlb = half_inloop[lb.node_id]
-        v = hlb.depth
-        s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v)
-        if lb.node_id in m_split_load_ids:
-            c0_base = _subst_ivar(hlb.phys_coords[0], ctx.loop_ivar, _k_expr(ctx, "_ki"))
-            c1_base = _subst_ivar(hlb.phys_coords[1], ctx.loop_ivar, _k_expr(ctx, "_ki"))
-            lines.extend([
-                f"{pbi}if _ki >= {v}:",
-                f"{pbi}    mbarrier.wait(_empty_{lb.node_id}_0.index({s_e}), {ph_e} ^ 1)",
-                f"{pbi}mbarrier.expect(_full_{lb.node_id}_0.index({s_e}), {hlb.tile_bytes})",
-                f"{pbi}tma.async_copy_global_to_shared({hlb.param_name}, [{c0_base}, {c1_base}], "
-                f"_full_{lb.node_id}_0.index({s_e}), _smem_{lb.node_id}_0.index({s_e}))",
-                f"{pbi}if _ki >= {v}:",
-                f"{pbi}    mbarrier.wait(_empty_{lb.node_id}_1.index({s_e}), {ph_e} ^ 1)",
-                f"{pbi}mbarrier.expect(_full_{lb.node_id}_1.index({s_e}), {hlb.tile_bytes})",
-                f"{pbi}tma.async_copy_global_to_shared({hlb.param_name}, [({c0_base}) + {M_half}, {c1_base}], "
-                f"_full_{lb.node_id}_1.index({s_e}), _smem_{lb.node_id}_1.index({s_e}))",
-            ])
-            lines.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v, pbi))
-        else:
-            lines.extend(_emit_tma_producer_step(ctx, lb, pbi))
+    if has_pt:
+        lines.extend(_emit_producer_transpose_body(
+            ctx, loads, pi, pbi,
+            m_split_load_ids=m_split_load_ids, half_inloop=half_inloop, m_half=M_half,
+        ))
+    else:
+        for lb in loads:
+            lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, pi))
+        lines.append(f"{pi}for _ki in range(_num_iters):")
+        for lb in loads:
+            hlb = half_inloop[lb.node_id]
+            v = hlb.depth
+            s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v)
+            if lb.node_id in m_split_load_ids:
+                c0_base = _subst_ivar(hlb.phys_coords[0], ctx.loop_ivar, _k_expr(ctx, "_ki"))
+                c1_base = _subst_ivar(hlb.phys_coords[1], ctx.loop_ivar, _k_expr(ctx, "_ki"))
+                lines.extend([
+                    f"{pbi}if _ki >= {v}:",
+                    f"{pbi}    mbarrier.wait(_empty_{lb.node_id}_0.index({s_e}), {ph_e} ^ 1)",
+                    f"{pbi}mbarrier.expect(_full_{lb.node_id}_0.index({s_e}), {hlb.tile_bytes})",
+                    f"{pbi}tma.async_copy_global_to_shared({hlb.param_name}, [{c0_base}, {c1_base}], "
+                    f"_full_{lb.node_id}_0.index({s_e}), _smem_{lb.node_id}_0.index({s_e}))",
+                    f"{pbi}if _ki >= {v}:",
+                    f"{pbi}    mbarrier.wait(_empty_{lb.node_id}_1.index({s_e}), {ph_e} ^ 1)",
+                    f"{pbi}mbarrier.expect(_full_{lb.node_id}_1.index({s_e}), {hlb.tile_bytes})",
+                    f"{pbi}tma.async_copy_global_to_shared({hlb.param_name}, [({c0_base}) + {M_half}, {c1_base}], "
+                    f"_full_{lb.node_id}_1.index({s_e}), _smem_{lb.node_id}_1.index({s_e}))",
+                ])
+                lines.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", v, pbi))
+            else:
+                lines.extend(_emit_tma_producer_step(ctx, lb, pbi))
     lines.append("")
 
     # --- 2. Parameterized Half-M Consumer Partition (4 warps each for Cons0 & Cons1!) ---
@@ -844,69 +1346,91 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
     pro_lines, pro_vars = _emit_prologue_1d(half_ctx, ci, m_row_offset="_m_off", m_split_full=M_full)
     lines.extend(pro_lines)
     lines.extend(_emit_phi_inits(half_ctx, pro_vars, ci))
-    for lb in loads:
-        lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, ci))
 
-    lines.append(f"{ci}for _ki in range(_num_iters):")
-    slot_map: dict[int, str] = {plb.node_id: f"_pro_smem_{plb.node_id}" for plb in ctx.prologue_2d_loads.values()}
-    wait_map: dict[int, list[str]] = {}
-    arrive_map: dict[int, list[str]] = {}
-    before_hook: dict[int, list[str]] = {}
-    after_hook: dict[int, list[str]] = {}
+    mplan_2c = _plan_cross_iter_modulo(half_ctx)
+    if mplan_2c is not None:
+        lines.extend(_emit_modulo_consumer_body(
+            half_ctx, mplan_2c, loads, pro_vars, ci, m_row_offset="_m_off", m_row_dim=M_half,
+        ))
+    else:
+        cm_2c = _find_causal_mask(half_ctx)
+        for lb in loads:
+            lines.extend(_emit_ring_init(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, ci))
+        if cm_2c is not None:
+            lines.append(_emit_causal_main_iters(half_ctx, cm_2c, ci))
 
-    # Identify sync-WGMMA SMEM loads (e.g., `K_s`, `Kpe_s`) that finish strictly before end of loop ->
-    # release `_empty_{lb}` IMMEDIATELY after their exact last scheduled consumer (e.g. right after `QK`, BEFORE Softmax & `PV`!)
-    sched_inloop_2c = _scheduled_inloop_nodes(half_ctx)
-    load_uses_2c = _scheduled_load_use_positions(half_ctx, sched_inloop_2c)
-    last_pos_2c = len(sched_inloop_2c) - 1
-    early_after_2c: dict[int, int] = {}
-    for lb in loads:
-        s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
-        slot_map[lb.node_id] = f"_smem_{lb.node_id}.index({s_e})"
-        wait_map[lb.node_id] = [f"{cbi}mbarrier.wait(_full_{lb.node_id}.index({s_e}), {ph_e})"]
-        if lb.early_release:
-            arrive_map[lb.node_id] = [f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)"]
+        # Identify sync-WGMMA SMEM loads (e.g., `K_s`, `Kpe_s`) that finish strictly before end of loop ->
+        # release `_empty_{lb}` IMMEDIATELY after their exact last scheduled consumer (e.g. right after `QK`, BEFORE Softmax & `PV`!)
+        sched_inloop_2c = _scheduled_inloop_nodes(half_ctx)
+        load_uses_2c = _scheduled_load_use_positions(half_ctx, sched_inloop_2c)
+        last_pos_2c = len(sched_inloop_2c) - 1
+
+        def _emit_2c_iter_body(skip_m: bool, vp_t: str) -> list[str]:
+            bl: list[str] = []
+            slot_map: dict[int, str] = {plb.node_id: f"_pro_smem_{plb.node_id}" for plb in ctx.prologue_2d_loads.values()}
+            wait_map: dict[int, list[str]] = {}
+            arrive_map: dict[int, list[str]] = {}
+            before_hook: dict[int, list[str]] = {}
+            after_hook: dict[int, list[str]] = {}
+            early_after_2c: dict[int, int] = {}
+            for lb in loads:
+                s_e, ph_e = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+                slot_map[lb.node_id] = f"_smem_{lb.node_id}.index({s_e})"
+                wait_map[lb.node_id] = [f"{cbi}mbarrier.wait(_full_{lb.node_id}.index({s_e}), {ph_e})"]
+                if lb.early_release:
+                    arrive_map[lb.node_id] = [f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)"]
+                else:
+                    ul = load_uses_2c.get(lb.node_id, [])
+                    if ul:
+                        last_pos, last_op = ul[-1]
+                        if last_pos < last_pos_2c:
+                            early_after_2c[lb.node_id] = last_op
+                            after_hook.setdefault(last_op, []).append(
+                                f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)"
+                            )
+
+            if use_pp:
+                # Bracket the primary in-loop WGMMA (e.g. QK) with Ping-Pong turn token handoff (`tok0`/`tok1`)
+                first_wid = next(
+                    (n.id for n in topo_nodes if n.loop_id == ctx.loop_id and n.kind in ("wgmma", "mma")),
+                    None,
+                )
+                if first_wid is not None:
+                    before_hook.setdefault(first_wid, []).extend([
+                        f"{cbi}if IS_WG1:",
+                        f"{cbi}    mbarrier.wait(_tok_wait, _ki & 1)",
+                        f"{cbi}else:",
+                        f"{cbi}    if _ki > 0:",
+                        f"{cbi}        mbarrier.wait(_tok_wait, (_ki - 1) & 1)",
+                    ])
+                    after_hook.setdefault(first_wid, []).append(f"{cbi}mbarrier.arrive(_tok_arr, count=1)")
+
+            body_lines, val_of = _emit_inloop_compute_body(
+                half_ctx, indent=cbi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
+                wait_before_load=wait_map, arrive_after_reg_load=arrive_map,
+                is_async_wgmma=False, before_node=before_hook or None, after_node=after_hook or None,
+                skip_causal_mask=skip_m, var_prefix=vp_t, m_row_offset="_m_off", m_row_dim=M_half,
+            )
+            bl.extend(body_lines)
+            for p in half_ctx.phis.values():
+                if p.back_edge is not None:
+                    bl.append(f"{cbi}{p.var_name} = {val_of[p.back_edge.src_op]}")
+            for lb in loads:
+                if (not lb.early_release) and (lb.node_id not in early_after_2c):
+                    s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
+                    bl.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
+            for lb in loads:
+                bl.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, cbi))
+            return bl
+
+        if cm_2c is not None:
+            lines.append(f"{ci}for _ki in range(_main_iters):")
+            lines.extend(_emit_2c_iter_body(True, "cm_"))
+            lines.append(f"{ci}for _ki in range(_main_iters, _num_iters):")
+            lines.extend(_emit_2c_iter_body(False, "ct_"))
         else:
-            ul = load_uses_2c.get(lb.node_id, [])
-            if ul:
-                last_pos, last_op = ul[-1]
-                if last_pos < last_pos_2c:
-                    early_after_2c[lb.node_id] = last_op
-                    after_hook.setdefault(last_op, []).append(
-                        f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)"
-                    )
-
-    if use_pp:
-        # Bracket the primary in-loop WGMMA (e.g. QK) with Ping-Pong turn token handoff (`tok0`/`tok1`)
-        first_wid = next(
-            (n.id for n in topo_nodes if n.loop_id == ctx.loop_id and n.kind in ("wgmma", "mma")),
-            None,
-        )
-        if first_wid is not None:
-            before_hook.setdefault(first_wid, []).extend([
-                f"{cbi}if IS_WG1:",
-                f"{cbi}    mbarrier.wait(_tok_wait, _ki & 1)",
-                f"{cbi}else:",
-                f"{cbi}    if _ki > 0:",
-                f"{cbi}        mbarrier.wait(_tok_wait, (_ki - 1) & 1)",
-            ])
-            after_hook.setdefault(first_wid, []).append(f"{cbi}mbarrier.arrive(_tok_arr, count=1)")
-
-    body_lines, val_of = _emit_inloop_compute_body(
-        half_ctx, indent=cbi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
-        wait_before_load=wait_map, arrive_after_reg_load=arrive_map,
-        is_async_wgmma=False, before_node=before_hook or None, after_node=after_hook or None,
-    )
-    lines.extend(body_lines)
-    for p in half_ctx.phis.values():
-        if p.back_edge is not None:
-            lines.append(f"{cbi}{p.var_name} = {val_of[p.back_edge.src_op]}")
-    for lb in loads:
-        if (not lb.early_release) and (lb.node_id not in early_after_2c):
-            s_e, _ = _slot_phase_exprs(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth)
-            lines.append(f"{cbi}mbarrier.arrive(_empty_{lb.node_id}.index({s_e}), count=1)")
-    for lb in loads:
-        lines.extend(_emit_ring_step(f"_s_{lb.node_id}", f"_ph_{lb.node_id}", lb.depth, cbi))
+            lines.append(f"{ci}for _ki in range(_num_iters):")
+            lines.extend(_emit_2c_iter_body(False, ""))
 
     # Reuse dead prologue 2D SMEM (`Q_0`/`Q_1`) as epilogue TMA store SMEM when (shape, dtype, swizzle) match
     # and zero epilogue nodes read it! Saves 32KB SMEM on FA16 (keeping BM=128 under 116KB).
@@ -954,11 +1478,28 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
     # In-loop SMEM & mbarriers (`count=2` on shared empty barriers, `count=1` on split rings!)
     for lb in loads:
         hlb = half_inloop[lb.node_id]
-        lines.append(
-            f"{ind}_sl_{lb.node_id}: gl.constexpr = gl.NVMMASharedLayout("
-            f"swizzle_byte_width={hlb.swizzle_bytes}, element_bitwidth={hlb.elem_bits}, rank=2, transposed=False)"
-        )
-        if lb.node_id in m_split_load_ids:
+        if lb.node_id in ctx.producer_trans_bridges:
+            br = ctx.producer_trans_bridges[lb.node_id]
+            lines.extend([
+                f"{ind}_sl_{lb.node_id}: gl.constexpr = gl.NVMMASharedLayout("
+                f"swizzle_byte_width={br.swizzle_bytes}, element_bitwidth={hlb.elem_bits}, rank=2, transposed=False)",
+                f"{ind}_smem_{lb.node_id} = gl.allocate_shared_memory({_gl_dtype(hlb.dtype)}, [{hlb.depth}, {br.shape[0]}, {br.shape[1]}], _sl_{lb.node_id})",
+                f"{ind}_full_{lb.node_id} = mbarrier.allocate_mbarrier(batch={hlb.depth})",
+                f"{ind}_empty_{lb.node_id} = mbarrier.allocate_mbarrier(batch={hlb.depth})",
+                f"{ind}for _s in gl.static_range({hlb.depth}):",
+                f"{ind}    mbarrier.init(_full_{lb.node_id}.index(_s), count=1)",
+                f"{ind}    mbarrier.init(_empty_{lb.node_id}.index(_s), count=2)",
+                f"{ind}_vraw_sl_{lb.node_id}: gl.constexpr = gl.NVMMASharedLayout("
+                f"swizzle_byte_width={hlb.swizzle_bytes}, element_bitwidth={hlb.elem_bits}, rank=2, transposed=False)",
+                f"{ind}_vraw_{lb.node_id} = gl.allocate_shared_memory({_gl_dtype(hlb.dtype)}, [{hlb.phys_shape[0]}, {hlb.phys_shape[1]}], _vraw_sl_{lb.node_id})",
+                f"{ind}_vraw_full_{lb.node_id} = mbarrier.allocate_mbarrier(batch=1)",
+                f"{ind}mbarrier.init(_vraw_full_{lb.node_id}.index(0), count=1)",
+            ])
+        elif lb.node_id in m_split_load_ids:
+            lines.append(
+                f"{ind}_sl_{lb.node_id}: gl.constexpr = gl.NVMMASharedLayout("
+                f"swizzle_byte_width={hlb.swizzle_bytes}, element_bitwidth={hlb.elem_bits}, rank=2, transposed=False)"
+            )
             for half_idx in (0, 1):
                 lines.extend([
                     f"{ind}_smem_{lb.node_id}_{half_idx} = gl.allocate_shared_memory({_gl_dtype(hlb.dtype)}, [{hlb.depth}, {hlb.phys_shape[0]}, {hlb.phys_shape[1]}], _sl_{lb.node_id})",
@@ -970,6 +1511,8 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
                 ])
         else:
             lines.extend([
+                f"{ind}_sl_{lb.node_id}: gl.constexpr = gl.NVMMASharedLayout("
+                f"swizzle_byte_width={hlb.swizzle_bytes}, element_bitwidth={hlb.elem_bits}, rank=2, transposed=False)",
                 f"{ind}_smem_{lb.node_id} = gl.allocate_shared_memory({_gl_dtype(hlb.dtype)}, [{hlb.depth}, {hlb.phys_shape[0]}, {hlb.phys_shape[1]}], _sl_{lb.node_id})",
                 f"{ind}_full_{lb.node_id} = mbarrier.allocate_mbarrier(batch={hlb.depth})",
                 f"{ind}_empty_{lb.node_id} = mbarrier.allocate_mbarrier(batch={hlb.depth})",
@@ -1026,6 +1569,8 @@ def emit_ws_2consumer_kernel(ctx: _LowerContext, func_name: str) -> tuple[str, d
                 f"{ind}    mbarrier.invalidate(_full_{lb.node_id}.index(_s))",
                 f"{ind}    mbarrier.invalidate(_empty_{lb.node_id}.index(_s))",
             ])
+            if lb.node_id in ctx.producer_trans_bridges:
+                lines.append(f"{ind}mbarrier.invalidate(_vraw_full_{lb.node_id}.index(0))")
     if use_pp:
         lines.extend([f"{ind}mbarrier.invalidate(_tok0)", f"{ind}mbarrier.invalidate(_tok1)"])
 
@@ -1052,7 +1597,7 @@ def emit_ws_prep_offload_kernel(ctx: _LowerContext, func_name: str) -> str:
         _subst_ivar,
     )
 
-    is_split = (ctx.pipeline_plan.prep_mode == "producer_split")
+    is_split = ctx.pipeline_plan.prep_mode in ("producer_split", "producer_transpose")
     loads = sorted(ctx.inloop_loads.values(), key=lambda b: (b.first_use_rank, b.node_id))
     direct_loads = [lb for lb in loads if not lb.is_raw_prep_buf]
     raw_loads = [lb for lb in loads if lb.is_raw_prep_buf]
@@ -1440,6 +1985,9 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         )
     lines.extend(_emit_scratch_allocs(ctx, ind))
     lines.append(_emit_num_iters(ctx, ind))
+    cm_amp = _find_causal_mask(ctx)
+    if cm_amp is not None:
+        lines.append(_emit_causal_main_iters(ctx, cm_amp, ind))
 
     # Prologue prefetch `S - 1` stages; wait for slot 0 + CTA barrier so slot 0 is visible to all warps
     if S >= 2 and loads:
@@ -1500,6 +2048,7 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
     body_lines, val_of = _emit_inloop_compute_body(
         ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
         arrive_after_reg_load=arrive_map or None, is_async_wgmma=False,
+        causal_guard_var="_main_iters" if cm_amp is not None else None,
     )
     lines.extend(body_lines)
 

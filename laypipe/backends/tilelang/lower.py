@@ -75,16 +75,21 @@ def f2_perm_2d_to_tir_expr(
     """
     from tvm import tirx
 
-    h, w = int(shape[0]), int(shape[1])
+    h_full, w_full = int(shape[0]), int(shape[1])
+    h, w = (h_full & -h_full), (w_full & -w_full)
     bh = (h - 1).bit_length() if h > 1 else 0
     bw = (w - 1).bit_length() if w > 1 else 0
     if len(P_rows) != bh + bw:
         return vi, vj
+    vi_hi = tirx.floordiv(vi, h) * h if h < h_full else None
+    vi_lo = tirx.floormod(vi, h) if h < h_full else vi
+    vj_hi = tirx.floordiv(vj, w) * w if w < w_full else None
+    vj_lo = tirx.floormod(vj, w) if w < w_full else vj
 
     def _in_bit(b: int) -> Any:
         if b < bw:
-            return tirx.floormod(tirx.floordiv(vj, 1 << b), 2)
-        return tirx.floormod(tirx.floordiv(vi, 1 << (b - bw)), 2)
+            return tirx.floormod(tirx.floordiv(vj_lo, 1 << b), 2)
+        return tirx.floormod(tirx.floordiv(vi_lo, 1 << (b - bw)), 2)
 
     def _out_bit(dst_b: int) -> Any:
         mask = P_rows[dst_b]
@@ -118,7 +123,7 @@ def f2_perm_2d_to_tir_expr(
                 run = 1
                 while b + run < n_bits and _single_bit_info(dst_start + b + run) == (ax_id, s0 + run):
                     run += 1
-                coord = vj if ax_id == 0 else vi
+                coord = vj_lo if ax_id == 0 else vi_lo
                 ax_nb = bw if ax_id == 0 else bh
                 if s0 == 0 and run == ax_nb:
                     chunk = coord
@@ -138,7 +143,13 @@ def f2_perm_2d_to_tir_expr(
                 b += 1
         return acc
 
-    return _build_axis_expr(bw, bh), _build_axis_expr(0, bw)
+    i_out = _build_axis_expr(bw, bh)
+    j_out = _build_axis_expr(0, bw)
+    if vi_hi is not None:
+        i_out = vi_hi + i_out
+    if vj_hi is not None:
+        j_out = vj_hi + j_out
+    return i_out, j_out
 
 
 def f2_smem_to_tl_layout(
@@ -260,11 +271,18 @@ def f2_reg_to_tl_fragment(
     from laypipe.core.f2_core import from_cols_f2, invert_f2
 
     dims_int = [int(_as_int(d, 1)) for d in shape]
-    if any(d <= 0 or (d & (d - 1)) != 0 for d in dims_int):
+    if any(d <= 0 for d in dims_int):
+        return None
+    atom_dims = [d & -d for d in dims_int]
+    reps = [d // a for d, a in zip(dims_int, atom_dims)]
+    if any(r > 1 and a < 8 for a, r in zip(atom_dims, reps)):
+        return None
+    # On 2D WGMMA-C with M > 64 and repeat_N > 1, outer M-warpgroup slices interleave outside repeat_N
+    if len(dims_int) == 2 and role == "wgmma_c" and dims_int[0] > 64 and reps[1] > 1:
         return None
     slices: list[tuple[int, int]] = []
     cur = 0
-    for d in reversed(dims_int):
+    for d in reversed(atom_dims):
         nb = (d - 1).bit_length() if d > 1 else 0
         slices.append((cur, nb))
         cur += nb
@@ -329,6 +347,8 @@ def f2_reg_to_tl_fragment(
             expr = tirx.floormod(expr + 1, 2)
         return expr
 
+    atom_local = 1 << len(active_f0_cols)
+
     def _fwd(*args: Any) -> tuple[Any, Any]:
         if rep_factor > 1:
             vars_list = args[:-1]
@@ -337,15 +357,49 @@ def f2_reg_to_tl_fragment(
             vars_list = args
             rep_v = None
 
+        inner_vars = tuple(
+            tirx.floormod(v, a) if r > 1 else v
+            for v, a, r in zip(vars_list, atom_dims, reps)
+        )
         idx_expr = tirx.IntImm("int32", 0)
         for out_b, orig_c in enumerate(active_f0_cols):
-            idx_expr = idx_expr + _inv_row_expr(vars_list, col_to_inv_row[orig_c]) * (1 << out_b)
+            idx_expr = idx_expr + _inv_row_expr(inner_vars, col_to_inv_row[orig_c]) * (1 << out_b)
+
+        if any(r > 1 for r in reps):
+            if len(dims_int) == 2 and role == "wgmma_a" and reps[0] > 1 and reps[1] == 1:
+                # WGMMA-A (`M = rep_0 * 64, K = k_steps * k_atom`): outer K-steps sit OUTSIDE `rep_0` M-strips!
+                col_nb = slices[1][1]
+                k_atom_bits = max(1, (256 // max(8, elem_bits)).bit_length() - 1)
+                low_f0 = [
+                    c for c in active_f0_cols
+                    if (lp_layout.M.col(c) >> col_nb) != 0 or ((lp_layout.M.col(c) & ((1 << col_nb) - 1)).bit_length() - 1) < k_atom_bits
+                ]
+                hi_f0 = [c for c in active_f0_cols if c not in low_f0]
+                low_expr = tirx.IntImm("int32", 0)
+                for ob, oc in enumerate(low_f0):
+                    low_expr = low_expr + _inv_row_expr(inner_vars, col_to_inv_row[oc]) * (1 << ob)
+                hi_expr = tirx.IntImm("int32", 0)
+                for ob, oc in enumerate(hi_f0):
+                    hi_expr = hi_expr + _inv_row_expr(inner_vars, col_to_inv_row[oc]) * (1 << ob)
+                low_sz = 1 << len(low_f0)
+                outer_m = tirx.floordiv(vars_list[0], atom_dims[0])
+                idx_expr = hi_expr * (reps[0] * low_sz) + outer_m * low_sz + low_expr
+            else:
+                rep_lin: Any = tirx.IntImm("int32", 0)
+                rep_stride = 1
+                for ax in range(len(dims_int) - 1, -1, -1):
+                    if reps[ax] > 1:
+                        outer_v = tirx.floordiv(vars_list[ax], atom_dims[ax])
+                        term = outer_v if rep_stride == 1 else outer_v * rep_stride
+                        rep_lin = term if (isinstance(rep_lin, tirx.IntImm) and int(rep_lin.value) == 0) else (rep_lin + term)
+                        rep_stride *= reps[ax]
+                idx_expr = rep_lin * atom_local + idx_expr
 
         thr_expr = tirx.IntImm("int32", 0)
         for t_bit in range(n_thr):
             orig_c = n_f0 + t_bit
             if orig_c in col_to_inv_row:
-                bit_e = _inv_row_expr(vars_list, col_to_inv_row[orig_c])
+                bit_e = _inv_row_expr(inner_vars, col_to_inv_row[orig_c])
             elif t_bit in rep_thr_bits and rep_v is not None:
                 r_idx = rep_thr_bits.index(t_bit)
                 bit_e = tirx.floormod(tirx.floordiv(rep_v, 1 << r_idx), 2)
@@ -541,7 +595,11 @@ def _decl_buffer_like(old_buf: Any, *, shape: tuple[int, ...] | None = None, sco
 
 
 def has_inloop_global_to_frag_copy(prim_func: Any) -> bool:
-    """Detect in-loop `T.copy(global, local.fragment)` (G2R), which is unsound under TileLang TMA WarpSpecialize."""
+    """Detect in-loop 2D `T.copy(global, local.fragment)` (G2R), which is unsound under TileLang TMA WarpSpecialize.
+
+    1D/0D scalar scale loads (e.g. Marlin groupwise `S[k//G, n]` or DeepSeek-V3 blockwise `Sa`/`Sb`)
+    bypass TMA safely and do NOT inhibit WarpSpecialize.
+    """
     from tvm import tirx
     from tvm.tirx.stmt_functor import post_order_visit
 
@@ -556,7 +614,11 @@ def has_inloop_global_to_frag_copy(prim_func: Any) -> bool:
                     isinstance(a0, tirx.Call) and a0.args and isinstance(a0.args[0], tirx.BufferLoad)
                     and isinstance(a1, tirx.Call) and a1.args and isinstance(a1.args[0], tirx.BufferLoad)
                 ):
-                    if str(a0.args[0].buffer.name) in g_names and "fragment" in str(a1.args[0].buffer.scope()):
+                    if (
+                        str(a0.args[0].buffer.name) in g_names
+                        and "fragment" in str(a1.args[0].buffer.scope())
+                        and len(a1.args[0].buffer.shape) >= 2
+                    ):
                         found[0] = True
 
         post_order_visit(loop_body, _v)
@@ -830,7 +892,10 @@ def _lower_wgmma_bilinear_dual(
                         expected_in_last_dim=(orig_last_dim if orig_last_dim > 0 else None),
                     )
                     if pack_spec is not None
-                    else make_transpose_repacker()
+                    else make_transpose_repacker(
+                        elem_bits=_tir_dtype_bits(str(g_buf.dtype)),
+                        expected_in_last_dim=(orig_last_dim if orig_last_dim > 0 else None),
+                    )
                 )
                 break
 
@@ -982,6 +1047,8 @@ def _lower_wgmma_bilinear_dual(
                     new_j = tirx.Var(f"{inner_v.name}_t", "int32")
 
                     def _swap_access(expr: Any) -> Any:
+                        from tvm.tirx.stmt_functor import substitute
+
                         if isinstance(expr, tirx.BufferLoad):
                             bn = str(expr.buffer.name)
                             if use_128b_intratile and bn == wq_buf_name and wq_frag_buf is not None:
@@ -989,10 +1056,7 @@ def _lower_wgmma_bilinear_dual(
                                 return tirx.BufferLoad(wq_frag_buf, [new_i, new_j], expr.predicate)
                             if bn in transposed_onchip_bufs and len(expr.indices) == 2:
                                 return tirx.BufferLoad(buf_rebind[bn], [new_i, new_j], expr.predicate)
-                            new_idx = [
-                                (new_i if str(ix) == str(inner_v) else (new_j if str(ix) == str(outer_v) else ix))
-                                for ix in expr.indices
-                            ]
+                            new_idx = [substitute(ix, {inner_v: new_i, outer_v: new_j}) for ix in expr.indices]
                             return tirx.BufferLoad(expr.buffer, new_idx, expr.predicate)
                         if isinstance(expr, tirx.BufferStore):
                             bn = str(expr.buffer.name)
@@ -1010,7 +1074,7 @@ def _lower_wgmma_bilinear_dual(
                         pi = tirx.Var("lp_wi", "int32")
                         pj = tirx.Var("lp_wj", "int32")
                         p_row, p_col = f2_perm_2d_to_tir_expr(
-                            pi, pj, pack_spec.tile_shape, pack_spec.P_tile_inv.rows, 0,
+                            pi, pj, (bn_i, bk_i), pack_spec.P_tile_inv.rows, 0,
                         )
                         ld_st = tirx.BufferStore(
                             wq_frag_buf, tirx.BufferLoad(buf_rebind[wq_buf_name], [p_row, p_col]), [pi, pj]
@@ -1253,7 +1317,16 @@ def _lower_paired_contraction_k(
         k_tensor_ax = -1 if rhs_e.view_perm == (1, 0) else -2
         repack_fns[rhs_src.hbm_boundary.tensor_name] = make_f2_axis_repacker(P_k_rows, c_k, axis=k_tensor_ax)
 
-    enforce_ampere_full_row = (arch.mma_isa != "wgmma")
+    block_threads = 128
+    if root.annotations and "tl.launch_threads" in root.annotations and root.annotations["tl.launch_threads"]:
+        block_threads = max(32, _as_int(root.annotations["tl.launch_threads"][0], 128))
+    num_wgs = max(1, block_threads // 128)
+    s_m = _as_int(s_new.shape[0], 0)
+    # Enforce FullRow (1) on Ampere/CDNA (4x1 warps) AND on multi-WG Hopper when BM >= 64 * num_wgs
+    # (prevents Square policy from splitting warpgroups across N/BK, which breaks RS S_f & forces SMEM AllReduce!).
+    enforce_full_row = (arch.mma_isa != "wgmma") or (
+        num_wgs > 1 and s_m >= 64 * num_wgs and s_m % (64 * num_wgs) == 0
+    )
 
     def _rewrite(node: Any) -> Any:
         if isinstance(node, tirx.Evaluate) and isinstance(node.value, tirx.Call):
@@ -1276,12 +1349,12 @@ def _lower_paired_contraction_k(
                 if ra == s_buf_name:
                     new_a = _make_full_region(s_new, _as_int(args[0].args[1], 1))
                     new_args = [new_a, *args[1:]]
-                    if enforce_ampere_full_row and len(new_args) > 8:
-                        new_args[8] = tirx.IntImm("int32", 1)  # FullRow: 4x1 warps so S_f matches QK acc_s!
+                    if enforce_full_row and len(new_args) > 8:
+                        new_args[8] = tirx.IntImm("int32", 1)  # FullRow: each WG/warp owns full BK row!
                     return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
-                if enforce_ampere_full_row and rc == acc_buf_name and len(args) > 8:
+                if enforce_full_row and rc == acc_buf_name and len(args) > 8:
                     new_args = list(args)
-                    new_args[8] = tirx.IntImm("int32", 1)  # FullRow on QK so each warp owns full BK row!
+                    new_args[8] = tirx.IntImm("int32", 1)  # FullRow on QK so each WG/warp owns full BK row!
                     return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
         # Also support explicit `for i, j in T.Parallel(BM, BK): S_s[i, j] = Cast(acc_s[i, j])`!
         if isinstance(node, tirx.For) and int(node.kind) == int(tirx.ForKind.PARALLEL):
@@ -2368,6 +2441,258 @@ def _lower_node_pis(
     return _update_root_sblock(func, new_root_body=new_body)
 
 
+def _eval_1var_tir_int(expr: Any, var_name: str, val: int) -> int | None:
+    """Evaluate a pure 1-variable integer TVM PrimExpr at `var_name = val` (returns None if unsupported)."""
+    from tvm import tirx
+
+    if isinstance(expr, tirx.IntImm):
+        return int(expr.value)
+    if isinstance(expr, tirx.Var):
+        return val if str(expr.name) == var_name else None
+    if isinstance(expr, tirx.Add):
+        a, b = _eval_1var_tir_int(expr.a, var_name, val), _eval_1var_tir_int(expr.b, var_name, val)
+        return (a + b) if (a is not None and b is not None) else None
+    if isinstance(expr, tirx.Sub):
+        a, b = _eval_1var_tir_int(expr.a, var_name, val), _eval_1var_tir_int(expr.b, var_name, val)
+        return (a - b) if (a is not None and b is not None) else None
+    if isinstance(expr, tirx.Mul):
+        a, b = _eval_1var_tir_int(expr.a, var_name, val), _eval_1var_tir_int(expr.b, var_name, val)
+        return (a * b) if (a is not None and b is not None) else None
+    if isinstance(expr, tirx.FloorDiv):
+        a, b = _eval_1var_tir_int(expr.a, var_name, val), _eval_1var_tir_int(expr.b, var_name, val)
+        return (a // b) if (a is not None and b is not None and b != 0) else None
+    if isinstance(expr, tirx.FloorMod):
+        a, b = _eval_1var_tir_int(expr.a, var_name, val), _eval_1var_tir_int(expr.b, var_name, val)
+        return (a % b) if (a is not None and b is not None and b != 0) else None
+    if isinstance(expr, tirx.Call) and len(expr.args) == 2:
+        op_n = str(expr.op.name)
+        a, b = _eval_1var_tir_int(expr.args[0], var_name, val), _eval_1var_tir_int(expr.args[1], var_name, val)
+        if a is None or b is None:
+            return None
+        if "bitwise_xor" in op_n:
+            return a ^ b
+        if "bitwise_and" in op_n:
+            return a & b
+        if "bitwise_or" in op_n:
+            return a | b
+    return None
+
+
+def _lower_smem_2d_vectorized_transpose(
+    func: Any,
+    graph: Graph,
+    layout_plan: LayoutPlan,
+    swizzled_smem_bufs: set[str],
+) -> Any:
+    """Lower 8-bit 2D SMEM-to-SMEM transpose `T.Parallel(H, W)` (`dst[i, j] = src[j_expr, i]`) into
+    a bank-conflict-free 2D bilateral vectorized micro-tile (`loc[vr, vc]` + `loc_t[vc, vr]`).
+
+    - Eliminates scalar `ld.shared.b8` / `st.shared.b8` (`64 + 64 -> 0`), emitting `ld.shared.b32` +
+      in-register `prmt.b32` + 128-bit `st.shared.v4.b32`!
+    - Folds any intra-block `paired_contraction_k` bit permutation (`j_expr = P_k(j)`) into compile-time
+      constant register indexing `loc_t[c, r] = loc[perm_table[r], c]` at 0 runtime instructions!
+    - Applies diagonal tile swizzle `ib_e = ib ^ (jb * shift)` for 0-way SMEM bank conflicts on both
+      source read and transposed destination write, while preserving Swizzle-128B TMA on `src`!
+    """
+    from tvm import tirx
+    from tvm.tirx.stmt_functor import ir_transform
+
+    root = _find_root_sblock(func)
+    if root is None:
+        return func
+    allocs = {str(b.name): b for b in root.alloc_buffers}
+
+    # Resolve any algebraic `transpose_microtile=(vr, vc)` hints from LayPipe Core contracts
+    hint_micro: dict[str, tuple[int, int]] = {}
+    for eid, c in layout_plan.contracts.items():
+        if len(c.transpose_microtile) == 2 and eid in graph.edges:
+            bn = graph.edges[eid].buffer_name
+            if bn:
+                hint_micro[bn] = (int(c.transpose_microtile[0]), int(c.transpose_microtile[1]))
+
+    extra_locals: list[Any] = []
+    seen_local_names: set[str] = {str(b.name) for b in root.alloc_buffers}
+
+    def _rw_transpose(node: Any) -> Any:
+        if not (isinstance(node, tirx.For) and int(node.kind) == int(tirx.ForKind.PARALLEL)):
+            return None
+        inner = node.body
+        if not (isinstance(inner, tirx.For) and int(inner.kind) == int(tirx.ForKind.PARALLEL)):
+            return None
+        st = inner.body
+        if not isinstance(st, tirx.BufferStore):
+            return None
+        val = st.value
+        if not isinstance(val, tirx.BufferLoad):
+            return None
+
+        dst_buf = st.buffer
+        src_buf = val.buffer
+        dst_name, src_name = str(dst_buf.name), str(src_buf.name)
+        if dst_name == src_name or dst_name not in allocs or src_name not in allocs:
+            return None
+        if "shared" not in str(dst_buf.scope()) or "shared" not in str(src_buf.scope()):
+            return None
+        if str(dst_buf.dtype) != str(src_buf.dtype) or _tir_dtype_bits(str(dst_buf.dtype)) != 8:
+            return None
+        if len(dst_buf.shape) != 2 or len(src_buf.shape) != 2:
+            return None
+        if len(st.indices) != 2 or len(val.indices) != 2:
+            return None
+
+        vi, vj = node.loop_var, inner.loop_var
+        h_dim = _as_int(node.extent, 0)
+        w_dim = _as_int(inner.extent, 0)
+        if _as_int(node.min, -1) != 0 or _as_int(inner.min, -1) != 0:
+            return None
+        if (
+            h_dim != _as_int(dst_buf.shape[0], -1)
+            or w_dim != _as_int(dst_buf.shape[1], -1)
+            or w_dim != _as_int(src_buf.shape[0], -1)
+            or h_dim != _as_int(src_buf.shape[1], -1)
+        ):
+            return None
+        # Must match `dst[i, j] = src[j_expr, i]`
+        if str(st.indices[0]) != str(vi) or str(st.indices[1]) != str(vj):
+            return None
+        if str(val.indices[1]) != str(vi):
+            return None
+
+        vr, vc = hint_micro.get(dst_name, (16, 4))
+        if w_dim % vr != 0 or h_dim % vc != 0 or vr < 4 or vc < 4:
+            return None
+        n_ib = h_dim // vc
+        n_jb = w_dim // vr
+        if n_ib * n_jb < 32:
+            return None
+
+        # Verify `val.indices[0]` is either `j` or an exact periodic block permutation of period `vr`
+        j_expr = val.indices[0]
+        if isinstance(j_expr, tirx.Var) and str(j_expr.name) == str(vj.name):
+            perm_table = tuple(range(vr))
+        else:
+            table: list[int] = []
+            for r in range(vr):
+                ev = _eval_1var_tir_int(j_expr, str(vj.name), r)
+                if ev is None or not (0 <= ev < vr):
+                    return None
+                table.append(ev)
+            if len(set(table)) != vr:
+                return None
+            # Verify periodicity across every block `jb in 1..n_jb-1`
+            for jb_i in range(1, n_jb):
+                base = jb_i * vr
+                for r in range(vr):
+                    ev = _eval_1var_tir_int(j_expr, str(vj.name), base + r)
+                    if ev != base + table[r]:
+                        return None
+            perm_table = tuple(table)
+
+        # Allocate unique thread-private `local` micro-tile buffers `(vr, vc)` and `(vc, vr)`
+        loc_base = f"{dst_name}_lp_loc"
+        suffix = 0
+        while f"{loc_base}{suffix}" in seen_local_names or f"{loc_base}{suffix}_t" in seen_local_names:
+            suffix += 1
+        loc_name = f"{loc_base}{suffix}"
+        loct_name = f"{loc_base}{suffix}_t"
+        seen_local_names.add(loc_name)
+        seen_local_names.add(loct_name)
+        loc_buf = tirx.decl_buffer(
+            shape=[tirx.IntImm("int32", vr), tirx.IntImm("int32", vc)],
+            dtype=str(dst_buf.dtype),
+            name=loc_name,
+            scope="local",
+        )
+        loct_buf = tirx.decl_buffer(
+            shape=[tirx.IntImm("int32", vc), tirx.IntImm("int32", vr)],
+            dtype=str(dst_buf.dtype),
+            name=loct_name,
+            scope="local",
+        )
+        extra_locals.extend([loc_buf, loct_buf])
+        swizzled_smem_bufs.add(src_name)
+
+        v_ib = tirx.Var("lp_ib", "int32")
+        v_jb = tirx.Var("lp_jb", "int32")
+        # Diagonal tile swizzle `ib_e = ib ^ (jb * shift)` -> 0-way SMEM bank conflicts on both read & write!
+        if (n_ib & (n_ib - 1)) == 0 and (n_jb & (n_jb - 1)) == 0 and n_jb > 1:
+            if n_ib >= n_jb:
+                shift = n_ib // n_jb
+                jb_term = v_jb if shift == 1 else (v_jb * tirx.IntImm("int32", shift))
+                ib_e: Any = tirx.bitwise_xor(v_ib, jb_term)
+            else:
+                ib_e = tirx.bitwise_xor(v_ib, tirx.floormod(v_jb, tirx.IntImm("int32", n_ib)))
+        else:
+            ib_e = v_ib
+
+        # Phase 1: Vectorized read `src[jb*vr + r, ib_e*vc + c] -> loc[r, c]`
+        r_rd = tirx.Var("lp_r", "int32")
+        c_rd = tirx.Var("lp_c", "int32")
+        rd_store = tirx.BufferStore(
+            loc_buf,
+            tirx.BufferLoad(
+                src_buf,
+                [v_jb * tirx.IntImm("int32", vr) + r_rd, ib_e * tirx.IntImm("int32", vc) + c_rd],
+            ),
+            [r_rd, c_rd],
+        )
+        rd_loop = tirx.For(
+            r_rd, tirx.IntImm("int32", 0), tirx.IntImm("int32", vr), tirx.ForKind.UNROLLED,
+            tirx.For(
+                c_rd, tirx.IntImm("int32", 0), tirx.IntImm("int32", vc), tirx.ForKind.VECTORIZED,
+                rd_store,
+            ),
+        )
+
+        # Phase 2: In-register transpose + compile-time `P_k` reorder `loc[perm_table[r], c] -> loc_t[c, r]`
+        c_tr = tirx.Var("lp_ct", "int32")
+        tr_stmts = [
+            tirx.BufferStore(
+                loct_buf,
+                tirx.BufferLoad(loc_buf, [tirx.IntImm("int32", perm_table[r_i]), c_tr]),
+                [c_tr, tirx.IntImm("int32", r_i)],
+            )
+            for r_i in range(vr)
+        ]
+        tr_loop = tirx.For(
+            c_tr, tirx.IntImm("int32", 0), tirx.IntImm("int32", vc), tirx.ForKind.UNROLLED,
+            tirx.SeqStmt(tr_stmts),
+        )
+
+        # Phase 3: 128-bit vectorized write `loc_t[c, r] -> dst[ib_e*vc + c, jb*vr + r]`
+        c_wr = tirx.Var("lp_cw", "int32")
+        r_wr = tirx.Var("lp_rw", "int32")
+        wr_store = tirx.BufferStore(
+            dst_buf,
+            tirx.BufferLoad(loct_buf, [c_wr, r_wr]),
+            [ib_e * tirx.IntImm("int32", vc) + c_wr, v_jb * tirx.IntImm("int32", vr) + r_wr],
+        )
+        wr_loop = tirx.For(
+            c_wr, tirx.IntImm("int32", 0), tirx.IntImm("int32", vc), tirx.ForKind.UNROLLED,
+            tirx.For(
+                r_wr, tirx.IntImm("int32", 0), tirx.IntImm("int32", vr), tirx.ForKind.VECTORIZED,
+                wr_store,
+            ),
+        )
+
+        return tirx.For(
+            v_ib, tirx.IntImm("int32", 0), tirx.IntImm("int32", n_ib), tirx.ForKind.PARALLEL,
+            tirx.For(
+                v_jb, tirx.IntImm("int32", 0), tirx.IntImm("int32", n_jb), tirx.ForKind.PARALLEL,
+                tirx.SeqStmt([rd_loop, tr_loop, wr_loop]),
+            ),
+        )
+
+    new_body = ir_transform(root.body, None, _rw_transpose, ["tirx.For"])
+    if not extra_locals:
+        return func
+    return _update_root_sblock(
+        func,
+        new_alloc_buffers=list(root.alloc_buffers) + extra_locals,
+        new_root_body=new_body,
+    )
+
+
 def _inject_b1_layout_map(
     func: Any,
     graph: Graph,
@@ -2378,6 +2703,7 @@ def _inject_b1_layout_map(
     transposed_bufs: set[str] | None = None,
     paired_k_bufs: set[str] | None = None,
     linear_smem_bufs: set[str] | None = None,
+    swizzled_smem_bufs: set[str] | None = None,
     frag_alias_pairs: list[tuple[str, str]] | None = None,
 ) -> Any:
     """Route B1 Full Strict Lock-In: write LayPipe's exact SMEM `T.Layout` (and Fragment `T.Fragment`
@@ -2394,6 +2720,7 @@ def _inject_b1_layout_map(
     t_bufs = transposed_bufs or set()
     pk_bufs = paired_k_bufs or set()
     lin_smem = linear_smem_bufs or set()
+    swz_smem = swizzled_smem_bufs or set()
     f_aliases = frag_alias_pairs or []
 
     root = _find_root_sblock(func)
@@ -2463,6 +2790,16 @@ def _inject_b1_layout_map(
         buf = allocs.get(bname)
         if buf is not None and "shared" in str(buf.scope()) and buf.data not in layout_map:
             layout_map[buf.data] = tl_sw.make_linear_layout(buf)
+
+    # Ensure 2D vectorized-transpose source SMEM buffers (e.g. `V_s`, `V1_s`, `V2_s`) always receive
+    # hardware Swizzle-128B/64B layout so Hopper emits full TMA (`cp.async.bulk.tensor`) with 0 bank conflicts!
+    for bname in swz_smem:
+        buf = allocs.get(bname)
+        if buf is not None and "shared" in str(buf.scope()) and bname not in lin_smem:
+            try:
+                layout_map[buf.data] = tl_sw.make_swizzled_layout(buf)
+            except Exception:
+                pass
 
     # 2. Lock Fragment buffers via exact GF(2) inverse `f2_reg_to_tl_fragment` when single-group (`lock_fragments=True`)!
     #    (Under TileLang `WarpSpecialize=True`, upstream ProducerConsumerWarpSpecialized shifts consumer threads to
@@ -2561,7 +2898,7 @@ def _inject_b1_layout_map(
             # For non-accumulator buffers transposed by `wgmma_bilinear_dual` / `gemm_transpose_dual`,
             # map their GF(2) layout from pre-transpose `(M, N)` space into post-transpose `(N, M)` space!
             if bn in t_bufs and len(edge.shape) == 2 and edge.view_perm != (1, 0):
-                return apply_view_forward(lp_l, axis_perm_view_matrix(edge.shape, (1, 0)))
+                return apply_view_forward(lp_l, axis_perm_view_matrix(edge.shape, (1, 0)), (1, 0))
             return lp_l
 
         # Map buffer_name -> solved LayPipe GF(2) Layout in post-rewrite coordinate space
@@ -2638,6 +2975,7 @@ def lower_tilelang_layout_plan(
     transposed_bufs: set[str] = set()
     paired_k_bufs: set[str] = set()
     linear_smem_bufs: set[str] = set()
+    swizzled_smem_bufs: set[str] = set()
     frag_alias_pairs: list[tuple[str, str]] = []
 
     # 1. Apply algebraic graph rewrites (Marlin WGMMA dual, Two-GEMM transpose dual, FP8 PairedK)
@@ -2684,6 +3022,10 @@ def lower_tilelang_layout_plan(
     # 4b. Split multi-source SMEM-reading `T.Parallel` into explicit `T.copy(S, F)` + reg-only `T.Parallel`
     cur = _lower_smem_to_frag_copy_split(cur, graph, layout_plan, frag_alias_pairs)
 
+    # 4c. Vectorize 8-bit 2D SMEM-to-SMEM transpose loops (`VT_s[i, j] = V_s[P_k(j), i]`) via
+    #     bank-conflict-free bilateral micro-tile (`loc[16,4]` + `loc_t[4,16]`) + Swizzle TMA!
+    cur = _lower_smem_2d_vectorized_transpose(cur, graph, layout_plan, swizzled_smem_bufs)
+
     # 5. Materialize Store epilogue `C_s` shell elimination when Store contract selects `scope == "reg"`
     cur = _lower_store_shell_elimination(cur, graph, layout_plan)
 
@@ -2697,6 +3039,7 @@ def lower_tilelang_layout_plan(
             transposed_bufs=transposed_bufs,
             paired_k_bufs=paired_k_bufs,
             linear_smem_bufs=linear_smem_bufs,
+            swizzled_smem_bufs=swizzled_smem_bufs,
             frag_alias_pairs=frag_alias_pairs,
         )
 

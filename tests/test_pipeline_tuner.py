@@ -623,13 +623,28 @@ def test_hbm_can_tile_g2s_tma_admits_tile_aligned_non_pow2_rejects_unaligned():
     assert hb_unaligned.can_fold_to_f2() is False
     assert hb_unaligned.can_tile_g2s_tma() is False
 
-    # 4. Non-pow2 tile dimension (48x64) with non-pow2 outer stride (14336) -> MUST reject!
+    # 4. 8-multiple repeat-factored tile (48x64 FP8, 16B-aligned) IS admitted by GF(2) repeat factor,
+    #    while ragged non-8-multiple (50x64) or non-16B-aligned repeat span (64x24 FP8) MUST be rejected!
+    hb_rep_tile = HbmBoundary(
+        "Z_rep", "float8_e4m3fn", 8, 0,
+        build_hbm_bit_strides((48, 64), (14336, 1), 8), (48, 64), "dynamic",
+    )
+    assert hb_rep_tile.can_fold_to_f2() is False
+    assert hb_rep_tile.can_tile_g2s_tma() is True
+
     hb_bad_tile = HbmBoundary(
         "Z_t", "float8_e4m3fn", 8, 0,
-        build_hbm_bit_strides((48, 64), (14336, 1), 8), (48, 64), "dynamic",
+        build_hbm_bit_strides((50, 64), (14336, 1), 8), (50, 64), "dynamic",
     )
     assert hb_bad_tile.can_fold_to_f2() is False
     assert hb_bad_tile.can_tile_g2s_tma() is False
+
+    hb_bad_span = HbmBoundary(
+        "Z_span", "float8_e4m3fn", 8, 0,
+        build_hbm_bit_strides((64, 24), (14336, 1), 8), (64, 24), "dynamic",
+    )
+    assert hb_bad_span.can_fold_to_f2() is False
+    assert hb_bad_span.can_tile_g2s_tma() is False
 
 
 def test_stratified_shortlist_depth_first_includes_s4_before_duplicate_s3():

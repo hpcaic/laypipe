@@ -72,14 +72,15 @@ def make_f2_2d_repacker(
     elem_bits: int = 8,
     pack_subbyte: bool = False,
     expected_in_last_dim: int | None = None,
+    input_is_packed: bool = False,
 ) -> Callable[[Any], Any]:
     """General PyTorch runtime repacker applying ANY 2D GF(2) bijection `packed[p] = logical[P @ p ^ c_off]`
     independently on every `(H, W)` strip of a `(..., N, K)` tensor (supports arbitrary `N % H == 0, K % W == 0`).
 
     When `pack_subbyte=True` and `elem_bits in (1, 2, 4)`:
-    - If input `tensor` is already bit-packed `uint8` (shape[-1] == `expected_in_last_dim // (8 // elem_bits)`),
-      transparently unpacks it before applying `(pre_transpose, P_rows)` and re-packs dim `-1` into `uint8`!
-    - If input `tensor` is unpacked logical elements, permutes directly and bit-packs dim `-1` into `uint8`.
+    - If `input_is_packed=True` OR `tensor.shape[-1] == expected_in_last_dim // (8 // elem_bits)`,
+      transparently unpacks `uint8` before applying `(pre_transpose, P_rows)` and re-packs dim `-1` into `uint8`!
+    - Otherwise assumes input is unpacked logical elements, permutes directly, and bit-packs dim `-1` into `uint8`.
     """
     h, w = int(tile_shape[0]), int(tile_shape[1])
     bh = (h - 1).bit_length() if h > 1 else 0
@@ -98,8 +99,8 @@ def make_f2_2d_repacker(
         import torch
 
         t_in = tensor
-        if pack_subbyte and pack_factor > 1 and expected_in_last_dim is not None:
-            if int(t_in.shape[-1]) * pack_factor == expected_in_last_dim and t_in.dtype in (torch.uint8, torch.int8):
+        if pack_subbyte and pack_factor > 1 and t_in.dtype in (torch.uint8, torch.int8):
+            if input_is_packed or (expected_in_last_dim is not None and int(t_in.shape[-1]) * pack_factor == expected_in_last_dim):
                 t_in = unpack_subbyte_tensor(t_in.to(torch.uint8), elem_bits)
 
         t = t_in.transpose(-2, -1).contiguous() if pre_transpose else t_in.contiguous()
@@ -165,9 +166,27 @@ def make_f2_axis_repacker(
     return _repack
 
 
-def make_transpose_repacker() -> Callable[[Any], Any]:
-    """Standalone HBM 2D transpose repacker `(..., A, B) -> (..., B, A)`."""
-    return lambda t: t.transpose(-2, -1).contiguous()
+def make_transpose_repacker(
+    *,
+    elem_bits: int = 8,
+    expected_in_last_dim: int | None = None,
+) -> Callable[[Any], Any]:
+    """Standalone HBM 2D transpose repacker `(..., A, B) -> (..., B, A)` (handles sub-byte packed `uint8`)."""
+    if elem_bits >= 8:
+        return lambda t: t.transpose(-2, -1).contiguous()
+    pack_factor = 8 // elem_bits
+
+    def _repack(tensor: Any) -> Any:
+        import torch
+
+        t_in = tensor
+        if t_in.dtype in (torch.uint8, torch.int8) and (
+            expected_in_last_dim is None or int(t_in.shape[-1]) * pack_factor == expected_in_last_dim
+        ):
+            t_in = unpack_subbyte_tensor(t_in.to(torch.uint8), elem_bits)
+        return _pack_subbyte_last_dim(t_in.transpose(-2, -1).contiguous(), elem_bits)
+
+    return _repack
 
 
 __all__ = [

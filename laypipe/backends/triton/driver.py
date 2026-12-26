@@ -16,6 +16,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 from dataclasses import dataclass, replace
 from typing import Any, Callable
 
@@ -70,6 +71,7 @@ class TritonCompiledArtifact:
 
 _GLUON_MODULE_CACHE: dict[str, Any] = {}
 _COMPILE_CACHE: dict[tuple[Any, ...], TritonCompiledArtifact] = {}
+_CACHE_LOCK = threading.Lock()
 _DEFAULT_GLUON_CACHE_DIR = os.path.join(tempfile.gettempdir(), "laypipe_gluon_cache")
 
 
@@ -115,7 +117,8 @@ def _load_gluon_function(
     cache_dir: str | None = None,
 ) -> Any:
     """Write content-addressed `@gluon.jit` source file and import its kernel function (cached by SHA-256)."""
-    cached = _GLUON_MODULE_CACHE.get(res.source_sha256)
+    with _CACHE_LOCK:
+        cached = _GLUON_MODULE_CACHE.get(res.source_sha256)
     if cached is not None:
         return getattr(cached, res.func_name)
 
@@ -124,7 +127,7 @@ def _load_gluon_function(
     mod_name = f"lp_gluon_{res.source_sha256[:16]}"
     fpath = os.path.join(cdir, f"{mod_name}.py")
     if not os.path.exists(fpath):
-        tmp_path = f"{fpath}.{os.getpid()}.tmp"
+        tmp_path = f"{fpath}.{os.getpid()}.{threading.get_ident()}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(res.source)
         os.replace(tmp_path, fpath)
@@ -134,7 +137,8 @@ def _load_gluon_function(
         raise RuntimeError(f"Failed to load generated Gluon module from {fpath}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    _GLUON_MODULE_CACHE[res.source_sha256] = mod
+    with _CACHE_LOCK:
+        _GLUON_MODULE_CACHE[res.source_sha256] = mod
     return getattr(mod, res.func_name)
 
 
@@ -466,7 +470,8 @@ def lower_and_compile(
         lowering=res,
         prepare_launch=prepare_launch,
     )
-    _COMPILE_CACHE[ckey] = art
+    with _CACHE_LOCK:
+        _COMPILE_CACHE[ckey] = art
     return art
 
 
@@ -511,6 +516,7 @@ def tune_triton_kernel(
     cache_dir: str | None = None,
     bench_warmup: int = 8,
     bench_rep: int = 30,
+    compile_workers: int = 1,
 ) -> TuneResult:
     """End-to-end LayPipe `ptxas`-First joint tuning directly on a user's `@triton.jit` kernel!
 
@@ -715,6 +721,7 @@ def tune_triton_kernel(
         per_bucket=per_bucket,
         include_native=include_native,
         include_ws_profiles=include_ws_profiles,
+        compile_workers=compile_workers,
     )
 
 
