@@ -2337,7 +2337,7 @@ def _emit_cdna2_direct_b_unpack(lb: _LoadBufPlan, raw_var: str, dst_var: str, in
     assert g is not None
     return (
         f"{ind}{dst_var} = gl.convert_layout("
-        f"gl.permute({raw_var}.reshape({g.n_tiles}, 4, 16, {g.k_tiles}, 4), (3, 1, 4, 0, 2)).reshape({g.bk}, {g.bn}), "
+        f"gl.permute({raw_var}.reshape({g.n_tiles}, {g.k_groups}, {g.n_atom}, {g.k_tiles}, 4), (3, 1, 4, 0, 2)).reshape({g.bk}, {g.bn}), "
         f"{g.dot_b_layout_var})"
     )
 
@@ -2472,7 +2472,7 @@ def emit_cdna2_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         lines.append(f"{ind}_ld_r_{lb.node_id} = gl.arange(0, {g.rows}, layout=gl.SliceLayout(1, {g.dll_var}))")
         lines.append(f"{ind}_ld_c_{lb.node_id} = gl.arange(0, {g.vec_elems}, layout=gl.SliceLayout(0, {g.dll_var}))")
         lines.append(
-            f"{ind}_g2r_base_{lb.node_id} = ((({g.n_coord}) * 4 + _ld_r_{lb.node_id})[:, None] * {g.vec_elems} "
+            f"{ind}_g2r_base_{lb.node_id} = ((({g.n_coord}) * {g.rows_per_n} + _ld_r_{lb.node_id})[:, None] * {g.vec_elems} "
             f"+ _ld_c_{lb.node_id}[None, :]).to(gl.int32)"
         )
 
@@ -2563,11 +2563,16 @@ def emit_cdna2_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
             if has_any_lds:
                 lines.append(f"{bi}gl.barrier()")
             for lb in g2r_loads:
-                lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_raw_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
+                if lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf == 1:
+                    lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_raw_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
         for lb in lds_loads:
             slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(0)"
         for lb in g2r_loads:
-            slot_map[lb.node_id] = f"_g2r_{lb.node_id}"
+            slot_map[lb.node_id] = (
+                f"_g2r_raw_{lb.node_id}"
+                if (lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf > 1)
+                else f"_g2r_{lb.node_id}"
+            )
         for ln in piped_1d_loads:
             slot_map[ln.id] = f"_smem_1d_{ln.id}.index(0)"
 
@@ -2607,12 +2612,17 @@ def emit_cdna2_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         for ln in piped_1d_loads:
             lines.extend(_emit_cdna2_g2r_1d_load(ctx, ln, f"_pf1d_{ln.id}", "_nxt", bi))
         for lb in g2r_loads:
-            lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
+            if lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf == 1:
+                lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
         slot_map = dict(pro2d_slots)
         for lb in lds_loads:
             slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
         for lb in g2r_loads:
-            slot_map[lb.node_id] = f"_g2r_{lb.node_id}"
+            slot_map[lb.node_id] = (
+                f"_g2r_cur_{lb.node_id}"
+                if (lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf > 1)
+                else f"_g2r_{lb.node_id}"
+            )
         for ln in piped_1d_loads:
             slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
 
@@ -2638,12 +2648,17 @@ def emit_cdna2_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         # Peeled final iteration (`_ki = _num_iters - 1`): compute only, zero redundant prefetch/barrier
         lines.append(f"{ii}_ki = _num_iters - 1")
         for lb in g2r_loads:
-            lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_tl_{lb.node_id}", ii))
+            if lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf == 1:
+                lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_tl_{lb.node_id}", ii))
         tail_slot_map = dict(pro2d_slots)
         for lb in lds_loads:
             tail_slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
         for lb in g2r_loads:
-            tail_slot_map[lb.node_id] = f"_g2r_tl_{lb.node_id}"
+            tail_slot_map[lb.node_id] = (
+                f"_g2r_cur_{lb.node_id}"
+                if (lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf > 1)
+                else f"_g2r_tl_{lb.node_id}"
+            )
         for ln in piped_1d_loads:
             tail_slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
         tl_lines, tl_val_of = _emit_inloop_compute_body(
@@ -2689,11 +2704,16 @@ def emit_cdna2_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
                     _emit_cdna2_g2r_1d_load(ctx, ln, f"_pf1d_{ln.id}", "_nxt", bi, extra_guard="_has_nxt")
                 )
             for lb in g2r_loads:
-                lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
+                if lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf == 1:
+                    lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
         for lb in lds_loads:
             slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
         for lb in g2r_loads:
-            slot_map[lb.node_id] = f"_g2r_{lb.node_id}"
+            slot_map[lb.node_id] = (
+                f"_g2r_cur_{lb.node_id}"
+                if (lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf > 1)
+                else f"_g2r_{lb.node_id}"
+            )
         for ln in piped_1d_loads:
             slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
 

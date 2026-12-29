@@ -584,3 +584,118 @@ def test_cdna2_triton_g2r_direct_and_buffer_load():
         art_i.prepare_launch(*args_i)()
         torch.cuda.synchronize()
         assert (Yi - ref_i).abs().max().item() < 0.02
+
+
+@requires_cdna2
+def test_cdna2_triton_w4_g2r_direct_mfma32_and_cse():
+    """Verify CDNA2 4-bit sub-byte G2R Direct (`W4A16` + `QServe W4A8`), `32x32x8` MFMA (`Gated GEMM` + `FA 128x64`),
+    and SMEM-A CSE on multi-MFMA SwiGLU without touching H100/A100 paths."""
+    import math
+    from laypipe.runtime.repack import _pack_subbyte_last_dim
+    from benchmarks.bench_a100_triton_gluon import gated_gemm_kernel
+    from benchmarks.bench_a100_unified_eval import _tr_fp16_fa_causal_ptr, _tr_w4_g128_ptr
+    from benchmarks.bench_cdna2_unified_eval import _tr_qserve_w4a8_cdna2, _tr_w8a8_swiglu_sq_cdna2
+
+    arch = MI250_SPEC
+    M, N, K = 256, 256, 256
+
+    # 1. W4A16 g=128 zero-LDS 4-bit G2R Direct (s=1 & s=2)
+    X = torch.randn(M, K, device="cuda", dtype=torch.float16) * 0.05
+    W4u = torch.randint(0, 16, (K, N), device="cuda", dtype=torch.uint8)
+    W4p = _pack_subbyte_last_dim(W4u, 4).contiguous()
+    Sg = torch.rand(K // 128, N, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Y = torch.empty(M, N, device="cuda", dtype=torch.float16)
+    ref4 = (X.float() @ ((W4u.float() - 8.0) * Sg.float().repeat_interleave(128, dim=0))).half()
+    ce4 = {"BM": 64, "BN": 128, "BK": 64, "G": 128}
+    grid4 = (M // 64, N // 128)
+    args4 = (X, W4p, Sg, Y, M, N, K)
+    g4 = tr_extract_graph(_tr_w4_g128_ptr, args4, ce4, static_weights=("Wq_ptr",), arch=arch, grid=grid4, num_warps=4)
+    _, lp4 = solve_graph_layouts(g4, arch=arch)
+    for s in (1, 2):
+        art4 = tr_lower_and_compile(
+            _tr_w4_g128_ptr, JointPlan({**ce4, "num_warps": 4}, lp4[0], PipelinePlan(num_stages=s, num_warps=4)),
+            graph=g4, sample_args=args4, constexprs=ce4, grid=grid4, static_weights=("Wq_ptr",), arch=arch,
+        )
+        assert "_cdna2_g2r_dll_" in art4.gluon_source
+        assert "gl.join(" in art4.gluon_source
+        Y.zero_()
+        art4.prepare_launch(*args4)()
+        torch.cuda.synchronize()
+        assert (Y - ref4).abs().max().item() < 0.05
+
+    # 2. QServe W4A8 g=128 (4-bit G2R Direct + 1D->(1,128) int8->fp16 scale cast + INT8 MFMA)
+    Xi = torch.randint(-8, 8, (M, K), device="cuda", dtype=torch.int8)
+    Sgi = torch.randint(1, 4, (K // 128, N), device="cuda", dtype=torch.int8)
+    Sx = torch.rand(M, device="cuda", dtype=torch.float32) * 0.02 + 0.005
+    Sch = torch.rand(N, device="cuda", dtype=torch.float32) * 0.02 + 0.005
+    w8_ref = ((W4u.float() - 8.0) * Sgi.float().repeat_interleave(128, dim=0)).to(torch.int8).float()
+    ref_q48 = ((Xi.float() @ w8_ref) * Sx[:, None] * Sch[None, :]).half()
+    args_q48 = (Xi, W4p, Sgi, Sx, Sch, Y, M, N, K)
+    gq = tr_extract_graph(_tr_qserve_w4a8_cdna2, args_q48, ce4, static_weights=("Wq_ptr",), arch=arch, grid=grid4, num_warps=4)
+    _, lpq = solve_graph_layouts(gq, arch=arch)
+    art_q = tr_lower_and_compile(
+        _tr_qserve_w4a8_cdna2, JointPlan({**ce4, "num_warps": 4}, lpq[0], PipelinePlan(num_stages=1, num_warps=4)),
+        graph=gq, sample_args=args_q48, constexprs=ce4, grid=grid4, static_weights=("Wq_ptr",), arch=arch,
+    )
+    assert "_cdna2_g2r_dll_" in art_q.gluon_source
+    Y.zero_()
+    art_q.prepare_launch(*args_q48)()
+    torch.cuda.synchronize()
+    assert (Y - ref_q48).abs().max().item() < 0.02
+
+    # 3. Gated GEMM FP16 (`BK=32` -> `32x32x8` MFMA + G2R Direct)
+    G_mat = torch.randn(K, M, device="cuda", dtype=torch.float16) * 0.2
+    W_fp = torch.randn(K, N, device="cuda", dtype=torch.float16) * 0.2
+    ref_gg = ((X * G_mat.T).float() @ W_fp.float()).half()
+    ce_gg = {"BM": 64, "BN": 128, "BK": 32}
+    args_gg = (X, G_mat, W_fp, Y, M, N, K)
+    ggg = tr_extract_graph(gated_gemm_kernel, args_gg, ce_gg, static_weights=("W_ptr",), arch=arch, grid=grid4, num_warps=4)
+    _, lpgg = solve_graph_layouts(ggg, arch=arch)
+    art_gg = tr_lower_and_compile(
+        gated_gemm_kernel, JointPlan({**ce_gg, "num_warps": 4}, lpgg[0], PipelinePlan(num_stages=2, num_warps=4)),
+        graph=ggg, sample_args=args_gg, constexprs=ce_gg, grid=grid4, static_weights=("W_ptr",), arch=arch,
+    )
+    assert "instr_shape=[32, 32, 8]" in art_gg.gluon_source
+    assert "_cdna2_g2r_dll_" in art_gg.gluon_source
+    Y.zero_()
+    art_gg.prepare_launch(*args_gg)()
+    torch.cuda.synchronize()
+    assert (Y - ref_gg).abs().max().item() < 0.01
+
+    # 4. FP16 Causal FA `128x64` (`32x32x8` MFMA + causal mask peeling)
+    Q = torch.randn(2, 256, 64, device="cuda", dtype=torch.float16) * 0.2
+    Kf = torch.randn(2, 256, 64, device="cuda", dtype=torch.float16) * 0.2
+    Vf = torch.randn(2, 256, 64, device="cuda", dtype=torch.float16) * 0.2
+    O = torch.empty(2, 256, 64, device="cuda", dtype=torch.float16)
+    qi = torch.arange(256, device="cuda")[:, None]; ki = torch.arange(256, device="cuda")[None, :]
+    ref_fa = (torch.softmax(((Q[0].float() @ Kf[0].float().T) / math.sqrt(64)).masked_fill(qi < ki, float("-inf")), dim=-1) @ Vf[0].float()).half()
+    ce_fa = {"BM": 128, "BN": 64, "D": 64, "SCALE": 1.4426950408889634 / math.sqrt(64)}
+    args_fa = (Q, Kf, Vf, O, 256)
+    gfa = tr_extract_graph(_tr_fp16_fa_causal_ptr, args_fa, ce_fa, arch=arch, grid=(2, 2), num_warps=4)
+    _, lpfa = solve_graph_layouts(gfa, arch=arch)
+    art_fa = tr_lower_and_compile(
+        _tr_fp16_fa_causal_ptr, JointPlan({**ce_fa, "num_warps": 4}, lpfa[0], PipelinePlan(num_stages=1, num_warps=4, causal_mask_peel=True)),
+        graph=gfa, sample_args=args_fa, constexprs=ce_fa, grid=(2, 2), arch=arch,
+    )
+    assert "instr_shape=[32, 32, 8]" in art_fa.gluon_source
+    O.zero_()
+    art_fa.prepare_launch(*args_fa)()
+    torch.cuda.synchronize()
+    assert (O[0] - ref_fa).abs().max().item() < 0.01
+
+    # 5. W8A8 SwiGLU: verify SMEM-A CSE (only 1 `_smem_*.load(_dot_a0)` for 2 MFMAs!) + epilogue bridge fix on lp[2]
+    Wi1 = torch.randint(-8, 8, (K, N), device="cuda", dtype=torch.int8)
+    Wi2 = torch.randint(-8, 8, (K, N), device="cuda", dtype=torch.int8)
+    args_sw = (Xi, Wi1, Wi2, Sx, Sch, Sch, Y, M, N, K)
+    ce_sw = {"BM": 64, "BN": 128, "BK": 64}
+    gsw = tr_extract_graph(_tr_w8a8_swiglu_sq_cdna2, args_sw, ce_sw, static_weights=("Wg_ptr", "Wu_ptr"), arch=arch, grid=grid4, num_warps=4)
+    _, lpsw = solve_graph_layouts(gsw, arch=arch)
+    for lp_cand in lpsw[:4]:
+        art_sw = tr_lower_and_compile(
+            _tr_w8a8_swiglu_sq_cdna2, JointPlan({**ce_sw, "num_warps": 4}, lp_cand, PipelinePlan(num_stages=1, num_warps=4)),
+            graph=gsw, sample_args=args_sw, constexprs=ce_sw, grid=grid4, static_weights=("Wg_ptr", "Wu_ptr"), arch=arch,
+        )
+        assert art_sw.gluon_source.count(".load(_dot_a0)") == 1
+        Y.zero_()
+        art_sw.prepare_launch(*args_sw)()
+        torch.cuda.synchronize()

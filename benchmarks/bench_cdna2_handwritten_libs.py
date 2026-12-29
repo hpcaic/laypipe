@@ -266,6 +266,114 @@ def run_libs_suite(*, smoke: bool = False) -> dict[str, Any]:
         "PyTorch ROCm AOTriton / CK FlashAttn", "e2e_fair", None, None, None,
         "AOTriton raises HSAIL exception 0x1016 on MI210/ROCm6.2.4; CK not built in wheel",
     )
+    del Q, Kf, Vf
+    torch.cuda.empty_cache()
+
+    # 8. Marlin W4A16 g=128 (1024x4096x4096) vs PyTorch W4 unpack + rocBLAS FP16 GEMM
+    Mw, Nw, Kw, Gw = (128, 256, 256, 128) if smoke else (1024, 4096, 4096, 128)
+    Xw = torch.randn(Mw, Kw, device="cuda", dtype=torch.float16) * 0.02
+    W4p = torch.randint(0, 256, (Kw, Nw // 2), device="cuda", dtype=torch.uint8)
+    Sgw = torch.rand(Kw // Gw, Nw, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+
+    def _unpack_w4_fp16(wp, sg):
+        lo = (wp & 0x0F).to(torch.float16) - 8.0
+        hi = ((wp >> 4) & 0x0F).to(torch.float16) - 8.0
+        w = torch.stack((lo, hi), dim=-1).reshape(wp.shape[0], wp.shape[1] * 2)
+        return w * sg.repeat_interleave(Gw, dim=0)
+
+    W4_deq = _unpack_w4_fp16(W4p, Sgw).contiguous()
+    ms, clk = bench_ms_cdna2(lambda: torch.matmul(Xw, _unpack_w4_fp16(W4p, Sgw)), smoke=smoke)
+    record_entry(entries, "marlin_w4_g128", f"{Mw}x{Nw}x{Kw}", 2.0 * Mw * Nw * Kw, "PyTorch W4 Unpack + rocBLAS FP16 GEMM", "e2e_fair", ms, clk, 0.0)
+    ms, clk = bench_ms_cdna2(lambda: torch.matmul(Xw, W4_deq), smoke=smoke)
+    record_entry(entries, "marlin_w4_g128", f"{Mw}x{Nw}x{Kw}", 2.0 * Mw * Nw * Kw, "rocBLAS FP16 GEMM (Oracle pre-dequant)", "oracle", ms, clk, 0.0)
+    del Xw, W4p, Sgw, W4_deq
+    torch.cuda.empty_cache()
+
+    # 9. W4A16 g=128 SwiGLU (512x4096x4096)
+    M4s, N4s, K4s = (128, 256, 256) if smoke else (512, 4096, 4096)
+    X4s = torch.randn(M4s, K4s, device="cuda", dtype=torch.float16) * 0.015
+    Wg4 = torch.randint(0, 256, (K4s, N4s // 2), device="cuda", dtype=torch.uint8)
+    Wu4 = torch.randint(0, 256, (K4s, N4s // 2), device="cuda", dtype=torch.uint8)
+    Sg4 = torch.rand(K4s // Gw, N4s, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Su4 = torch.rand(K4s // Gw, N4s, device="cuda", dtype=torch.float16) * 0.5 + 0.5
+    Wcat4 = torch.cat([_unpack_w4_fp16(Wg4, Sg4), _unpack_w4_fp16(Wu4, Su4)], dim=1).contiguous()
+    ms, clk = bench_ms_cdna2(lambda: F.silu(torch.matmul(X4s, _unpack_w4_fp16(Wg4, Sg4))) * torch.matmul(X4s, _unpack_w4_fp16(Wu4, Su4)), smoke=smoke)
+    record_entry(entries, "w4a16_swiglu", f"{M4s}x{N4s}x{K4s}", 4.0 * M4s * N4s * K4s, "PyTorch 2x W4 Unpack + rocBLAS + SiLU*Mul", "e2e_fair", ms, clk, 0.0)
+
+    def _ora_w4sw():
+        gu = torch.matmul(X4s, Wcat4)
+        g, u = gu.chunk(2, dim=1)
+        return F.silu(g) * u
+    ms, clk = bench_ms_cdna2(_ora_w4sw, smoke=smoke)
+    record_entry(entries, "w4a16_swiglu", f"{M4s}x{N4s}x{K4s}", 4.0 * M4s * N4s * K4s, "rocBLAS Cat-2N FP16 (Oracle) + SiLU*Mul", "oracle", ms, clk, 0.0)
+    del X4s, Wg4, Wu4, Sg4, Su4, Wcat4
+    torch.cuda.empty_cache()
+
+    # 10. W8A16 Fused QKV (512x4096x4096)
+    Xqk = torch.randn(M4s, K4s, device="cuda", dtype=torch.float16) * 0.04
+    Wq8 = torch.randint(-8, 8, (K4s, N4s), device="cuda", dtype=torch.int8)
+    Wk8 = torch.randint(-8, 8, (K4s, N4s), device="cuda", dtype=torch.int8)
+    Wv8 = torch.randint(-8, 8, (K4s, N4s), device="cuda", dtype=torch.int8)
+    Sq8 = torch.rand(N4s, device="cuda", dtype=torch.float16) * 0.2 + 0.1
+    Sk8 = torch.rand(N4s, device="cuda", dtype=torch.float16) * 0.2 + 0.1
+    Sv8 = torch.rand(N4s, device="cuda", dtype=torch.float16) * 0.2 + 0.1
+    Wqkv_deq = torch.cat([Wq8.half() * Sq8[None, :], Wk8.half() * Sk8[None, :], Wv8.half() * Sv8[None, :]], dim=1).contiguous()
+    ms, clk = bench_ms_cdna2(
+        lambda: (torch.matmul(Xqk, Wq8.half() * Sq8[None, :]), torch.matmul(Xqk, Wk8.half() * Sk8[None, :]), torch.matmul(Xqk, Wv8.half() * Sv8[None, :])),
+        smoke=smoke,
+    )
+    record_entry(entries, "w8a16_qkv", f"{M4s}x{N4s}x{K4s}", 6.0 * M4s * N4s * K4s, "PyTorch 3x Dequant + rocBLAS FP16 GEMM", "e2e_fair", ms, clk, 0.0)
+    ms, clk = bench_ms_cdna2(lambda: torch.matmul(Xqk, Wqkv_deq).chunk(3, dim=1), smoke=smoke)
+    record_entry(entries, "w8a16_qkv", f"{M4s}x{N4s}x{K4s}", 6.0 * M4s * N4s * K4s, "rocBLAS Cat-3N FP16 (Oracle pre-dequant)", "oracle", ms, clk, 0.0)
+    del Xqk, Wq8, Wk8, Wv8, Sq8, Sk8, Sv8, Wqkv_deq
+    torch.cuda.empty_cache()
+
+    # 11. W8A8 SmoothQuant SwiGLU (2048x4096x4096) vs rocBLAS INT8
+    Ms8, Ns8, Ks8 = (128, 256, 256) if smoke else (2048, 4096, 4096)
+    Xs8 = torch.randint(-8, 8, (Ms8, Ks8), device="cuda", dtype=torch.int8)
+    Wgs8 = torch.randint(-8, 8, (Ks8, Ns8), device="cuda", dtype=torch.int8)
+    Wus8 = torch.randint(-8, 8, (Ks8, Ns8), device="cuda", dtype=torch.int8)
+    Wgu_cat8 = torch.cat([Wgs8, Wus8], dim=1).contiguous()
+    Sxs8 = torch.rand(Ms8, device="cuda", dtype=torch.float32) * 0.015 + 0.005
+    Sgs8 = torch.rand(Ns8, device="cuda", dtype=torch.float32) * 0.015 + 0.005
+    Sus8 = torch.rand(Ns8, device="cuda", dtype=torch.float32) * 0.015 + 0.005
+    Sgu_cat8 = torch.cat([Sgs8, Sus8], dim=0).contiguous()
+
+    def _e2e_w8sw():
+        g = torch._int_mm(Xs8, Wgs8).float() * Sxs8[:, None] * Sgs8[None, :]
+        u = torch._int_mm(Xs8, Wus8).float() * Sxs8[:, None] * Sus8[None, :]
+        return (F.silu(g) * u).half()
+    ms, clk = bench_ms_cdna2(_e2e_w8sw, smoke=smoke)
+    record_entry(entries, "w8a8_swiglu_sq", f"{Ms8}x{Ns8}x{Ks8}", 4.0 * Ms8 * Ns8 * Ks8, "rocBLAS INT8 (2x _int_mm + SiLU*Mul)", "e2e_fair", ms, clk, 0.0)
+
+    def _cat_w8sw():
+        gu = torch._int_mm(Xs8, Wgu_cat8).float() * Sxs8[:, None] * Sgu_cat8[None, :]
+        g, u = gu.chunk(2, dim=1)
+        return (F.silu(g) * u).half()
+    ms, clk = bench_ms_cdna2(_cat_w8sw, smoke=smoke)
+    record_entry(entries, "w8a8_swiglu_sq", f"{Ms8}x{Ns8}x{Ks8}", 4.0 * Ms8 * Ns8 * Ks8, "rocBLAS INT8 (Cat-2N _int_mm + SiLU*Mul)", "e2e_fair", ms, clk, 0.0)
+    del Xs8, Wgs8, Wus8, Wgu_cat8, Sxs8, Sgs8, Sus8, Sgu_cat8
+    torch.cuda.empty_cache()
+
+    # 12. QServe W4A8 g=128 (1024x4096x4096) vs PyTorch W4->INT8 + rocBLAS INT8
+    Xq4 = torch.randint(-8, 8, (Mw, Kw), device="cuda", dtype=torch.int8)
+    Wq4p = torch.randint(0, 256, (Kw, Nw // 2), device="cuda", dtype=torch.uint8)
+    Sgq4 = torch.randint(1, 4, (Kw // Gw, Nw), device="cuda", dtype=torch.int8)
+    Sxq4 = torch.rand(Mw, device="cuda", dtype=torch.float32) * 0.015 + 0.005
+    Schq4 = torch.rand(Nw, device="cuda", dtype=torch.float32) * 0.015 + 0.005
+
+    def _unpack_w4_i8():
+        lo = (Wq4p & 0x0F).to(torch.int8) - 8
+        hi = ((Wq4p >> 4) & 0x0F).to(torch.int8) - 8
+        return (torch.stack((lo, hi), dim=-1).reshape(Kw, Nw) * Sgq4.repeat_interleave(Gw, dim=0)).to(torch.int8)
+
+    W4_i8 = _unpack_w4_i8().contiguous()
+    ms, clk = bench_ms_cdna2(lambda: (torch._int_mm(Xq4, _unpack_w4_i8()).float() * Sxq4[:, None] * Schq4[None, :]).half(), smoke=smoke)
+    record_entry(entries, "qserve_w4a8_gemm", f"{Mw}x{Nw}x{Kw}", 2.0 * Mw * Nw * Kw, "PyTorch W4->INT8 + rocBLAS _int_mm + Scale", "e2e_fair", ms, clk, 0.0)
+    ms, clk = bench_ms_cdna2(lambda: torch._int_mm(Xq4, W4_i8), smoke=smoke)
+    record_entry(entries, "qserve_w4a8_gemm", f"{Mw}x{Nw}x{Kw}", 2.0 * Mw * Nw * Kw, "rocBLAS INT8 (_int_mm raw Oracle, no unpack)", "oracle", ms, clk, 0.0)
+    del Xq4, Wq4p, Sgq4, Sxq4, Schq4, W4_i8
+    torch.cuda.empty_cache()
 
     return {
         "suite": "cdna2_rocm_libs",

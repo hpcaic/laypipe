@@ -727,7 +727,8 @@ def _bind_1d_load_slice_layout(
             if dn.kind == "broadcast":
                 bcast_n = dn
                 break
-            if dn.id not in seen and dn.kind in ("elem", "cast") and len(dn.shape) == 1:
+            is_1d_like = (len(dn.shape) == 1) or (lreg.warp_size == 64 and dn.kind == "cast" and len(dn.shape) == 2 and 1 in dn.shape)
+            if dn.id not in seen and dn.kind in ("elem", "cast") and is_1d_like:
                 seen.add(dn.id)
                 chain_1d.append(dn.id)
                 q.append(dn.id)
@@ -752,39 +753,71 @@ def _bind_1d_load_slice_layout(
 
 @dataclass(frozen=True)
 class _Cdna2G2rBSpec:
-    """AMD CDNA2 (`gfx90a`) zero-LDS 128-bit coalesced G2R Direct `PrepackHBM` spec for MFMA operand B."""
+    """AMD CDNA2 (`gfx90a`) zero-LDS coalesced G2R Direct `PrepackHBM` spec for MFMA operand B (8b/16b & 4b sub-byte)."""
 
     bk: int
     bn: int
+    n_atom: int
+    k_atom: int
+    k_groups: int
     k_tiles: int
     n_tiles: int
     rows: int
     vec_elems: int
+    rows_per_n: int
     k_coord: str
     n_coord: str
     pre_transpose: bool
     dot_b_layout_var: str
     dll_var: str
+    subbyte_pf: int = 1
+    zero_point: float = 0.0
 
 
 def make_cdna2_mfma_b_g2r_repacker(
     bk: int,
     bn: int,
     *,
+    n_atom: int = 16,
+    k_atom: int = 16,
     pre_transpose: bool = False,
+    subbyte_pf: int = 1,
+    zero_point: float = 0.0,
 ) -> Callable[[Any], Any]:
-    """Offline `PrepackHBM` repacker for CDNA2 wave64 16x16x16 MFMA B-operand G2R Direct.
+    """Offline `PrepackHBM` repacker for CDNA2 wave64 MFMA (`16x16x16` or `32x32x8`) B-operand G2R Direct.
 
-    Transforms a static weight tensor `(K, N)` (or `(N, K)` when `pre_transpose=True`) into a
-    contiguous 2D tensor of shape `(K_pad // bk, (N_pad // 16) * 64 * (bk // 16) * 4)` where each
-    wave64 lane's `(bk // 16) * 4` elements sit contiguously (128-bit `buffer_load_dwordx4` for
-    INT8 BK=64 or FP16 BK=32) and all 64 lanes of each 16-column strip are 100% coalesced in HBM.
+    Supports both full-byte (`8b`/`16b`, `subbyte_pf=1`) and 4-bit packed (`subbyte_pf=2`) static weights.
+    Produces a contiguous 2D tensor `(K_pad // bk, (N_pad // n_atom) * 64 * vec_elems)` where each wave64
+    lane's `vec_elems` elements sit contiguously for 100% coalesced `cdna3.buffer_load` with zero LDS.
     """
-    k_tiles = bk // 16
-    vec_elems = k_tiles * 4
+    k_groups = k_atom // 4
+    k_tiles = bk // k_atom
+    vec_elems = k_tiles * (4 // subbyte_pf)
 
     def _repack(tensor: Any) -> Any:
         import torch
+
+        if subbyte_pf == 2:
+            raw = tensor.contiguous()
+            lead = raw.shape[:-2]
+            d0, d1 = int(raw.shape[-2]), int(raw.shape[-1])
+            lo = raw & 0x0F
+            hi = (raw >> 4) & 0x0F
+            nib = torch.stack((lo, hi), dim=-1).reshape(*lead, d0, d1 * 2)
+            t = nib.transpose(-2, -1).contiguous() if pre_transpose else nib.contiguous()
+            k_orig, n_orig = int(t.shape[-2]), int(t.shape[-1])
+            k_pad = ((k_orig + bk - 1) // bk) * bk
+            n_pad = ((n_orig + bn - 1) // bn) * bn
+            if k_pad != k_orig or n_pad != n_orig:
+                fill_v = int(round(zero_point)) & 0x0F
+                padded = torch.full((*lead, k_pad, n_pad), fill_v, dtype=t.dtype, device=t.device)
+                padded[..., :k_orig, :n_orig] = t
+                t = padded
+            w = t.view(*lead, k_pad // bk, k_tiles, k_groups, 2, 2, n_pad // n_atom, n_atom)
+            packed = (w[..., 0, :, :] | (w[..., 1, :, :] << 4))
+            n_lead = len(lead)
+            perm = tuple(range(n_lead)) + (n_lead + 0, n_lead + 4, n_lead + 2, n_lead + 5, n_lead + 1, n_lead + 3)
+            return packed.permute(*perm).contiguous().view(*lead, k_pad // bk, (n_pad // n_atom) * 64 * vec_elems)
 
         t = tensor.transpose(-2, -1).contiguous() if pre_transpose else tensor.contiguous()
         k_orig, n_orig = int(t.shape[-2]), int(t.shape[-1])
@@ -795,11 +828,11 @@ def make_cdna2_mfma_b_g2r_repacker(
             padded[..., :k_orig, :n_orig] = t
             t = padded
         lead = t.shape[:-2]
-        w = t.view(*lead, k_pad // bk, k_tiles, 4, 4, n_pad // 16, 16)
+        w = t.view(*lead, k_pad // bk, k_tiles, k_groups, 4, n_pad // n_atom, n_atom)
         n_lead = len(lead)
         perm = tuple(range(n_lead)) + (n_lead + 0, n_lead + 4, n_lead + 2, n_lead + 5, n_lead + 1, n_lead + 3)
         w = w.permute(*perm).contiguous()
-        return w.view(*lead, k_pad // bk, (n_pad // 16) * 64 * vec_elems)
+        return w.view(*lead, k_pad // bk, (n_pad // n_atom) * 64 * vec_elems)
 
     return _repack
 
@@ -863,6 +896,7 @@ class _WgmmaInfo:
     use_ampere_mma: bool = False
     use_amd_mfma: bool = False
     warps_2d: tuple[int, int] = (4, 1)
+    mfma_atom_mnk: tuple[int, int, int] = (16, 16, 16)
 
     @property
     def uses_reg_mma(self) -> bool:
@@ -943,7 +977,7 @@ class _LayoutRegistry:
         self.defs: list[tuple[str, str]] = []
         self.mma_cache: dict[tuple[int, int, int], tuple[str, str]] = {}
         self.mma_v2_cache: dict[tuple[int, int, int, int, int], tuple[str, str, str]] = {}
-        self.mfma_cache: dict[tuple[int, int, int, int, int, int], tuple[str, str, str]] = {}
+        self.mfma_cache: dict[tuple[int, int, int, int, int, int, int], tuple[str, str, str]] = {}
         self.slice_cache: dict[tuple[int, str], str] = {}
         self.blocked_cache: dict[tuple[tuple[int, int], int, int], str] = {}
 
@@ -977,12 +1011,19 @@ class _LayoutRegistry:
         return self.mma_v2_cache[key]
 
     def get_mfma_triple(
-        self, m_dim: int, n_dim: int, operand_bits: int, warps_per_cta: tuple[int, int], version: int = 2
+        self,
+        m_dim: int,
+        n_dim: int,
+        operand_bits: int,
+        warps_per_cta: tuple[int, int],
+        version: int = 2,
+        atom_mn: int = 16,
     ) -> tuple[str, str, str]:
         """AMD CDNA2 (`version=2`, `gfx90a`) MFMA triple: `(mfma_acc, dot_a, dot_b)` with wave64 2D warp grid."""
         mw, nw = int(warps_per_cta[0]), int(warps_per_cta[1])
         ob = max(8, int(operand_bits))
-        key = (m_dim, n_dim, ob, mw, nw, version)
+        eff_mn = 32 if (version == 2 and ob == 16 and atom_mn == 32) else 16
+        key = (m_dim, n_dim, ob, mw, nw, version, eff_mn)
         if key not in self.mfma_cache:
             idx = len(self.mfma_cache)
             mma_v, dot_a_v, dot_b_v = f"_mfma_l{idx}", f"_dot_a{idx}", f"_dot_b{idx}"
@@ -990,13 +1031,16 @@ class _LayoutRegistry:
                 k_instr, k_width = 4, 1
             elif ob == 8 and version >= 3:
                 k_instr, k_width = 32, 8
+            elif eff_mn == 32:
+                # CDNA2 (version=2): FP16/BF16 32x32x8 (`k_width=4`, halves MFMA & ds_read count!)
+                k_instr, k_width = 8, 4
             else:
                 # CDNA2 (version=2): FP16/BF16 16x16x16 (`k_width=4`) and INT8 16x16x16 (`k_width=4`)
                 k_instr, k_width = 16, 4
             self.defs.append(
                 (
                     mma_v,
-                    f"amd.AMDMFMALayout(version={version}, instr_shape=[16, 16, {k_instr}], "
+                    f"amd.AMDMFMALayout(version={version}, instr_shape=[{eff_mn}, {eff_mn}, {k_instr}], "
                     f"transposed=True, warps_per_cta=[{mw}, {nw}], element_bitwidth=32)",
                 )
             )
@@ -1114,6 +1158,51 @@ def _analyze_wgmmas(
     if not wgmma_nodes:
         raise GluonLoweringUnsupported("Graph contains no WGMMA/MMA compute node")
 
+    # Pre-check CDNA2 (`version=2`) FP16 `32x32x8` MFMA eligibility across all MMAs in the graph:
+    # `32x32x8` excels on (a) chained FP16 attention MMAs (`BM//mw >= 32`, e.g. FA/GQA/MLA 128x64: 1.17x faster),
+    # and (b) compact-K (`BK <= 32`) FP16 GEMMs (e.g. Gated GEMM 64x128x32), while keeping `16x16x16` for
+    # BK>=64 W8A16/W4A16/W8A8 GEMMs where `16x16x16` maintains 8KB LDS / 6 WG/CU occupancy.
+    cdna2_use_mfma32 = False
+    if arch.mma_isa == "mfma" and not ("942" in arch.isa_target or "mi300" in arch.name.lower()):
+        from laypipe.core.infer import compute_warp_partition as _cwp_check
+
+        has_chained_inloop_mma = any(
+            any((not oe.is_loop_carried) and graph.nodes[oe.dst_op].loop_id == loop_id for oe in graph.out_edges(wn.id))
+            for wn in wgmma_nodes
+        )
+        all_fp16_32_ok = True
+        all_compact_k = True
+        pre_warps: dict[int, tuple[int, int]] = {}
+        for wn in wgmma_nodes:
+            is_d = wn.id in dual_wgmmas
+            le = next(e for e in graph.in_edges(wn.id) if e.dst_port == "lhs")
+            re_ = next(e for e in graph.in_edges(wn.id) if e.dst_port == "rhs")
+            ae = next((e for e in graph.in_edges(wn.id) if e.dst_port == "acc"), None)
+            clr = (ae is None) or bool(wn.attrs.get("clear_accum", False))
+            a_e = re_ if is_d else le
+            md, nd_ = (int(wn.shape[1]), int(wn.shape[0])) if is_d else (int(wn.shape[0]), int(wn.shape[1]))
+            kd = int(le.shape[0]) if le.view_perm == (1, 0) else int(le.shape[1])
+            if (not clr) and ae is not None and ae.src_op in pre_warps:
+                mw_, nw_ = pre_warps[ae.src_op]
+            else:
+                wpe = layout_plan.warp_policies.get(wn.id)
+                if wpe is not None and int(wpe[1]) * int(wpe[2]) == lreg.num_warps:
+                    mw_, nw_ = int(wpe[1]), int(wpe[2])
+                else:
+                    pid_ = int(wpe[0]) if wpe is not None else 0
+                    pt_ = _cwp_check(md, nd_, lreg.num_warps, arch, policy=pid_) or _cwp_check(md, nd_, lreg.num_warps, arch, policy=0)
+                    mw_, nw_ = pt_ if pt_ is not None else (lreg.num_warps, 1)
+            pre_warps[wn.id] = (mw_, nw_)
+            if int(a_e.elem_bits) != 16 or kd < 8 or (kd % 8) != 0:
+                all_fp16_32_ok = False
+                break
+            if (md // mw_) < 32 or ((md // mw_) % 32) != 0 or (nd_ // nw_) < 32 or ((nd_ // nw_) % 32) != 0:
+                all_fp16_32_ok = False
+                break
+            if kd > 32:
+                all_compact_k = False
+        cdna2_use_mfma32 = all_fp16_32_ok and (has_chained_inloop_mma or all_compact_k)
+
     wgmmas: dict[int, _WgmmaInfo] = {}
     for wn in wgmma_nodes:
         is_dual = wn.id in dual_wgmmas
@@ -1154,10 +1243,13 @@ def _analyze_wgmmas(
                     mw, nw = part if part is not None else (lreg.num_warps, 1)
             if use_amd_mfma:
                 mfma_ver = 3 if ("942" in arch.isa_target or "mi300" in arch.name.lower()) else 2
+                atom_mn = 32 if (mfma_ver == 2 and cdna2_use_mfma32 and operand_bits == 16) else 16
+                atom_k = 8 if atom_mn == 32 else (32 if (mfma_ver >= 3 and operand_bits == 8) else (4 if operand_bits == 32 else 16))
                 mma_var, dot_a_var, dot_b_var = lreg.get_mfma_triple(
-                    m_dim, n_dim, operand_bits, (mw, nw), version=mfma_ver
+                    m_dim, n_dim, operand_bits, (mw, nw), version=mfma_ver, atom_mn=atom_mn,
                 )
             else:
+                atom_mn, atom_k = 16, 16
                 mma_var, dot_a_var, dot_b_var = lreg.get_mma_v2_triple(m_dim, n_dim, operand_bits, (mw, nw))
             wgmmas[wn.id] = _WgmmaInfo(
                 node_id=wn.id, is_dual=is_dual, acc_edge=acc_e, acc_phi_id=acc_phi_id,
@@ -1168,6 +1260,7 @@ def _analyze_wgmmas(
                 can_be_async=False, paired_k_rw=paired_k_by_op.get(wn.id),
                 dot_b_layout_var=dot_b_var, b_is_smem=b_is_smem,
                 use_ampere_mma=use_ampere, use_amd_mfma=use_amd_mfma, warps_2d=(mw, nw),
+                mfma_atom_mnk=(atom_mn, atom_mn, atom_k),
             )
             continue
 
@@ -1560,7 +1653,8 @@ def _analyze_loads_and_stores(
         else:
             phys_coords = orig_coords
 
-        # AMD CDNA2 (`gfx90a`) zero-LDS 128-bit coalesced G2R Direct for prepacked static MFMA-B weights:
+        # AMD CDNA2 (`gfx90a`) zero-LDS coalesced G2R Direct for prepacked static MFMA-B weights
+        # (supports both `16x16x16` & `32x32x8` MFMA atoms, and both `8b`/`16b` & `4b` sub-byte weights):
         # strictly isolated to `arch.mma_isa == "mfma"` when `LayoutPlan` selects `scope == "reg"`.
         first_c = next((layout_plan.contracts.get(oe.id) for oe in outs if oe.id in layout_plan.contracts), None)
         cdna2_g2r_b: _Cdna2G2rBSpec | None = None
@@ -1572,8 +1666,8 @@ def _analyze_loads_and_stores(
             and is_prepacked
             and (first_c is not None and first_c.scope == "reg")
             and (paired_k_rhs_rw is None)
-            and (subbyte_pf == 1)
-            and (n.elem_bits in (8, 16))
+            and (subbyte_pf in (1, 2))
+            and (n.elem_bits in (4, 8, 16))
             and (batch_off == "0")
             and target_mma_role == "mma_b"
             and target_mma_wi is not None
@@ -1582,27 +1676,44 @@ def _analyze_loads_and_stores(
         ):
             bk_g, bn_g = int(target_mma_wi.k_dim), int(target_mma_wi.n_dim)
             mw_g, nw_g = target_mma_wi.warps_2d
-            k_tiles_g = bk_g // 16
-            n_tiles_g = bn_g // 16
-            vec_g = k_tiles_g * 4
+            n_atom_g = int(target_mma_wi.mfma_atom_mnk[1])
+            k_atom_g = int(target_mma_wi.mfma_atom_mnk[2])
+            k_groups_g = k_atom_g // 4
+            k_tiles_g = bk_g // k_atom_g
+            n_tiles_g = bn_g // n_atom_g
+            vec_g = k_tiles_g * (4 // subbyte_pf)
             dims_ok = (
-                bk_g >= 16 and bn_g >= 16
-                and (bk_g & (bk_g - 1)) == 0
-                and (bn_g & (bn_g - 1)) == 0
+                n_atom_g in (16, 32)
+                and k_atom_g in (8, 16)
+                and n_atom_g * k_groups_g == 64
+                and bk_g >= k_atom_g and bn_g >= n_atom_g
+                and (bk_g % k_atom_g) == 0 and (bn_g % n_atom_g) == 0
+                and (k_tiles_g & (k_tiles_g - 1)) == 0
+                and (n_tiles_g & (n_tiles_g - 1)) == 0
                 and (mw_g & (mw_g - 1)) == 0
                 and (nw_g & (nw_g - 1)) == 0
                 and n_tiles_g >= nw_g
                 and (n_tiles_g % nw_g) == 0
-                and (vec_g & (vec_g - 1)) == 0
+                and vec_g >= 1 and (vec_g & (vec_g - 1)) == 0
             )
             nk_votes: list[bool] = []
             cons_ok = dims_ok
+            zp_g = float(sb_pack.get("zero_point", 0.0)) if isinstance(sb_pack, dict) else 0.0
             for oe in outs:
                 if oe.id in scratch_bridges:
                     cons_ok = False
                     break
                 dst_n = graph.nodes[oe.dst_op]
-                if dst_n.kind in ("wgmma", "mma"):
+                if subbyte_pf > 1:
+                    if not (dst_n.kind == "cast" and dst_n.attrs.get("subbyte_unpack")):
+                        cons_ok = False
+                        break
+                    if node_reg_layout.get(dst_n.id) != target_mma_wi.dot_b_layout_var:
+                        cons_ok = False
+                        break
+                    zp_g = float(dst_n.attrs["subbyte_unpack"].get("zero_point", zp_g))
+                    nk_votes.append((oe.view_perm == (1, 0)) ^ node_transposed.get(dst_n.id, False))
+                elif dst_n.kind in ("wgmma", "mma"):
                     wi_d = wgmmas.get(dst_n.id)
                     if wi_d is None or wi_d.b_edge.id != oe.id or wi_d.dot_b_layout_var != target_mma_wi.dot_b_layout_var:
                         cons_ok = False
@@ -1635,18 +1746,31 @@ def _analyze_loads_and_stores(
                             f"warp_bases={wb_g}, block_bases=[], shape=[{rows_g}, {vec_g}])",
                         )
                     )
+                    # Sub-byte input tensors in Triton are packed along axis 1 (`orig_coords[1]` is in byte units!)
+                    if hbm_is_nk:
+                        k_c_g = f"(({orig_coords[1]}) * {subbyte_pf})" if subbyte_pf > 1 else orig_coords[1]
+                        n_c_g = orig_coords[0]
+                    else:
+                        k_c_g = orig_coords[0]
+                        n_c_g = f"(({orig_coords[1]}) * {subbyte_pf})" if subbyte_pf > 1 else orig_coords[1]
                     cdna2_g2r_b = _Cdna2G2rBSpec(
                         bk=bk_g,
                         bn=bn_g,
+                        n_atom=n_atom_g,
+                        k_atom=k_atom_g,
+                        k_groups=k_groups_g,
                         k_tiles=k_tiles_g,
                         n_tiles=n_tiles_g,
                         rows=rows_g,
                         vec_elems=vec_g,
-                        k_coord=(orig_coords[1] if hbm_is_nk else orig_coords[0]),
-                        n_coord=(orig_coords[0] if hbm_is_nk else orig_coords[1]),
+                        rows_per_n=(64 // n_atom_g),
+                        k_coord=k_c_g,
+                        n_coord=n_c_g,
                         pre_transpose=hbm_is_nk,
                         dot_b_layout_var=target_mma_wi.dot_b_layout_var,
                         dll_var=dll_v,
+                        subbyte_pf=subbyte_pf,
+                        zero_point=zp_g,
                     )
 
         # General GF(2) intra-tile 128b/256b packing derivation for ANY low-bit weight (W8, W4, W2, ...) -> WGMMA-RS A / Ampere MMA B!
@@ -1777,7 +1901,13 @@ def _analyze_loads_and_stores(
 
         if cdna2_g2r_b is not None:
             repack_fns[pname] = make_cdna2_mfma_b_g2r_repacker(
-                bk=cdna2_g2r_b.bk, bn=cdna2_g2r_b.bn, pre_transpose=cdna2_g2r_b.pre_transpose,
+                bk=cdna2_g2r_b.bk,
+                bn=cdna2_g2r_b.bn,
+                n_atom=cdna2_g2r_b.n_atom,
+                k_atom=cdna2_g2r_b.k_atom,
+                pre_transpose=cdna2_g2r_b.pre_transpose,
+                subbyte_pf=cdna2_g2r_b.subbyte_pf,
+                zero_point=cdna2_g2r_b.zero_point,
             )
         elif paired_k_rhs_rw is not None and is_prepacked:
             rhs_e = graph.edges[int(paired_k_rhs_rw["rhs_edge"])]
@@ -2427,6 +2557,8 @@ def _emit_epilogue(
                 if ie.id not in epi_br_cache:
                     if ctx.arch.supports_tma:
                         sl_e = f"gl.NVMMASharedLayout(swizzle_byte_width={br.swizzle_bytes}, element_bitwidth={ie.elem_bits}, rank=2, transposed=False)"
+                    elif ctx.arch.mma_isa == "mfma":
+                        sl_e = _cdna_swizzled_shared_expr(None, br.shape, ie.elem_bits, use_gf2_128b=False)
                     else:
                         sl_e = _ampere_swizzled_shared_expr(None, br.shape, ie.elem_bits, use_gf2_128b=False)
                     lines.append(f"{indent}{br.var_name}_sl: gl.constexpr = {sl_e}")
@@ -2435,7 +2567,10 @@ def _emit_epilogue(
                     )
                     epi_br_cache[ie.id] = br.var_name
                 bv = f"_v_br_{ie.id}"
-                lines.append(f"{indent}{br.var_name}.store(gl.permute({sv}, (1, 0)))")
+                if ctx.arch.mma_isa == "mfma" and (not ctx.node_transposed.get(ie.src_op, False)):
+                    lines.append(f"{indent}{br.var_name}.store({sv})")
+                else:
+                    lines.append(f"{indent}{br.var_name}.store(gl.permute({sv}, (1, 0)))")
                 lines.append(f"{indent}gl.barrier()")
                 lines.append(f"{indent}{bv} = {br.var_name}.load({ctx.node_reg_layout[n.id]})")
                 in_exprs.append(bv)
@@ -2619,6 +2754,7 @@ def _emit_inloop_compute_body(
     all_loads: dict[int, _LoadBufPlan] = {**ctx.prologue_2d_loads, **ctx.inloop_loads}
     waited_loads: set[int] = set()
     waited_prep_outs: set[int] = set()
+    cdna2_smem_a_cse: dict[tuple[int, str, str, bool], str] = {}
 
     reg_uses_rem = {
         lid: sum(1 for oe in ctx.graph.out_edges(lid) if oe.dst_op not in skip_nodes and (only_nodes is None or oe.dst_op in only_nodes))
@@ -2865,8 +3001,14 @@ def _emit_inloop_compute_body(
                 else:
                     s_expr = slot_expr_for_load[lb.node_id]
                     need_t = (wi.a_edge.view_perm == (1, 0)) ^ lb.hbm_transpose ^ wi.is_dual
-                    a_expr = f"_{vp}wa_{n.id}"
-                    lines.append(f"{indent}{a_expr} = {_smem_slot_load_expr(ctx, lb, s_expr, wi.dot_a_layout_var, need_transpose=need_t)}")
+                    cse_key = (lb.node_id, s_expr, wi.dot_a_layout_var, need_t)
+                    if ctx.arch.mma_isa == "mfma" and cse_key in cdna2_smem_a_cse:
+                        a_expr = cdna2_smem_a_cse[cse_key]
+                    else:
+                        a_expr = f"_{vp}wa_{n.id}"
+                        lines.append(f"{indent}{a_expr} = {_smem_slot_load_expr(ctx, lb, s_expr, wi.dot_a_layout_var, need_transpose=need_t)}")
+                        if ctx.arch.mma_isa == "mfma":
+                            cdna2_smem_a_cse[cse_key] = a_expr
                     _maybe_early_release(lb.node_id)
             else:
                 raw_a = val_of[wi.a_edge.src_op]
@@ -3048,6 +3190,7 @@ def _emit_inloop_compute_body(
         subbyte_post_t = False
         subbyte_log_sh: tuple[int, int] = (0, 0)
         subbyte_intra: tuple[tuple[int, int], ...] = ()
+        cdna2_g2r_unpack_spec: _Cdna2G2rBSpec | None = None
         for ie in ins:
             if ie.id in prep_out_by_eid and prep_out_slot_expr:
                 if prep_out_wait and ie.id not in waited_prep_outs:
@@ -3062,6 +3205,13 @@ def _emit_inloop_compute_body(
                     _ensure_load_waited(lb.node_id)
                 need_t = (ie.view_perm == (1, 0)) ^ lb.hbm_transpose ^ ctx.node_transposed.get(n.id, False)
                 rv = f"_{vp}ld_{ie.id}"
+                if lb.cdna2_g2r_b is not None and lb.cdna2_g2r_b.subbyte_pf > 1:
+                    # CDNA2 zero-LDS sub-byte G2R Direct: raw uint8 tensor is already in registers!
+                    cdna2_g2r_unpack_spec = lb.cdna2_g2r_b
+                    in_exprs.append(slot_expr_for_load[lb.node_id])
+                    if not lb.is_prologue:
+                        _maybe_early_release(lb.node_id)
+                    continue
                 if lb.subbyte_pf > 1:
                     # Sub-byte SMEM is packed along intra-byte axes: load untransposed, unpack, then permute if `need_t`!
                     subbyte_post_t = need_t
@@ -3079,10 +3229,29 @@ def _emit_inloop_compute_body(
         out_v = f"_{vp}v{n.id}"
         if n.kind == "cast" and n.attrs.get("subbyte_unpack"):
             sb_u = n.attrs["subbyte_unpack"]
-            lines.extend(_emit_subbyte_unpack_lines(
-                in_exprs[0], out_v, sb_u, subbyte_log_sh, n.dtype, dst_lv, indent,
-                post_transpose=subbyte_post_t, intra_axes=subbyte_intra,
-            ))
+            if cdna2_g2r_unpack_spec is not None:
+                g_u = cdna2_g2r_unpack_spec
+                dst_gl = _gl_dtype(n.dtype)
+                raw_v = in_exprs[0]
+                signed_u = bool(sb_u.get("signed", False))
+                zp_u = float(sb_u.get("zero_point", 0.0))
+                if signed_u:
+                    lines.append(f"{indent}{out_v}_lo = ((({raw_v} & 0x0F).to(gl.int8) << 4) >> 4).to({dst_gl})")
+                    lines.append(f"{indent}{out_v}_hi = (((({raw_v} >> 4) & 0x0F).to(gl.int8) << 4) >> 4).to({dst_gl})")
+                else:
+                    zp_suf = f" - {_format_const(zp_u)}" if zp_u != 0.0 else ""
+                    lines.append(f"{indent}{out_v}_lo = ({raw_v} & 0x0F).to({dst_gl}){zp_suf}")
+                    lines.append(f"{indent}{out_v}_hi = (({raw_v} >> 4) & 0x0F).to({dst_gl}){zp_suf}")
+                lines.append(
+                    f"{indent}{out_v} = gl.convert_layout("
+                    f"gl.permute(gl.join({out_v}_lo, {out_v}_hi).reshape({g_u.n_tiles}, {g_u.k_groups}, {g_u.n_atom}, {g_u.k_tiles}, 4), (3, 1, 4, 0, 2)).reshape({g_u.bk}, {g_u.bn}), "
+                    f"{dst_lv})"
+                )
+            else:
+                lines.extend(_emit_subbyte_unpack_lines(
+                    in_exprs[0], out_v, sb_u, subbyte_log_sh, n.dtype, dst_lv, indent,
+                    post_transpose=subbyte_post_t, intra_axes=subbyte_intra,
+                ))
         elif n.kind == "cast":
             lines.append(f"{indent}{out_v} = {in_exprs[0]}.to({_gl_dtype(n.dtype)})")
         elif n.kind == "broadcast":
