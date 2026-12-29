@@ -1,0 +1,313 @@
+{
+  "gpu": "NVIDIA A100-SXM4-80GB",
+  "sdpa_tinygemm_env": {
+    "gpu": "NVIDIA A100-SXM4-80GB",
+    "torch_version": "2.14.1+cu126",
+    "cudnn_version": 91002,
+    "timing_protocol": "300ms_self_warm_1410MHz+256MB_L2_flush_median+exclusive_gpu_guard",
+    "interference_detected": false,
+    "interference_apps": []
+  },
+  "extra_libs_env": {},
+  "workloads": [
+    {
+      "id": "fp16_fa_causal",
+      "name": "FP16 Causal FA",
+      "shape": "16x4096x4096x128",
+      "laypipe_best_backend": "TileLang",
+      "laypipe_best_ms": 0.48742,
+      "laypipe_best_tf": 141.0,
+      "laypipe_all": {
+        "TileLang": {
+          "joint_ms": 0.48742,
+          "joint_tf": 141.0,
+          "native_ms": 0.51776
+        },
+        "Triton": {
+          "joint_ms": 0.49357,
+          "joint_tf": 139.2,
+          "native_ms": 0.55501
+        }
+      },
+      "handwritten_libs": [
+        {
+          "id": "fp16_fa_causal",
+          "shape": "16x4096x4096x128",
+          "flops": 68719476736.0,
+          "library": "FlashAttention-2 (PyTorch CUDA/CuTe)",
+          "category": "e2e_fair",
+          "ms": 0.46285,
+          "tf": 148.5,
+          "clk_mhz": 1410,
+          "max_err": 0.000488,
+          "note": "best_shape=B=1,H=16"
+        },
+        {
+          "id": "fp16_fa_causal",
+          "shape": "16x4096x4096x128",
+          "flops": 68719476736.0,
+          "library": "cuDNN 91002 SDPA Causal (FP16)",
+          "category": "e2e_fair",
+          "ms": 0.44339,
+          "tf": 155.0,
+          "clk_mhz": 1395,
+          "max_err": 0.000488,
+          "note": "best_shape=B=16,H=1"
+        },
+        {
+          "id": "fp16_fa_causal",
+          "shape": "16x4096x4096x128",
+          "flops": 68719476736.0,
+          "library": "CUTLASS / xFormers MemEff Causal (FP16)",
+          "category": "e2e_fair",
+          "ms": 0.77414,
+          "tf": 88.8,
+          "clk_mhz": 1410,
+          "max_err": 0.000488,
+          "note": "best_shape=B=16,H=1"
+        }
+      ],
+      "best_e2e_lib": {
+        "id": "fp16_fa_causal",
+        "shape": "16x4096x4096x128",
+        "flops": 68719476736.0,
+        "library": "cuDNN 91002 SDPA Causal (FP16)",
+        "category": "e2e_fair",
+        "ms": 0.44339,
+        "tf": 155.0,
+        "clk_mhz": 1395,
+        "max_err": 0.000488,
+        "note": "best_shape=B=16,H=1"
+      },
+      "best_oracle_lib": null,
+      "speedup_vs_best_e2e_lib": 0.9097
+    },
+    {
+      "id": "deepseek_mla_prefill_fp16",
+      "name": "DeepSeek-V3 Prefill MLA",
+      "shape": "16x4096x4096 D128+64->128",
+      "laypipe_best_backend": "Triton",
+      "laypipe_best_ms": 0.56013,
+      "laypipe_best_tf": 153.4,
+      "laypipe_all": {
+        "TileLang": {
+          "joint_ms": 0.57779,
+          "joint_tf": 148.7,
+          "native_ms": 0.69018
+        },
+        "Triton": {
+          "joint_ms": 0.56013,
+          "joint_tf": 153.4,
+          "native_ms": 0.64307
+        }
+      },
+      "handwritten_libs": [
+        {
+          "id": "deepseek_mla_prefill_fp16",
+          "shape": "16x4096x4096 D128+64->128",
+          "flops": 85899345920.0,
+          "library": "CUTLASS MemEff (E2E Cat+Causal 192->128)",
+          "category": "e2e_fair",
+          "ms": 1.22214,
+          "tf": 70.3,
+          "clk_mhz": 1410,
+          "max_err": 0.000244,
+          "note": ""
+        },
+        {
+          "id": "deepseek_mla_prefill_fp16",
+          "shape": "16x4096x4096 D128+64->128",
+          "flops": 85899345920.0,
+          "library": "CUTLASS MemEff (Oracle Pre-Cat Causal)",
+          "category": "oracle",
+          "ms": 1.16941,
+          "tf": 73.5,
+          "clk_mhz": 1395,
+          "max_err": 0.000244,
+          "note": "best_shape=B=16,H=1"
+        },
+        {
+          "id": "deepseek_mla_prefill_fp16",
+          "shape": "16x4096x4096 D128+64->128",
+          "flops": 85899345920.0,
+          "library": "FlashAttention-2 (E2E Cat+Pad192 Causal)",
+          "category": "e2e_fair",
+          "ms": 0.8192,
+          "tf": 104.9,
+          "clk_mhz": 1410,
+          "max_err": 0.000244,
+          "note": ""
+        },
+        {
+          "id": "deepseek_mla_prefill_fp16",
+          "shape": "16x4096x4096 D128+64->128",
+          "flops": 85899345920.0,
+          "library": "FlashAttention-2 (Oracle Pre-Cat+Pad192)",
+          "category": "oracle",
+          "ms": 0.6953,
+          "tf": 123.5,
+          "clk_mhz": 1410,
+          "max_err": 0.000244,
+          "note": "best_shape=B=16,H=1"
+        },
+        {
+          "id": "deepseek_mla_prefill_fp16",
+          "shape": "16x4096x4096 D128+64->128",
+          "flops": 85899345920.0,
+          "library": "cuDNN 91002 SDPA (FP16 MLA D=192)",
+          "category": "e2e_fair",
+          "ms": null,
+          "tf": null,
+          "clk_mhz": null,
+          "max_err": null,
+          "note": "cuDNN A100 SDPA requires head_dim <= 128"
+        }
+      ],
+      "best_e2e_lib": {
+        "id": "deepseek_mla_prefill_fp16",
+        "shape": "16x4096x4096 D128+64->128",
+        "flops": 85899345920.0,
+        "library": "FlashAttention-2 (E2E Cat+Pad192 Causal)",
+        "category": "e2e_fair",
+        "ms": 0.8192,
+        "tf": 104.9,
+        "clk_mhz": 1410,
+        "max_err": 0.000244,
+        "note": ""
+      },
+      "best_oracle_lib": {
+        "id": "deepseek_mla_prefill_fp16",
+        "shape": "16x4096x4096 D128+64->128",
+        "flops": 85899345920.0,
+        "library": "FlashAttention-2 (Oracle Pre-Cat+Pad192)",
+        "category": "oracle",
+        "ms": 0.6953,
+        "tf": 123.5,
+        "clk_mhz": 1410,
+        "max_err": 0.000244,
+        "note": "best_shape=B=16,H=1"
+      },
+      "speedup_vs_best_e2e_lib": 1.4625
+    },
+    {
+      "id": "sage_attn_int8_qk",
+      "name": "SageAttn vs FP16 SOTA",
+      "shape": "16x4096x4096x128",
+      "laypipe_best_backend": "Triton",
+      "laypipe_best_ms": 0.41165,
+      "laypipe_best_tf": 166.9,
+      "laypipe_all": {
+        "TileLang": {
+          "joint_ms": 0.49562,
+          "joint_tf": 138.7,
+          "native_ms": 0.50771
+        },
+        "Triton": {
+          "joint_ms": 0.41165,
+          "joint_tf": 166.9,
+          "native_ms": 0.47923
+        }
+      },
+      "handwritten_libs": [
+        {
+          "id": "fp16_fa_causal",
+          "shape": "16x4096x4096x128",
+          "flops": 68719476736.0,
+          "library": "FlashAttention-2 (PyTorch CUDA/CuTe)",
+          "category": "e2e_fair",
+          "ms": 0.46285,
+          "tf": 148.5,
+          "clk_mhz": 1410,
+          "max_err": 0.000488,
+          "note": "best_shape=B=1,H=16"
+        },
+        {
+          "id": "fp16_fa_causal",
+          "shape": "16x4096x4096x128",
+          "flops": 68719476736.0,
+          "library": "cuDNN 91002 SDPA Causal (FP16)",
+          "category": "e2e_fair",
+          "ms": 0.44339,
+          "tf": 155.0,
+          "clk_mhz": 1395,
+          "max_err": 0.000488,
+          "note": "best_shape=B=16,H=1"
+        },
+        {
+          "id": "fp16_fa_causal",
+          "shape": "16x4096x4096x128",
+          "flops": 68719476736.0,
+          "library": "CUTLASS / xFormers MemEff Causal (FP16)",
+          "category": "e2e_fair",
+          "ms": 0.77414,
+          "tf": 88.8,
+          "clk_mhz": 1410,
+          "max_err": 0.000488,
+          "note": "best_shape=B=16,H=1"
+        }
+      ],
+      "best_e2e_lib": {
+        "id": "fp16_fa_causal",
+        "shape": "16x4096x4096x128",
+        "flops": 68719476736.0,
+        "library": "cuDNN 91002 SDPA Causal (FP16)",
+        "category": "e2e_fair",
+        "ms": 0.44339,
+        "tf": 155.0,
+        "clk_mhz": 1395,
+        "max_err": 0.000488,
+        "note": "best_shape=B=16,H=1"
+      },
+      "best_oracle_lib": null,
+      "speedup_vs_best_e2e_lib": 1.0771
+    },
+    {
+      "id": "marlin_w4_g128",
+      "name": "Marlin W4A16 g=128",
+      "shape": "256x4096x4096",
+      "laypipe_best_backend": "TileLang",
+      "laypipe_best_ms": 0.08602,
+      "laypipe_best_tf": 99.9,
+      "laypipe_all": {
+        "TileLang": {
+          "joint_ms": 0.08602,
+          "joint_tf": 99.9,
+          "native_ms": 0.08806
+        },
+        "Triton": {
+          "joint_ms": 0.12493,
+          "joint_tf": 68.8,
+          "native_ms": 0.13107
+        }
+      },
+      "handwritten_libs": [
+        {
+          "id": "marlin_w4_g128",
+          "shape": "256x4096x4096",
+          "flops": 8589934592.0,
+          "library": "PyTorch TinyGEMM (_weight_int4pack_mm BF16)",
+          "category": "e2e_fair",
+          "ms": 0.46899,
+          "tf": 18.3,
+          "clk_mhz": 1410,
+          "max_err": 0.5,
+          "note": "innerKTiles=4 (single-kernel TC CUDA)"
+        }
+      ],
+      "best_e2e_lib": {
+        "id": "marlin_w4_g128",
+        "shape": "256x4096x4096",
+        "flops": 8589934592.0,
+        "library": "PyTorch TinyGEMM (_weight_int4pack_mm BF16)",
+        "category": "e2e_fair",
+        "ms": 0.46899,
+        "tf": 18.3,
+        "clk_mhz": 1410,
+        "max_err": 0.5,
+        "note": "innerKTiles=4 (single-kernel TC CUDA)"
+      },
+      "best_oracle_lib": null,
+      "speedup_vs_best_e2e_lib": 5.4521
+    }
+  ]
+}
