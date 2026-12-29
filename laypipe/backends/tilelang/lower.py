@@ -1309,13 +1309,34 @@ def _lower_paired_contraction_k(
     s_new = _decl_buffer_like(s_old, scope="local.fragment")
     acc_buf = allocs[acc_buf_name]
 
-    # Register matching 16-token PrepackHBM repacker for sibling `rhs` global tensor!
+    # Handle sibling `rhs` contraction-axis K permutation across ALL 3 producer cases:
+    # (A) Static-weight HBM load -> zero-overhead offline `PrepackHBM` repacker
+    # (B) On-chip `elem`/`cast` 2D T.Parallel producer (e.g. dynamic `VT_s[i, j] = V_s[j, i]` or `CT_s`)
+    #     -> fuse `P_k` directly into its T.Parallel loop (vectorized at 0 extra runtime ops by pass 4c!)
+    # (C) Dynamic non-static HBM load -> materialize permuted SMEM bridge `rhs_pk_s` before `T.gemm`!
     rhs_src = graph.nodes[rhs_e.src_op]
-    if rhs_src.kind == "load" and rhs_src.hbm_boundary is not None:
+    rhs_buf_name = rhs_e.buffer_name
+    rhs_k_is_inner = (rhs_e.view_perm == (1, 0))
+    rhs_perm_parallel_buf: str | None = None
+    rhs_dyn_load_buf: str | None = None
+    rhs_pk_s: Any = None
+    if rhs_src.kind == "load" and rhs_src.hbm_boundary is not None and rhs_src.hbm_boundary.mutability == "static_weight":
         # Determine which axis of the global tensor corresponds to contraction axis K
         # For VT[B, D, S] with trans_B=True (view_perm=(1,0)), K is axis -1 (S); otherwise axis -2!
-        k_tensor_ax = -1 if rhs_e.view_perm == (1, 0) else -2
+        k_tensor_ax = -1 if rhs_k_is_inner else -2
         repack_fns[rhs_src.hbm_boundary.tensor_name] = make_f2_axis_repacker(P_k_rows, c_k, axis=k_tensor_ax)
+    elif rhs_src.kind in ("elem", "cast") and rhs_buf_name in allocs:
+        rhs_perm_parallel_buf = rhs_buf_name
+    elif rhs_src.kind == "load" and rhs_buf_name in allocs:
+        rhs_old = allocs[rhs_buf_name]
+        if len(rhs_old.shape) == 2:
+            rhs_dyn_load_buf = rhs_buf_name
+            rhs_pk_s = tirx.decl_buffer(
+                shape=list(rhs_old.shape),
+                dtype=str(rhs_old.dtype),
+                name=f"{rhs_buf_name}_lp_pk",
+                scope="shared.dyn",
+            )
 
     block_threads = 128
     if root.annotations and "tl.launch_threads" in root.annotations and root.annotations["tl.launch_threads"]:
@@ -1345,18 +1366,38 @@ def _lower_paired_contraction_k(
                     return tirx.For(vi, tirx.IntImm("int32", 0), bm, tirx.ForKind.PARALLEL, inner)
             # Rebind `S_s` in `T.gemm(S_s, VT_s, acc_o, ...)` to `s_new` (local.fragment)!
             if op in ("tl.tileop.gemm", "tl.gemm", "tl.tileop.gemm_py") and len(args) >= 3:
-                ra, rc = _region_buf_name(args[0]), _region_buf_name(args[2])
+                ra, rb, rc = _region_buf_name(args[0]), _region_buf_name(args[1]), _region_buf_name(args[2])
                 if ra == s_buf_name:
                     new_a = _make_full_region(s_new, _as_int(args[0].args[1], 1))
-                    new_args = [new_a, *args[1:]]
+                    new_b = args[1]
+                    pre_stmts: list[Any] = []
+                    if rhs_pk_s is not None and rb == rhs_dyn_load_buf:
+                        rhs_old = allocs[rhs_dyn_load_buf]
+                        vi = tirx.Var("lp_ri", "int32")
+                        vj = tirx.Var("lp_rj", "int32")
+                        if rhs_k_is_inner:
+                            src_idx = [vi, f2_perm_to_tir_expr(vj, P_k_rows, c_k)]
+                        else:
+                            src_idx = [f2_perm_to_tir_expr(vi, P_k_rows, c_k), vj]
+                        st_pk = tirx.BufferStore(rhs_pk_s, tirx.BufferLoad(rhs_old, src_idx), [vi, vj])
+                        pre_stmts.append(
+                            tirx.For(
+                                vi, tirx.IntImm("int32", 0), rhs_pk_s.shape[0], tirx.ForKind.PARALLEL,
+                                tirx.For(vj, tirx.IntImm("int32", 0), rhs_pk_s.shape[1], tirx.ForKind.PARALLEL, st_pk),
+                            )
+                        )
+                        new_b = _make_full_region(rhs_pk_s, _as_int(args[1].args[1], 1))
+                    new_args = [new_a, new_b, *args[2:]]
                     if enforce_full_row and len(new_args) > 8:
                         new_args[8] = tirx.IntImm("int32", 1)  # FullRow: each WG/warp owns full BK row!
-                    return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
+                    gemm_stmt = tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
+                    return tirx.SeqStmt([*pre_stmts, gemm_stmt]) if pre_stmts else gemm_stmt
                 if enforce_full_row and rc == acc_buf_name and len(args) > 8:
                     new_args = list(args)
                     new_args[8] = tirx.IntImm("int32", 1)  # FullRow on QK so each WG/warp owns full BK row!
                     return tirx.Evaluate(tirx.Call(node.value.dtype, node.value.op, new_args))
-        # Also support explicit `for i, j in T.Parallel(BM, BK): S_s[i, j] = Cast(acc_s[i, j])`!
+        # Also support explicit `for i, j in T.Parallel(BM, BK): S_s[i, j] = Cast(acc_s[i, j])`
+        # AND dynamic sibling RHS `for i, j in T.Parallel(...): VT_s[i, j] = V_s[j, i]` -> `V_s[P_k(j), i]`!
         if isinstance(node, tirx.For) and int(node.kind) == int(tirx.ForKind.PARALLEL):
             if isinstance(node.body, tirx.For) and int(node.body.kind) == int(tirx.ForKind.PARALLEL):
                 st = node.body.body
@@ -1373,10 +1414,30 @@ def _lower_paired_contraction_k(
                     new_st = tirx.BufferStore(s_new, new_st_raw.value, st.indices, st.predicate)
                     inner = tirx.For(vj, node.body.min, node.body.extent, tirx.ForKind.PARALLEL, new_st)
                     return tirx.For(vi, node.min, node.extent, tirx.ForKind.PARALLEL, inner)
+                if rhs_perm_parallel_buf is not None and isinstance(st, tirx.BufferStore) and str(st.buffer.name) == rhs_perm_parallel_buf:
+                    vi, vj = node.loop_var, node.body.loop_var
+                    k_var = vj if rhs_k_is_inner else vi
+                    k_perm = f2_perm_to_tir_expr(k_var, P_k_rows, c_k)
+
+                    def _sub_rhs_k(e: Any) -> Any:
+                        if isinstance(e, tirx.BufferLoad):
+                            new_idx = [
+                                k_perm if (isinstance(ix, tirx.Var) and str(ix.name) == str(k_var.name)) else ix
+                                for ix in e.indices
+                            ]
+                            return tirx.BufferLoad(e.buffer, new_idx, e.predicate)
+                        return None
+
+                    new_st_raw = ir_transform(st, None, _sub_rhs_k, ["tirx.BufferLoad"])
+                    new_st = tirx.BufferStore(st.buffer, new_st_raw.value, st.indices, st.predicate)
+                    inner = tirx.For(vj, node.body.min, node.body.extent, tirx.ForKind.PARALLEL, new_st)
+                    return tirx.For(vi, node.min, node.extent, tirx.ForKind.PARALLEL, inner)
         return None
 
     new_body = ir_transform(root.body, None, _rewrite, ["tirx.Evaluate", "tirx.For"])
     new_allocs = [s_new if str(b.name) == s_buf_name else b for b in root.alloc_buffers]
+    if rhs_pk_s is not None:
+        new_allocs.append(rhs_pk_s)
     return _update_root_sblock(func, new_alloc_buffers=new_allocs, new_root_body=new_body)
 
 
@@ -2998,6 +3059,10 @@ def lower_tilelang_layout_plan(
                 handled_nodes.add(le.dst_op)
                 if le.buffer_name:
                     paired_k_bufs.add(le.buffer_name)
+            if "rhs_edge" in rw:
+                re_pk = graph.edges[rw["rhs_edge"]]
+                if graph.nodes[re_pk.src_op].kind in ("elem", "cast"):
+                    handled_nodes.add(re_pk.src_op)
 
     # 2. Lower any remaining general `node_pis` GF(2) permutations on `elem`/`cast` nodes
     cur = _lower_node_pis(cur, graph, layout_plan, handled_nodes)

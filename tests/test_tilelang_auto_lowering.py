@@ -847,3 +847,90 @@ def test_auto_lower_marlin_w4a16_uint4_and_w8a16_bk32_e2e_gpu():
     art32.kernel(X, art32.repack_fns["W_q"](wq8), Sc, Y32)
     torch.cuda.synchronize()
     assert (Y32 - ref32).abs().max().item() < 1e-2
+
+
+def test_tilelang_dynamic_causal_paired_k_rhs_perm_e2e_gpu():
+    """Regression test: TileLang dynamic `paired_contraction_k` MUST fuse `P_k` into the dynamic
+    on-chip SMEM transpose producer (`VT_s[i, j] = V_s[P_k(j), i]`, compiled into zero-cost
+    `perm_table` in `_lower_smem_2d_vectorized_transpose`) — verified on sparse causal GQA!"""
+    HQ, HKV, S, D, BM, BK = 16, 2, 256, 128, 64, 64
+    sc = 1.4426950408889634 / math.sqrt(D)
+
+    @T.prim_func
+    def fp8_gqa_causal_pf(
+        Q_t: T.Tensor((HQ, S, D), "float8_e4m3fn"),
+        K_t: T.Tensor((HKV, S, D), "float8_e4m3fn"),
+        V_t: T.Tensor((HKV, S, D), "float8_e4m3fn"),
+        O_t: T.Tensor((HQ, S, D), "float16"),
+    ):
+        with T.Kernel(S // BM, HQ, threads=128) as (bx, by):
+            Q_s = T.alloc_shared((BM, D), "float8_e4m3fn")
+            K_s = T.alloc_shared((BK, D), "float8_e4m3fn")
+            V_s = T.alloc_shared((BK, D), "float8_e4m3fn")
+            VT_s = T.alloc_shared((D, BK), "float8_e4m3fn")
+            acc_s = T.alloc_fragment((BM, BK), "float32")
+            S_s = T.alloc_shared((BM, BK), "float8_e4m3fn")
+            acc_o = T.alloc_fragment((BM, D), "float32")
+            m_i = T.alloc_fragment((BM,), "float32")
+            m_prev = T.alloc_fragment((BM,), "float32")
+            l_i = T.alloc_fragment((BM,), "float32")
+            l_cur = T.alloc_fragment((BM,), "float32")
+            m_scale = T.alloc_fragment((BM,), "float32")
+            O_s = T.alloc_shared((BM, D), "float16")
+            T.copy(Q_t[by, bx * BM, 0], Q_s)
+            T.fill(acc_o, 0.0)
+            T.fill(l_i, 0.0)
+            T.fill(m_i, -1.0e9)
+            loop_range = T.ceildiv((bx + 1) * BM, BK)
+            for k in T.Pipelined(loop_range, num_stages=2):
+                T.copy(K_t[by // 8, k * BK, 0], K_s)
+                T.gemm(Q_s, K_s, acc_s, transpose_B=True, clear_accum=True)
+                for i, j in T.Parallel(BM, BK):
+                    acc_s[i, j] = T.if_then_else(bx * BM + i >= k * BK + j, acc_s[i, j] * sc, -1.0e9)
+                T.copy(m_i, m_prev)
+                T.reduce_max(acc_s, m_i, dim=1, clear=False)
+                for i in T.Parallel(BM):
+                    m_scale[i] = T.exp2(m_prev[i] - m_i[i])
+                for i, j in T.Parallel(BM, BK):
+                    acc_s[i, j] = T.exp2(acc_s[i, j] - m_i[i])
+                T.reduce_sum(acc_s, l_cur, dim=1, clear=True)
+                for i in T.Parallel(BM):
+                    l_i[i] = l_i[i] * m_scale[i] + l_cur[i]
+                for i, j in T.Parallel(BM, D):
+                    acc_o[i, j] = acc_o[i, j] * m_scale[i]
+                for i, j in T.Parallel(BM, BK):
+                    S_s[i, j] = T.cast(acc_s[i, j], "float8_e4m3fn")
+                T.copy(V_t[by // 8, k * BK, 0], V_s)
+                for i, j in T.Parallel(D, BK):
+                    VT_s[i, j] = V_s[j, i]
+                T.gemm(S_s, VT_s, acc_o, transpose_B=True)
+            for i, j in T.Parallel(BM, D):
+                acc_o[i, j] = acc_o[i, j] / l_i[i]
+            T.copy(acc_o, O_s)
+            T.copy(O_s, O_t[by, bx * BM, 0])
+
+    g = tl_extract_graph(fp8_gqa_causal_pf, static_weights=(), arch=H100_SPEC)
+    _, plans = solve_graph_layouts(g, H100_SPEC)
+    lp_pk = next(p for p in plans if any(rw.get("kind") == "paired_contraction_k" for rw in p.rewrites))
+    art = lower_and_compile(
+        fp8_gqa_causal_pf,
+        JointPlan({}, lp_pk, PipelinePlan(num_stages=2, num_warps=4, warp_specialize=False), tag="gqa_pk_dyn"),
+        graph=g, static_weights=(), arch=H100_SPEC,
+    )
+    assert not art.repack_fns  # Dynamic V_t MUST NOT request offline PrepackHBM!
+    assert "VT_s_lp_loc0_t[lp_ct, 2] = VT_s_lp_loc0[8, lp_ct]" in art.ir_str
+
+    torch.manual_seed(7)
+    Q = (torch.randn((HQ, S, D), dtype=torch.float16, device="cuda") * 0.25).to(torch.float8_e4m3fn)
+    K = (torch.randn((HKV, S, D), dtype=torch.float16, device="cuda") * 0.25).to(torch.float8_e4m3fn)
+    V = (torch.randn((HKV, S, D), dtype=torch.float16, device="cuda") * 0.25).to(torch.float8_e4m3fn)
+    O = torch.empty((HQ, S, D), dtype=torch.float16, device="cuda")
+    art.kernel(Q, K, V, O)
+    torch.cuda.synchronize()
+    qi = torch.arange(S, device="cuda")[:, None]
+    ki = torch.arange(S, device="cuda")[None, :]
+    ref9 = (
+        torch.softmax(((Q[9].float() @ K[1].float().T) / math.sqrt(D)).masked_fill(qi < ki, float("-inf")), dim=-1)
+        @ V[1].float()
+    ).half()
+    assert (O[9] - ref9).abs().max().item() < 2e-2
