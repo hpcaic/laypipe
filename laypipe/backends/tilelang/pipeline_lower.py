@@ -452,7 +452,12 @@ def _apply_subk_micro_pipeline(
                     bk = d1 if k_axis_wf == 1 else d0
                     other_d = d0 if k_axis_wf == 1 else d1
                     op_bits = _tir_dtype_bits(str(wf_buf.dtype))
-                    k_atom = max(16, 256 // max(8, op_bits))
+                    atom_name = getattr(getattr(arch, "mma_atom", None), "name", "")
+                    k_atom = (
+                        16
+                        if (atom_name == "amd_mfma_cdna2_16x16" and op_bits == 8)
+                        else max(16, 256 // max(8, op_bits))
+                    )
                     mid_shape_ok = (
                         paired_mid_buf is None
                         or (_as_int(paired_mid_buf.shape[0], 0) == d0 and _as_int(paired_mid_buf.shape[1], 0) == d1)
@@ -1750,6 +1755,11 @@ def lower_tilelang_pipeline_plan(
         )
     elif pipeline.async_wgmma_overlap:
         work_pf = _apply_async_wgmma_overlap(work_pf, arch=arch)
+
+    if arch is not None and getattr(arch, "backend_target", "cuda") == "hip":
+        # AMD CDNA2/CDNA3 HIP backend: let TileLang ROCm native PipelinePlanning handle 1-Group stage
+        # lowering cleanly (after Causal Mask Peeling & Sub-K above), avoiding NVIDIA cp.async stage attrs.
+        return _rewrite_num_stages(work_pf, pipeline.num_stages), False
 
     arch_no_ws = arch is not None and (not getattr(arch, "supports_ws", True))
     if (not pipeline.warp_specialize) or arch_no_ws:

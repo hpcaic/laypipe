@@ -224,7 +224,12 @@ def loop_weighted_score(
     if len(set(pipe.versions.values())) >= 2 and over_2cta_cliff == 0 and can_2cta_regs:
         # Knapsack asymmetric depths that keep SMEM under 2-CTA cliff while deepening critical buffers
         roofline_bonus -= 0.008
-    if (not pipe.warp_specialize) and pipe.per_buf_last_use_prefetch and (not has_inloop_mech3):
+    if (
+        (not pipe.warp_specialize)
+        and pipe.per_buf_last_use_prefetch
+        and (not has_inloop_mech3)
+        and arch.backend_target != "hip"
+    ):
         # Per-buffer `last_use` prefetch hides TMA latency in 1G loops without scratch-bridge reg pressure
         roofline_bonus -= 0.006
     if pipe.warp_specialize and any(bool(se.get("early_release", False)) for se in pipe.sync_edges):
@@ -352,9 +357,10 @@ def build_conditional_joint_pool(
 
         for lp in cands_layouts:
             if lp.native_equivalent:
+                native_s_start = 1 if arch.mma_isa == "mfma" else 2
                 pipes = [
                     PipelinePlan(num_stages=s, num_warps=n_warps, warp_specialize=ws)
-                    for s in range(2, max_stages + 1)
+                    for s in range(native_s_start, max_stages + 1)
                     for ws in ((False, True) if arch.supports_ws else (False,))
                 ]
             else:
@@ -945,8 +951,10 @@ def ptxas_guided_tune(
         for (tkey_b, lp_tag_b, ws_b), best_rec in top_basins:
             best_s = best_rec.plan.pipeline.num_stages
             stage_order: list[int] = []
-            for st in (best_s, 3, 4, 2):
-                if 2 <= st <= max_stages and st not in stage_order:
+            min_s = 1 if arch.mma_isa == "mfma" else 2
+            cand_stages = (best_s, 2, 1, 3, 4) if arch.mma_isa == "mfma" else (best_s, 3, 4, 2)
+            for st in cand_stages:
+                if min_s <= st <= max_stages and st not in stage_order:
                     stage_order.append(st)
             bcands: list[JointPlan] = []
             for st in stage_order:

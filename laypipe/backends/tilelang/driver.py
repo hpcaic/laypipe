@@ -83,10 +83,11 @@ def _extract_tilelang_hip_ledger(
     *,
     extract_isa: bool = False,
 ) -> PtxasLedger:
-    """AMD ROCm/HIP telemetry hook (`MI250` gfx90a / `MI300` gfx942) mapping AMDGCN ISA & metadata -> `PtxasLedger`.
+    """AMD ROCm/HIP telemetry hook (`MI250` gfx90a / `MI300` gfx942) mapping TileLang `resource_usage` & HIP/ISA -> `PtxasLedger`.
 
-    Extensible hook for ROCm backends: tries TileLang's ISA/hsaco export if exposed, otherwise falls back
-    to `hip_src` static counts + `dyn_smem`, always computing CDNA occupancy via `estimate_cta_per_sm`.
+    Reads clang `-Rpass-analysis=kernel-resource-usage` (`compiled.resource_usage`) exposed by TileLang 0.1.16+
+    to capture unified `VGPRs + AGPRs`, `ScratchSize [bytes/lane]` / `n_spills`, static + dynamic LDS,
+    and HIP MFMA/shuffle counts, always computing CDNA occupancy via `estimate_cta_per_sm`.
     """
     isa_text = ""
     if extract_isa:
@@ -98,18 +99,67 @@ def _extract_tilelang_hip_ledger(
                     break
                 except Exception:
                     pass
+
+    vgprs: int | None = None
+    agprs: int | None = None
+    spill_bytes: int | None = None
+    static_lds = 0
+
+    res_usage = getattr(compiled, "resource_usage", None)
+    if isinstance(res_usage, dict) and res_usage:
+        primary = next(iter(res_usage.values()))
+        extra = getattr(primary, "extra", {}) or {}
+        if "VGPRs" in extra:
+            try:
+                vgprs = int(extra["VGPRs"])
+            except (TypeError, ValueError):
+                pass
+        if vgprs is None:
+            v_reg = getattr(primary, "n_regs", None)
+            if v_reg is not None:
+                vgprs = int(v_reg)
+        if "AGPRs" in extra:
+            try:
+                agprs = int(extra["AGPRs"])
+            except (TypeError, ValueError):
+                pass
+        scr = int(getattr(primary, "scratch_bytes", 0) or 0)
+        nsp = int(getattr(primary, "n_spills", 0) or 0)
+        spill_bytes = max(scr, nsp * 4)
+        if "LDS Size [bytes/block]" in extra:
+            try:
+                static_lds = int(extra["LDS Size [bytes/block]"])
+            except (TypeError, ValueError):
+                static_lds = 0
+
+    if vgprs is None:
+        v_raw = getattr(compiled, "n_regs", None)
+        vgprs = int(v_raw) if v_raw else None
+    if spill_bytes is None:
+        nsp_raw = getattr(compiled, "n_spills", None)
+        spill_bytes = int(nsp_raw) * 4 if nsp_raw else None
+
     base = parse_amdgcn_and_log(
         isa_text=isa_text or hip_src,
         metadata_log=isa_text,
-        vgprs=(getattr(compiled, "n_regs", None) or None),
-        lds_bytes=None if isa_text else dyn_smem,
+        vgprs=vgprs,
+        agprs=agprs,
+        spill_bytes=spill_bytes,
+        lds_bytes=None if isa_text else (dyn_smem + static_lds),
         threads_per_block=threads,
         arch=arch,
     )
-    total_lds = max(dyn_smem, base.smem_bytes)
+    total_lds = max(dyn_smem + static_lds, base.smem_bytes)
+    mfma_cnt = base.wgmma_count
+    shfl_cnt = base.shfl_count
+    if hip_src and not isa_text:
+        mfma_cnt = max(mfma_cnt, len(re.findall(r"\b__builtin_amdgcn_mfma_[a-z0-9_]+\b", hip_src)))
+        shfl_cnt = max(shfl_cnt, len(re.findall(r"\b__shfl(?:_xor|_down|_up)?\b|\btl::shfl_", hip_src)))
     return replace(
         base,
         smem_bytes=total_lds,
+        wgmma_count=mfma_cnt,
+        shfl_count=shfl_cnt,
         cta_per_sm=estimate_cta_per_sm(base.regs_per_thread, total_lds, threads, arch),
     )
 
@@ -146,7 +196,7 @@ def _extract_tilelang_ledger(
     if dyn_smem == 0 and hasattr(compiled, "get_host_source"):
         try:
             host_src = str(compiled.get_host_source())
-            m = re.search(r"cudaFuncAttributeMaxDynamicSharedMemorySize\s*,\s*(\d+)", host_src)
+            m = re.search(r"(?:cuda|hip)FuncAttributeMaxDynamicSharedMemorySize\s*,\s*(\d+)", host_src)
             if m:
                 dyn_smem = int(m.group(1))
             elif (m2 := re.search(r"smem_size\s*=\s*(\d+)", host_src)):
@@ -685,10 +735,11 @@ class TileLangOptimizedKernel:
         self.last_graph = graph
 
         # Mandatory Native-Equivalent fallback candidate (Chapter 10.4 safety invariant)
+        native_warps = int(graph.attrs.get("num_warps", 4)) if self.arch.mma_isa == "mfma" else 4
         native_plan = JointPlan(
             tile=tile_cfgs[0],
             layout=LayoutPlan(tag="native_equivalent", native_equivalent=True),
-            pipeline=PipelinePlan(num_stages=2, warp_specialize=self.arch.supports_ws),
+            pipeline=PipelinePlan(num_stages=2, num_warps=native_warps, warp_specialize=self.arch.supports_ws),
             tag="native_equivalent",
         )
         candidates = [native_plan]

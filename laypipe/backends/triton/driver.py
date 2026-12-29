@@ -332,9 +332,9 @@ def lower_and_compile(
         if hasattr(ck, "_init_handles"):
             ck._init_handles()
         ttgir = str(ck.asm.get("ttgir", ""))
-        ptx = str(ck.asm.get("ptx", ""))
+        isa_asm = str(ck.asm.get("amdgcn", "")) if spec.backend_target == "hip" else str(ck.asm.get("ptx", ""))
         ir_sha = hashlib.sha256(
-            f"native|{plan.tile}|s={ns}|w={nw}|ws={ws_flag}|{ptx}".encode("utf-8")
+            f"native|{plan.tile}|s={ns}|w={nw}|ws={ws_flag}|{isa_asm}".encode("utf-8")
         ).hexdigest()
         ledger = parse_triton_compiled_kernel(ck, spec)
 
@@ -621,8 +621,9 @@ def tune_triton_kernel(
             grid=_grid_for_tile(tdict),
             num_warps=(explicit_nw or 4),
         )
-        # Auto-select 2-warpgroup Consumer (8 warps = 256 threads) from WGMMA output tile shape unless explicit
-        if explicit_nw is None:
+        # Auto-select 2-warpgroup Consumer (8 warps = 256 threads) on NVIDIA warp32 unless explicit;
+        # on AMD CDNA2 wave64, 4 warps is already 256 threads so keep 4 warps by default to avoid VGPR pressure.
+        if explicit_nw is None and spec.mma_isa != "mfma":
             max_wgmma_mn = max(
                 ((int(n.shape[0]), int(n.shape[1])) for n in g.nodes.values() if n.kind in ("wgmma", "mma") and len(n.shape) == 2),
                 default=(64, 64),
@@ -631,16 +632,19 @@ def tune_triton_kernel(
             if max_wgmma_mn[0] >= 128 and max_wgmma_mn[1] >= 128:
                 g.attrs["num_warps"] = 8
         _, lplans = solve_graph_layouts(g, spec)
-        # Filter to G2S/TMA-compatible plans on Hopper TMA descriptors and A100 in-loop 2D cp.async loads
-        def _is_async_g2s_load(src_n: Any) -> bool:
+        # Filter to G2S/TMA-compatible plans on Hopper TMA descriptors and A100 in-loop 2D cp.async loads;
+        # on AMD CDNA2 (`mfma`), keep all Pareto plans (prepacked MFMA-B uses zero-LDS G2R Direct; dynamic 2D loads stage via LDS).
+        def _is_async_g2s_load(src_n: Any, contract: Any) -> bool:
             if src_n.attrs.get("is_descriptor"):
                 return True
+            if spec.mma_isa == "mfma":
+                return False
             return (not spec.supports_tma) and (src_n.loop_id is not None) and (len(src_n.shape) == 2)
 
         g2s_plans = [
             lp for lp in lplans
             if all(
-                (c.scope == "shared" or not _is_async_g2s_load(g.nodes[g.edges[eid].src_op]))
+                (c.scope == "shared" or not _is_async_g2s_load(g.nodes[g.edges[eid].src_op], c))
                 for eid, c in lp.contracts.items()
                 if g.nodes[g.edges[eid].src_op].kind == "load"
             )

@@ -520,14 +520,92 @@ def _build_amd_mfma_fragment(
     *,
     transposed: bool = False,
 ) -> Any | None:
-    """Extension hook for AMD CDNA2 (`MI250_SPEC`, gfx90a) / CDNA3 (`MI300_SPEC`, gfx942) Route B1 fragment locking.
+    """Exact Route B1 Fragment builder for AMD CDNA2 (`MI250_SPEC`, gfx90a) wave64 16x16 MFMA.
 
-    Intended to mirror `_build_ampere_mma_fragment` against TileLang ROCm's `MatrixCoreIntrinEmitter`
-    (`v_mfma_f32_16x16x16f16` / `v_mfma_i32_16x16x16i8` on MI250). Returns `None` by default so
-    TileLang ROCm's native fragment inference handles unverified fragments safely until calibrated on hardware.
+    Matches TileLang ROCm `MatrixCoreIntrinEmitter` (`mfma_macro_generator.py` L600-770) for:
+    - `v_mfma_f32_16x16x16f16` / `v_mfma_f32_16x16x16bf16_1k` (`elem_bits=16`, `k_atom=16`, `local_sz=4`)
+    - `v_mfma_i32_16x16x16i8` (`elem_bits=8`, CDNA2 `k_atom=16`, `local_sz=4`)
+    - `v_mfma_f32_16x16x4f32` (`elem_bits=32`, `k_atom=4`, `local_sz=1`)
+    Uses `warp_size=64`, `is_m_first=False` (`thread = warp_n * (m_warp * 64) + warp_m * 64 + lane`).
     """
-    _ = (shape, role, m_warp, n_warp, elem_bits, arch, transposed)
-    return None
+    from tvm import tirx
+    from tilelang.layout import Fragment as TLFragment
+
+    d0, d1 = int(shape[0]), int(shape[1])
+    if d0 <= 0 or d1 <= 0 or m_warp <= 0 or n_warp <= 0:
+        return None
+    m_atom, n_atom = 16, 16
+    warp_size = 64
+
+    if role == "mma_c":
+        if d0 % (m_warp * m_atom) != 0 or d1 % (n_warp * n_atom) != 0:
+            return None
+        warp_rows = (d0 // m_warp) // m_atom
+        warp_cols = (d1 // n_warp) // n_atom
+        local_sz = 4  # (16 * 16) // 64
+
+        def _fwd_c(i: Any, j: Any) -> tuple[Any, Any]:
+            bi = tirx.floordiv(tirx.floordiv(i, m_atom), warp_rows)
+            bj = tirx.floordiv(tirx.floordiv(j, n_atom), warp_cols)
+            wi = tirx.floormod(tirx.floordiv(i, m_atom), warp_rows)
+            wj = tirx.floormod(tirx.floordiv(j, n_atom), warp_cols)
+            mi = tirx.floormod(i, m_atom)
+            mj = tirx.floormod(j, n_atom)
+            # Inverse of `thread_id_shared_access_64x4_to_16x16_layout_C_n_m`:
+            # i = lane % 16, j = (lane // 16) * 4 + lid -> lane = i + 16 * (j // 4), lid = j % 4
+            lane = mi + tirx.floordiv(mj, 4) * 16
+            lid = tirx.floormod(mj, 4)
+            thr = bj * (m_warp * warp_size) + bi * warp_size + lane
+            idx = (wi * warp_cols + wj) * local_sz + lid
+            return thr, idx
+
+        return TLFragment([d0, d1], forward_fn=_fwd_c)
+
+    if role not in ("mma_a", "mma_b"):
+        return None
+
+    is_a = (role == "mma_a")
+    if elem_bits == 32:
+        k_atom, local_sz = 4, 1
+    elif elem_bits == 16:
+        k_atom, local_sz = 16, 4
+    elif elem_bits == 8:
+        atom_name = getattr(getattr(arch, "mma_atom", None), "name", "")
+        k_atom = 16 if atom_name == "amd_mfma_cdna2_16x16" else 32
+        local_sz = (16 * k_atom) // warp_size
+    else:
+        return None
+
+    is_sr = (is_a and not transposed) or ((not is_a) and transposed)
+    s_dim, r_dim = (d0, d1) if is_sr else (d1, d0)
+    block_s = m_warp if is_a else n_warp
+    rep_factor = n_warp if is_a else m_warp
+    if s_dim % (block_s * 16) != 0 or r_dim % k_atom != 0:
+        return None
+    warp_s = (s_dim // block_s) // 16
+    warp_r = r_dim // k_atom
+
+    def _fwd_ab(i: Any, j: Any, rep_v: Any = 0) -> tuple[Any, Any]:
+        s_c, r_c = (i, j) if is_sr else (j, i)
+        bs_i = tirx.floordiv(tirx.floordiv(s_c, 16), warp_s)
+        ws_i = tirx.floormod(tirx.floordiv(s_c, 16), warp_s)
+        wr_i = tirx.floordiv(r_c, k_atom)
+        ms = tirx.floormod(s_c, 16)
+        mr = tirx.floormod(r_c, k_atom)
+        lane = ms + tirx.floordiv(mr, local_sz) * 16
+        lid = tirx.floormod(mr, local_sz)
+        if is_a:
+            # A: repeat([m_warp, 1], thread).replicate(n_warp)
+            thr = rep_v * (m_warp * warp_size) + bs_i * warp_size + lane
+        else:
+            # B: replicate(m_warp).repeat([n_warp, 1], thread)
+            thr = bs_i * (m_warp * warp_size) + rep_v * warp_size + lane
+        # Both `is_sr` (`[warp_s, warp_r], lower_dim_first=False`) and `not is_sr`
+        # (`[warp_r, warp_s], lower_dim_first=True`) iterate `wr_i` outer and `ws_i` inner!
+        idx = (wr_i * warp_s + ws_i) * local_sz + lid
+        return thr, idx
+
+    return TLFragment([d0, d1], forward_fn=_fwd_ab, replicate=rep_factor)
 
 
 def _tir_dtype_bits(dtype_str: str) -> int:
@@ -2874,7 +2952,7 @@ def _inject_b1_layout_map(
     #    splits warpgroups across N, so skip fragment locking when WS is enabled or block_threads > 128.)
     block_threads = 128
     if root.annotations and "tl.launch_threads" in root.annotations and root.annotations["tl.launch_threads"]:
-        block_threads = max(32, _as_int(root.annotations["tl.launch_threads"][0], 128))
+        block_threads = max(arch.warp_size, _as_int(root.annotations["tl.launch_threads"][0], 128))
 
     if lock_fragments and arch.mma_isa != "wgmma":
         # Ampere (`sm_80`, `mma.sync`) Route B1 Fragment Locking:

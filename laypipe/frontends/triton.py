@@ -32,7 +32,7 @@ from laypipe.core.ir import (
     matmul_f2,
 )
 from laypipe.runtime.cache import expand_tile_space
-from laypipe.runtime.ptxas import parse_ptx_and_log
+from laypipe.runtime.ptxas import parse_amdgcn_and_log, parse_ptx_and_log
 
 # ---------------------------------------------------------------------------
 # 1. Regex patterns for clean TTIR SSA parsing
@@ -1709,6 +1709,17 @@ def make_ttir_text(
     from triton.compiler.compiler import ASTSource, make_backend
 
     spec = arch or detect_arch_spec()
+    if spec.backend_target == "hip":
+        gtarget = GPUTarget("hip", spec.isa_target, spec.warp_size)
+        backend = make_backend(gtarget)
+        opts = backend.parse_options({"num_warps": 4, "num_stages": 2})
+        src = ASTSource(jit_fn, signature=signature, constexprs=constexprs)
+        ctx = triton_ir.context()
+        triton_ir.load_dialects(ctx)
+        backend.load_dialects(ctx)
+        mod = src.make_ir(gtarget, opts, backend.get_codegen_implementation(opts), backend.get_module_map(), ctx)
+        mod = backend.make_ttir(mod, {}, opts)
+        return str(mod)
     cc = 90 if ("90" in spec.name or "h100" in spec.name.lower()) else 80
     gtarget = GPUTarget("cuda", cc, 32)
     backend = make_backend(gtarget)
@@ -1746,13 +1757,27 @@ def parse_triton_compiled_kernel(compiled: Any, arch: ArchSpec = H100_SPEC) -> P
         except Exception:
             pass
     asm = getattr(compiled, "asm", {}) or {}
-    ptx_raw = asm.get("ptx", "")
-    ptx_text = ptx_raw.decode("utf-8", errors="ignore") if isinstance(ptx_raw, bytes) else str(ptx_raw)
     meta = getattr(compiled, "metadata", None)
     regs = int(getattr(compiled, "n_regs", 0) or 0)
     spills = int(getattr(compiled, "n_spills", 0) or 0)
     smem = int(getattr(meta, "shared", 0) or 0)
     num_warps = int(getattr(meta, "num_warps", 4) or 4)
+    if arch.backend_target == "hip" or "amdgcn" in asm:
+        amd_raw = asm.get("amdgcn", "")
+        amd_text = amd_raw.decode("utf-8", errors="ignore") if isinstance(amd_raw, bytes) else str(amd_raw)
+        wsz = int(getattr(meta, "warp_size", arch.warp_size) or arch.warp_size)
+        has_yaml_vgpr = (".vgpr_count:" in amd_text) or ("vgpr_count" in amd_text)
+        return parse_amdgcn_and_log(
+            isa_text=amd_text,
+            metadata_log=amd_text,
+            vgprs=None if has_yaml_vgpr else regs,
+            spill_bytes=(spills * 4) if spills else None,
+            lds_bytes=smem if smem else None,
+            threads_per_block=num_warps * wsz,
+            arch=arch,
+        )
+    ptx_raw = asm.get("ptx", "")
+    ptx_text = ptx_raw.decode("utf-8", errors="ignore") if isinstance(ptx_raw, bytes) else str(ptx_raw)
     return parse_ptx_and_log(
         ptx_text=ptx_text,
         regs=regs,

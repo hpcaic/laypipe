@@ -186,7 +186,11 @@ def _detect_sub_k_candidates(
         if k_dim <= 0 or (k_dim & (k_dim - 1)) != 0:
             continue
         op_bits = max(8, int(lhs_e.elem_bits))
-        k_atom = max(16, 256 // op_bits)
+        k_atom = (
+            16
+            if (arch.mma_atom.name == "amd_mfma_cdna2_16x16" and op_bits == 8)
+            else max(16, 256 // op_bits)
+        )
 
         for oe in cand_edges:
             src_n = graph.nodes[oe.src_op]
@@ -1246,7 +1250,14 @@ def synthesize_pipelines(
             plans.append(pipe)
 
     # --- 1. 1-Group (No-WS) Software Pipelines ---
-    stage_cands = [1] if not sg.has_inloop_async_shared else list(range(2, eff_max_stages + 1))
+    if not sg.has_inloop_async_shared:
+        stage_cands = [1]
+    elif arch.mma_isa == "mfma":
+        # AMD CDNA2/CDNA3 has 64KB LDS (32KB 2-WG/CU cliff): include s=1 alongside s>=2 so tight tiles
+        # can retain 2 WG/CU occupancy without LDS OOM.
+        stage_cands = list(range(1, eff_max_stages + 1))
+    else:
+        stage_cands = list(range(2, eff_max_stages + 1))
     ordered_1g = schedule_inloop_ops(
         graph, sg, inloop_op_ids, is_ws_consumer=False, early_release_ops=early_last_ops
     )
@@ -1288,7 +1299,7 @@ def synthesize_pipelines(
 
     for s in stage_cands:
         versions_1g = {b.edge_id: s for b in inloop_shared_loads}
-        use_pblp = has_early_1g and s >= 2
+        use_pblp = has_early_1g and s >= 2 and (arch.backend_target != "hip")
         # Always emit clean baseline 1-Group plan (`per_buf_prefetch=False`) for strict non-regression,
         # plus per-buffer `last_use` prefetch (`per_buf_prefetch=True`) whenever early-consumed buffers exist.
         _emit_1g_variant(s, versions_1g, per_buf_prefetch=False)
@@ -1299,7 +1310,7 @@ def synthesize_pipelines(
         if sg.can_async_wgmma_overlap and s >= 2:
             _emit_1g_variant(s, versions_1g, per_buf_prefetch=False, k_sub=1, async_ov=True)
         # Sub-K micro-pipelining (`k_sub in {2, 4}`: shrinks `W_f` regs + overlaps `ALU(sub+1) || MMA(sub)`)
-        if sg.sub_k_candidates and s >= 2:
+        if sg.sub_k_candidates and (s >= 2 or arch.mma_isa == "mfma"):
             for k_sub in sg.sub_k_candidates:
                 _emit_1g_variant(
                     s, versions_1g, per_buf_prefetch=use_pblp,
@@ -1318,7 +1329,7 @@ def synthesize_pipelines(
             for vmap in knap_1g:
                 s_max = max(vmap.values())
                 _emit_1g_variant(s_max, vmap, per_buf_prefetch=True)
-        elif early_edges:
+        elif early_edges and arch.backend_target != "hip":
             # Ampere cp.async: single hardware FIFO queue -> Early-Slot Reuse `(V_early = S - 1, V_non_early = S)`
             # gives full `L = S - 1` prefetch lead in one unified commit_group while cutting 1 SMEM stage on every
             # early-released buffer (including ALL S2R-loaded buffers on `mma.sync`, e.g., `64KB <= 83KB` at `s=3`)!

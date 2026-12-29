@@ -23,6 +23,7 @@ from typing import Any, Callable
 from laypipe.backends.triton.pipeline_lower import (
     emit_1group_kernel,
     emit_ampere_1group_kernel,
+    emit_cdna2_1group_kernel,
     emit_ws_2consumer_kernel,
     emit_ws_consumer_kernel,
     emit_ws_prep_offload_kernel,
@@ -308,6 +309,95 @@ def _ampere_swizzled_shared_expr(
     # matching Triton's `getDefaultSwizzle`) to avoid 2-way SMEM bank conflicts on 8-bit `ldmatrix.m8n8.x4`
     # when a Hopper/CuTe `B=2` swizzle tuple is passed for 128B rows (e.g., `128 x int8` Q/K tiles).
     max_phase = max_legal_phase
+    return f"gl.SwizzledSharedLayout(vec={vec}, per_phase={per_phase}, max_phase={max_phase}, order=[1, 0])"
+
+
+def _cdna_blocked_layout_expr(shape: tuple[int, int], elem_bits: int, num_warps: int = 4) -> str:
+    """Compute a 128-bit coalesced wave64 `gl.BlockedLayout` for AMD CDNA2 (`tpw_x * tpw_y == 64`)."""
+    h, w = int(shape[0]), int(shape[1])
+    vec = min(max(1, 128 // max(8, elem_bits)), w)
+    while vec > 1 and (w % vec != 0):
+        vec //= 2
+    tpw_y = min(64, max(1, w // vec))
+    while tpw_y > 1 and (64 % tpw_y != 0):
+        tpw_y //= 2
+    tpw_x = max(1, 64 // tpw_y)
+    wx = min(num_warps, max(1, h // tpw_x))
+    while wx > 1 and (num_warps % wx != 0):
+        wx -= 1
+    wy = max(1, num_warps // wx)
+    return (
+        f"gl.BlockedLayout(size_per_thread=[1, {vec}], "
+        f"threads_per_warp=[{tpw_x}, {tpw_y}], "
+        f"warps_per_cta=[{wx}, {wy}], order=[1, 0])"
+    )
+
+
+def _cdna_bilateral_transpose_blocked_expr(
+    src_shape: tuple[int, int],
+    elem_bits: int,
+    num_warps: int = 4,
+    microtile: tuple[int, int] = (),
+) -> str:
+    """Compute wave64 bilateral 2D micro-tile `gl.BlockedLayout` for LDS transpose on CDNA2."""
+    h, w = int(src_shape[0]), int(src_shape[1])
+    eb = max(8, int(elem_bits))
+    vec_max = max(1, 128 // eb)
+    if len(microtile) == 2 and microtile[0] >= 1 and microtile[1] >= 1:
+        s0, s1 = int(microtile[0]), int(microtile[1])
+    else:
+        s0 = min(vec_max, h)
+        s1 = min(vec_max, w)
+        while s0 * s1 * 64 * num_warps > h * w and (s0 > 1 or s1 > 1):
+            if s0 >= s1 and s0 > 1:
+                s0 //= 2
+            elif s1 > 1:
+                s1 //= 2
+            else:
+                break
+    best: tuple[int, int, int, int, int] | None = None
+    best_score = -1
+    for t0 in (1, 2, 4, 8, 16, 32, 64):
+        t1 = 64 // t0
+        if s0 * t0 > h or s1 * t1 > w:
+            continue
+        for w0 in range(1, num_warps + 1):
+            if num_warps % w0 != 0:
+                continue
+            w1 = num_warps // w0
+            if s0 * t0 * w0 <= h and s1 * t1 * w1 <= w:
+                score = min(s0, s1) * 100 + s0 * s1 * 10 - abs(w0 - w1)
+                if score > best_score:
+                    best_score = score
+                    best = (t0, t1, w0, w1, s0 * s1)
+    if best is None:
+        return _cdna_blocked_layout_expr(src_shape, elem_bits, num_warps)
+    t0, t1, w0, w1, _ = best
+    return (
+        f"gl.BlockedLayout(size_per_thread=[{s0}, {s1}], "
+        f"threads_per_warp=[{t0}, {t1}], "
+        f"warps_per_cta=[{w0}, {w1}], order=[1, 0])"
+    )
+
+
+def _cdna_swizzled_shared_expr(
+    swizzle: tuple[int, int, int] | None,
+    shape: tuple[int, int],
+    elem_bits: int,
+    *,
+    use_gf2_128b: bool = False,
+) -> str:
+    """Translate LayPipe swizzle to bank-conflict-free AMD CDNA2 32-bank LDS `gl.SwizzledSharedLayout`."""
+    if use_gf2_128b:
+        return "gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])"
+    h, w = int(shape[0]), int(shape[1])
+    eb = max(8, int(elem_bits))
+    vec = min(max(1, 128 // eb), w)
+    while vec > 1 and (w % vec != 0):
+        vec //= 2
+    row_bytes = w * max(1, eb // 8)
+    per_phase = max(1, 128 // max(16, row_bytes))
+    max_phase = max(1, min(16 // per_phase, max(1, w // max(1, vec)), max(1, h // per_phase)))
     return f"gl.SwizzledSharedLayout(vec={vec}, per_phase={per_phase}, max_phase={max_phase}, order=[1, 0])"
 
 
@@ -660,6 +750,60 @@ def _bind_1d_load_slice_layout(
 # 2. Internal Lowering IR & Modular Graph Analysis Stages
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class _Cdna2G2rBSpec:
+    """AMD CDNA2 (`gfx90a`) zero-LDS 128-bit coalesced G2R Direct `PrepackHBM` spec for MFMA operand B."""
+
+    bk: int
+    bn: int
+    k_tiles: int
+    n_tiles: int
+    rows: int
+    vec_elems: int
+    k_coord: str
+    n_coord: str
+    pre_transpose: bool
+    dot_b_layout_var: str
+    dll_var: str
+
+
+def make_cdna2_mfma_b_g2r_repacker(
+    bk: int,
+    bn: int,
+    *,
+    pre_transpose: bool = False,
+) -> Callable[[Any], Any]:
+    """Offline `PrepackHBM` repacker for CDNA2 wave64 16x16x16 MFMA B-operand G2R Direct.
+
+    Transforms a static weight tensor `(K, N)` (or `(N, K)` when `pre_transpose=True`) into a
+    contiguous 2D tensor of shape `(K_pad // bk, (N_pad // 16) * 64 * (bk // 16) * 4)` where each
+    wave64 lane's `(bk // 16) * 4` elements sit contiguously (128-bit `buffer_load_dwordx4` for
+    INT8 BK=64 or FP16 BK=32) and all 64 lanes of each 16-column strip are 100% coalesced in HBM.
+    """
+    k_tiles = bk // 16
+    vec_elems = k_tiles * 4
+
+    def _repack(tensor: Any) -> Any:
+        import torch
+
+        t = tensor.transpose(-2, -1).contiguous() if pre_transpose else tensor.contiguous()
+        k_orig, n_orig = int(t.shape[-2]), int(t.shape[-1])
+        k_pad = ((k_orig + bk - 1) // bk) * bk
+        n_pad = ((n_orig + bn - 1) // bn) * bn
+        if k_pad != k_orig or n_pad != n_orig:
+            padded = torch.zeros((*t.shape[:-2], k_pad, n_pad), dtype=t.dtype, device=t.device)
+            padded[..., :k_orig, :n_orig] = t
+            t = padded
+        lead = t.shape[:-2]
+        w = t.view(*lead, k_pad // bk, k_tiles, 4, 4, n_pad // 16, 16)
+        n_lead = len(lead)
+        perm = tuple(range(n_lead)) + (n_lead + 0, n_lead + 4, n_lead + 2, n_lead + 5, n_lead + 1, n_lead + 3)
+        w = w.permute(*perm).contiguous()
+        return w.view(*lead, k_pad // bk, (n_pad // 16) * 64 * vec_elems)
+
+    return _repack
+
+
 @dataclass
 class _LoadBufPlan:
     node_id: int
@@ -692,6 +836,7 @@ class _LoadBufPlan:
     target_mma_bits: int | None = None
     target_mma_role: str = "wgmma_a"
     target_mma_warps: tuple[int, int] = (4, 1)
+    cdna2_g2r_b: _Cdna2G2rBSpec | None = None
 
 
 @dataclass
@@ -716,7 +861,12 @@ class _WgmmaInfo:
     dot_b_layout_var: str = ""
     b_is_smem: bool = True
     use_ampere_mma: bool = False
+    use_amd_mfma: bool = False
     warps_2d: tuple[int, int] = (4, 1)
+
+    @property
+    def uses_reg_mma(self) -> bool:
+        return self.use_ampere_mma or self.use_amd_mfma
 
 
 @dataclass
@@ -787,11 +937,13 @@ class _LowerContext:
 class _LayoutRegistry:
     """Deduplicated registry of `@gluon.jit` `gl.constexpr` layout variable declarations."""
 
-    def __init__(self, num_warps: int) -> None:
+    def __init__(self, num_warps: int, warp_size: int = 32) -> None:
         self.num_warps = num_warps
+        self.warp_size = warp_size
         self.defs: list[tuple[str, str]] = []
         self.mma_cache: dict[tuple[int, int, int], tuple[str, str]] = {}
         self.mma_v2_cache: dict[tuple[int, int, int, int, int], tuple[str, str, str]] = {}
+        self.mfma_cache: dict[tuple[int, int, int, int, int, int], tuple[str, str, str]] = {}
         self.slice_cache: dict[tuple[int, str], str] = {}
         self.blocked_cache: dict[tuple[tuple[int, int], int, int], str] = {}
 
@@ -824,6 +976,35 @@ class _LayoutRegistry:
             self.mma_v2_cache[key] = (mma_v, dot_a_v, dot_b_v)
         return self.mma_v2_cache[key]
 
+    def get_mfma_triple(
+        self, m_dim: int, n_dim: int, operand_bits: int, warps_per_cta: tuple[int, int], version: int = 2
+    ) -> tuple[str, str, str]:
+        """AMD CDNA2 (`version=2`, `gfx90a`) MFMA triple: `(mfma_acc, dot_a, dot_b)` with wave64 2D warp grid."""
+        mw, nw = int(warps_per_cta[0]), int(warps_per_cta[1])
+        ob = max(8, int(operand_bits))
+        key = (m_dim, n_dim, ob, mw, nw, version)
+        if key not in self.mfma_cache:
+            idx = len(self.mfma_cache)
+            mma_v, dot_a_v, dot_b_v = f"_mfma_l{idx}", f"_dot_a{idx}", f"_dot_b{idx}"
+            if ob == 32:
+                k_instr, k_width = 4, 1
+            elif ob == 8 and version >= 3:
+                k_instr, k_width = 32, 8
+            else:
+                # CDNA2 (version=2): FP16/BF16 16x16x16 (`k_width=4`) and INT8 16x16x16 (`k_width=4`)
+                k_instr, k_width = 16, 4
+            self.defs.append(
+                (
+                    mma_v,
+                    f"amd.AMDMFMALayout(version={version}, instr_shape=[16, 16, {k_instr}], "
+                    f"transposed=True, warps_per_cta=[{mw}, {nw}], element_bitwidth=32)",
+                )
+            )
+            self.defs.append((dot_a_v, f"gl.DotOperandLayout(operand_index=0, parent={mma_v}, k_width={k_width})"))
+            self.defs.append((dot_b_v, f"gl.DotOperandLayout(operand_index=1, parent={mma_v}, k_width={k_width})"))
+            self.mfma_cache[key] = (mma_v, dot_a_v, dot_b_v)
+        return self.mfma_cache[key]
+
     def get_slice(self, dim: int, parent_lv: str) -> str:
         key = (dim, parent_lv)
         if key not in self.slice_cache:
@@ -837,7 +1018,10 @@ class _LayoutRegistry:
         key = (shape_2d, bits, w)
         if key not in self.blocked_cache:
             bvar = f"_blk_l{len(self.blocked_cache)}"
-            self.defs.append((bvar, _blocked_layout_expr(shape_2d, bits, w)))
+            if self.warp_size == 64:
+                self.defs.append((bvar, _cdna_blocked_layout_expr(shape_2d, bits, w)))
+            else:
+                self.defs.append((bvar, _blocked_layout_expr(shape_2d, bits, w)))
             self.blocked_cache[key] = bvar
         return self.blocked_cache[key]
 
@@ -947,14 +1131,15 @@ def _analyze_wgmmas(
 
         a_src = graph.nodes[a_edge.src_op]
         a_contract = layout_plan.contracts.get(a_edge.id)
-        use_ampere = (arch.mma_isa != "wgmma")
-        if use_ampere:
+        use_amd_mfma = (arch.mma_isa == "mfma")
+        use_ampere = (arch.mma_isa != "wgmma") and (not use_amd_mfma)
+        if use_ampere or use_amd_mfma:
             from laypipe.core.infer import compute_warp_partition
 
             a_is_smem = False
             b_is_smem = False
             if (not clear_accum) and acc_e is not None and acc_e.src_op in wgmmas:
-                # Chained Ampere `mma_v2` accumulation (e.g. MLA `qk = Q@C^T; qk = Qpe@Kpe^T + qk`)
+                # Chained `mma_v2`/`mfma` accumulation (e.g. MLA `qk = Q@C^T; qk = Qpe@Kpe^T + qk`)
                 # MUST match its predecessor accumulator's exact `warps_2d` / `mma_layout`!
                 mw, nw = wgmmas[acc_e.src_op].warps_2d
             else:
@@ -967,7 +1152,13 @@ def _analyze_wgmmas(
                     if part is None and pol_id != 0:
                         part = compute_warp_partition(m_dim, n_dim, lreg.num_warps, arch, policy=0)
                     mw, nw = part if part is not None else (lreg.num_warps, 1)
-            mma_var, dot_a_var, dot_b_var = lreg.get_mma_v2_triple(m_dim, n_dim, operand_bits, (mw, nw))
+            if use_amd_mfma:
+                mfma_ver = 3 if ("942" in arch.isa_target or "mi300" in arch.name.lower()) else 2
+                mma_var, dot_a_var, dot_b_var = lreg.get_mfma_triple(
+                    m_dim, n_dim, operand_bits, (mw, nw), version=mfma_ver
+                )
+            else:
+                mma_var, dot_a_var, dot_b_var = lreg.get_mma_v2_triple(m_dim, n_dim, operand_bits, (mw, nw))
             wgmmas[wn.id] = _WgmmaInfo(
                 node_id=wn.id, is_dual=is_dual, acc_edge=acc_e, acc_phi_id=acc_phi_id,
                 clear_accum=clear_accum, a_edge=a_edge, b_edge=b_edge,
@@ -976,7 +1167,7 @@ def _analyze_wgmmas(
                 mma_layout_var=mma_var, dot_a_layout_var=dot_a_var,
                 can_be_async=False, paired_k_rw=paired_k_by_op.get(wn.id),
                 dot_b_layout_var=dot_b_var, b_is_smem=b_is_smem,
-                use_ampere_mma=True, warps_2d=(mw, nw),
+                use_ampere_mma=use_ampere, use_amd_mfma=use_amd_mfma, warps_2d=(mw, nw),
             )
             continue
 
@@ -1105,7 +1296,7 @@ def _assign_reg_layouts_and_phis(
                     if sn.kind in ("elem", "cast", "broadcast") and sn.loop_id == loop_id:
                         st.append(ie.src_op)
         if (
-            wi.use_ampere_mma
+            wi.uses_reg_mma
             and (not wi.b_is_smem)
             and wi.dot_b_layout_var
             and graph.nodes[wi.b_edge.src_op].kind in ("elem", "cast", "broadcast")
@@ -1215,7 +1406,7 @@ def _analyze_prep_and_bridges(
                 rw_pk = paired_k_rhs_edges[eid]
                 pk_info = (tuple(rw_pk["P_k_rows"]), int(rw_pk.get("c_k", 0)))
             if e.id == wi.b_edge.id and (
-                ("mech3" in c.call_action) or ((not wi.use_ampere_mma) and src.kind != "load")
+                ("mech3" in c.call_action) or ((not wi.uses_reg_mma) and src.kind != "load")
             ):
                 br_sh = (wi.n_dim, wi.k_dim)
                 sw = _pick_swizzle_bytes(c.swizzle, br_sh, e.elem_bits, is_wgmma_or_tma=True)
@@ -1310,7 +1501,7 @@ def _analyze_loads_and_stores(
             if dst.kind in ("wgmma", "mma"):
                 wi = wgmmas[dst.id]
                 if oe.id == wi.b_edge.id:
-                    if wi.use_ampere_mma:
+                    if wi.uses_reg_mma:
                         is_reg_loaded = True
                         target_mma_bits = wi.operand_bits if target_mma_bits is None else min(target_mma_bits, wi.operand_bits)
                         target_mma_role = "mma_b"
@@ -1328,7 +1519,7 @@ def _analyze_loads_and_stores(
                     else:
                         is_reg_loaded = True
                         target_mma_bits = wi.operand_bits if target_mma_bits is None else min(target_mma_bits, wi.operand_bits)
-                        target_mma_role = "mma_a" if wi.use_ampere_mma else "wgmma_a"
+                        target_mma_role = "mma_a" if wi.uses_reg_mma else "wgmma_a"
                         target_mma_wi = wi
                     if is_prepacked:
                         hbm_transpose_votes.append((oe.view_perm == (1, 0)) ^ (wi.is_dual and oe.dst_port == "rhs"))
@@ -1339,7 +1530,7 @@ def _analyze_loads_and_stores(
                     for wi in wgmmas.values():
                         if wi.dot_a_layout_var == dst_lv:
                             target_mma_bits = wi.operand_bits if target_mma_bits is None else min(target_mma_bits, wi.operand_bits)
-                            target_mma_role = "mma_a" if wi.use_ampere_mma else "wgmma_a"
+                            target_mma_role = "mma_a" if wi.uses_reg_mma else "wgmma_a"
                             target_mma_wi = wi
                 elif dst_lv.startswith("_dot_b"):
                     for wi in wgmmas.values():
@@ -1369,11 +1560,101 @@ def _analyze_loads_and_stores(
         else:
             phys_coords = orig_coords
 
+        # AMD CDNA2 (`gfx90a`) zero-LDS 128-bit coalesced G2R Direct for prepacked static MFMA-B weights:
+        # strictly isolated to `arch.mma_isa == "mfma"` when `LayoutPlan` selects `scope == "reg"`.
+        first_c = next((layout_plan.contracts.get(oe.id) for oe in outs if oe.id in layout_plan.contracts), None)
+        cdna2_g2r_b: _Cdna2G2rBSpec | None = None
+        if (
+            arch.mma_isa == "mfma"
+            and (not is_pro)
+            and is_ptr_2d
+            and (not is_raw_prep)
+            and is_prepacked
+            and (first_c is not None and first_c.scope == "reg")
+            and (paired_k_rhs_rw is None)
+            and (subbyte_pf == 1)
+            and (n.elem_bits in (8, 16))
+            and (batch_off == "0")
+            and target_mma_role == "mma_b"
+            and target_mma_wi is not None
+            and target_mma_wi.use_amd_mfma
+            and (not target_mma_wi.is_dual)
+        ):
+            bk_g, bn_g = int(target_mma_wi.k_dim), int(target_mma_wi.n_dim)
+            mw_g, nw_g = target_mma_wi.warps_2d
+            k_tiles_g = bk_g // 16
+            n_tiles_g = bn_g // 16
+            vec_g = k_tiles_g * 4
+            dims_ok = (
+                bk_g >= 16 and bn_g >= 16
+                and (bk_g & (bk_g - 1)) == 0
+                and (bn_g & (bn_g - 1)) == 0
+                and (mw_g & (mw_g - 1)) == 0
+                and (nw_g & (nw_g - 1)) == 0
+                and n_tiles_g >= nw_g
+                and (n_tiles_g % nw_g) == 0
+                and (vec_g & (vec_g - 1)) == 0
+            )
+            nk_votes: list[bool] = []
+            cons_ok = dims_ok
+            for oe in outs:
+                if oe.id in scratch_bridges:
+                    cons_ok = False
+                    break
+                dst_n = graph.nodes[oe.dst_op]
+                if dst_n.kind in ("wgmma", "mma"):
+                    wi_d = wgmmas.get(dst_n.id)
+                    if wi_d is None or wi_d.b_edge.id != oe.id or wi_d.dot_b_layout_var != target_mma_wi.dot_b_layout_var:
+                        cons_ok = False
+                        break
+                    nk_votes.append(oe.view_perm == (1, 0))
+                else:
+                    if node_reg_layout.get(dst_n.id) != target_mma_wi.dot_b_layout_var:
+                        cons_ok = False
+                        break
+                    nk_votes.append((oe.view_perm == (1, 0)) ^ node_transposed.get(dst_n.id, False))
+            if cons_ok and nk_votes and len(set(nk_votes)) == 1:
+                hbm_is_nk = nk_votes[0]
+                want_sh = (bn_g, bk_g) if hbm_is_nk else (bk_g, bn_g)
+                if orig_sh == want_sh:
+                    rows_g = n_tiles_g * 64
+                    nw_bits = (nw_g - 1).bit_length()
+                    mw_bits = (mw_g - 1).bit_length()
+                    nt_bits = (n_tiles_g - 1).bit_length()
+                    vec_bits = (vec_g - 1).bit_length()
+                    rb_g = [[0, 1 << i] for i in range(vec_bits)] + [
+                        [64 << i, 0] for i in range(nw_bits, nt_bits)
+                    ]
+                    lb_g = [[1 << i, 0] for i in range(6)]
+                    wb_g = [[64 << i, 0] for i in range(nw_bits)] + [[0, 0] for _ in range(mw_bits)]
+                    dll_v = f"_cdna2_g2r_dll_{n.id}"
+                    lreg.defs.append(
+                        (
+                            dll_v,
+                            f"gl.DistributedLinearLayout(reg_bases={rb_g}, lane_bases={lb_g}, "
+                            f"warp_bases={wb_g}, block_bases=[], shape=[{rows_g}, {vec_g}])",
+                        )
+                    )
+                    cdna2_g2r_b = _Cdna2G2rBSpec(
+                        bk=bk_g,
+                        bn=bn_g,
+                        k_tiles=k_tiles_g,
+                        n_tiles=n_tiles_g,
+                        rows=rows_g,
+                        vec_elems=vec_g,
+                        k_coord=(orig_coords[1] if hbm_is_nk else orig_coords[0]),
+                        n_coord=(orig_coords[0] if hbm_is_nk else orig_coords[1]),
+                        pre_transpose=hbm_is_nk,
+                        dot_b_layout_var=target_mma_wi.dot_b_layout_var,
+                        dll_var=dll_v,
+                    )
+
         # General GF(2) intra-tile 128b/256b packing derivation for ANY low-bit weight (W8, W4, W2, ...) -> WGMMA-RS A / Ampere MMA B!
         pack_spec = None
         L_tgt_pack = None
         if (
-            is_prepacked
+            cdna2_g2r_b is None
+            and is_prepacked
             and (paired_k_rhs_rw is None)
             and (target_mma_bits is not None)
             and 0 < n.elem_bits < target_mma_bits
@@ -1407,7 +1688,6 @@ def _analyze_loads_and_stores(
         subbyte_dll_var = ""
         subbyte_byte_shape = phys_sh
         subbyte_intra_axes: tuple[tuple[int, int], ...] = tuple((1, j) for j in range(sub_bits)) if subbyte_pf > 1 else ()
-        first_c = next((layout_plan.contracts.get(oe.id) for oe in outs if oe.id in layout_plan.contracts), None)
         if pack_spec is not None:
             sw_bytes = 0
             f2_var = f"_f2_l_{n.id}"
@@ -1438,17 +1718,26 @@ def _analyze_loads_and_stores(
                 for oe in outs
             )
         )
-        smem_lay_expr = (
-            _ampere_swizzled_shared_expr(
+        if arch.mma_isa == "mfma":
+            smem_lay_expr = _cdna_swizzled_shared_expr(
+                first_c.swizzle if first_c else None,
+                phys_sh,
+                phys_elem_bits,
+                use_gf2_128b=use_gf2_128b,
+            )
+        elif not arch.supports_tma:
+            smem_lay_expr = _ampere_swizzled_shared_expr(
                 first_c.swizzle if first_c else None,
                 phys_sh,
                 phys_elem_bits,
                 use_gf2_128b=use_gf2_128b,
                 is_8bit_mma_b_nmajor=is_8bit_mma_b_nmajor,
             )
-            if not arch.supports_tma
-            else f"gl.NVMMASharedLayout(swizzle_byte_width={sw_bytes}, element_bitwidth={phys_elem_bits}, rank=2, transposed=False)"
-        )
+        else:
+            smem_lay_expr = (
+                f"gl.NVMMASharedLayout(swizzle_byte_width={sw_bytes}, "
+                f"element_bitwidth={phys_elem_bits}, rank=2, transposed=False)"
+            )
 
         depths = [int(pipeline_plan.versions[oe.id]) for oe in outs if oe.id in pipeline_plan.versions]
         if is_pro:
@@ -1477,15 +1766,20 @@ def _analyze_loads_and_stores(
             subbyte_byte_shape=subbyte_byte_shape, subbyte_intra_axes=subbyte_intra_axes,
             subbyte_dll_var=subbyte_dll_var, target_mma_bits=target_mma_bits, target_mma_role=target_mma_role,
             target_mma_warps=(target_mma_wi.warps_2d if target_mma_wi is not None else (lreg.num_warps, 1)),
+            cdna2_g2r_b=cdna2_g2r_b,
         )
         (prologue_2d_loads if is_pro else inloop_loads)[n.id] = lb_plan
         desc_specs[pname] = GluonDescSpec(
             param_name=pname, block_shape=phys_sh, swizzle_bytes=sw_bytes, elem_bits=phys_elem_bits,
-            transposed_layout=False, transpose_hbm=hbm_transpose, use_gf2_128b=use_gf2_128b,
-            is_pointer=is_ptr_2d, has_mask=has_mask,
+            transposed_layout=False, transpose_hbm=(False if cdna2_g2r_b is not None else hbm_transpose),
+            use_gf2_128b=use_gf2_128b, is_pointer=is_ptr_2d, has_mask=has_mask,
         )
 
-        if paired_k_rhs_rw is not None and is_prepacked:
+        if cdna2_g2r_b is not None:
+            repack_fns[pname] = make_cdna2_mfma_b_g2r_repacker(
+                bk=cdna2_g2r_b.bk, bn=cdna2_g2r_b.bn, pre_transpose=cdna2_g2r_b.pre_transpose,
+            )
+        elif paired_k_rhs_rw is not None and is_prepacked:
             rhs_e = graph.edges[int(paired_k_rhs_rw["rhs_edge"])]
             k_ax = -1 if ((rhs_e.view_perm == (1, 0)) ^ hbm_transpose) else -2
             repack_fns[pname] = make_f2_axis_repacker(
@@ -1575,7 +1869,7 @@ def _detect_gluon_subk_wgmmas(
     Returns `{wgmma_id: (sub_k, topo_chain_node_ids, side)}` and sets `wi.can_be_async = False`.
     """
     k_sub = int(pipeline_plan.k_sub_stages)
-    if k_sub <= 1 or arch.mma_isa not in ("wgmma", "mma.sync") or loop_id is None:
+    if k_sub <= 1 or arch.mma_isa not in ("wgmma", "mma.sync", "mfma") or loop_id is None:
         return {}
 
     all_loads = {**prologue_2d_loads, **inloop_loads}
@@ -1586,20 +1880,26 @@ def _detect_gluon_subk_wgmmas(
     for wid, wi in wgmmas.items():
         if wi.paired_k_rw is not None:
             continue
-        k_atom = max(16, 256 // max(8, wi.operand_bits))
+        k_atom = (
+            16
+            if (arch.mma_atom.name == "amd_mfma_cdna2_16x16" and wi.operand_bits == 8)
+            else max(16, 256 // max(8, wi.operand_bits))
+        )
         if wi.k_dim % k_sub != 0 or (wi.k_dim // k_sub) < k_atom:
             continue
         sub_k = wi.k_dim // k_sub
 
-        # Hopper WGMMA: only A operand is register ALU; Ampere mma_v2: either A or B can be register ALU!
+        # Hopper WGMMA: only A operand is register ALU; Ampere mma_v2 / AMD MFMA: either A or B can be register ALU!
         cand_sides: list[tuple[str, Edge, Edge]] = []
         if not wi.a_is_smem:
             cand_sides.append(("a", wi.a_edge, wi.b_edge))
-        if wi.use_ampere_mma:
+        if wi.uses_reg_mma:
             cand_sides.append(("b", wi.b_edge, wi.a_edge))
 
         for side, chain_edge, partner_edge in cand_sides:
             if partner_edge.id in scratch_bridges or partner_edge.src_op not in all_loads:
+                continue
+            if all_loads[partner_edge.src_op].cdna2_g2r_b is not None:
                 continue
             chain_src = graph.nodes[chain_edge.src_op]
             if chain_src.loop_id != loop_id or chain_src.kind not in ("elem", "cast"):
@@ -1631,7 +1931,7 @@ def _detect_gluon_subk_wgmmas(
                     if sn.kind == "load":
                         if sn.id in inloop_1d_loads:
                             continue
-                        if sn.id not in inloop_loads:
+                        if sn.id not in inloop_loads or inloop_loads[sn.id].cdna2_g2r_b is not None:
                             chain_ok = False
                             break
                         has_inloop_load = True
@@ -1680,7 +1980,11 @@ def _analyze_lowering(
     loop_ub = str(lb_info.get("ub_expr", "K"))
     loop_step = int(lb_info.get("step", graph.loops[loop_id].step if loop_id is not None else 1))
 
-    num_warps = max(4, (int(pipeline_plan.num_warps or 4) // 4) * 4)
+    if arch.mma_isa == "mfma":
+        raw_nw = max(2, int(pipeline_plan.num_warps or 4))
+        num_warps = 1 << (raw_nw.bit_length() - 1)
+    else:
+        num_warps = max(4, (int(pipeline_plan.num_warps or 4) // 4) * 4)
 
     dual_wgmmas = {
         int(rw["op_id"]) for rw in layout_plan.rewrites
@@ -1694,7 +1998,9 @@ def _analyze_lowering(
             if "rhs_edge" in rw:
                 paired_k_rhs_edges[int(rw["rhs_edge"])] = rw
 
-    # Reject in-loop G2R on TMA TensorDescriptors or non-TMA cp.async 2D loads (G2S-only pipeline)
+    # Reject in-loop G2R on TMA TensorDescriptors or Ampere cp.async 2D loads (G2S-only pipeline);
+    # on AMD CDNA2 (`mfma`), `scope == "reg"` is supported natively (prepacked MFMA-B -> zero-LDS G2R Direct,
+    # while unprepacked dynamic 2D activations automatically stage through LDS for coalesced MFMA-A reads).
     for eid, e in graph.edges.items():
         src_n = graph.nodes[e.src_op]
         if src_n.kind == "load" and src_n.loop_id is not None and (
@@ -1702,6 +2008,8 @@ def _analyze_lowering(
         ):
             c = layout_plan.contracts.get(eid)
             if c is not None and c.scope == "reg":
+                if arch.mma_isa == "mfma" and (not src_n.attrs.get("is_descriptor")):
+                    continue
                 raise GluonLoweringUnsupported(
                     f"In-loop G2R contract ({c.call_action}) on 2D async-copy load '{src_n.name}' "
                     "is incompatible with async_copy_global_to_shared."
@@ -1709,7 +2017,7 @@ def _analyze_lowering(
 
     topo_nodes = graph.topo_order()
     topo_pos = {n.id: idx for idx, n in enumerate(topo_nodes)}
-    lreg = _LayoutRegistry(num_warps)
+    lreg = _LayoutRegistry(num_warps, warp_size=arch.warp_size)
 
     node_transposed = _propagate_transposed_orientation(graph, topo_nodes, layout_plan, dual_wgmmas)
     wgmmas = _analyze_wgmmas(graph, topo_nodes, topo_pos, layout_plan, dual_wgmmas, paired_k_by_op, loop_id, lreg, arch=arch)
@@ -1787,7 +2095,7 @@ def _analyze_lowering(
     # Eliminates a redundant second FP32 accumulator tile (~64 regs/thread) + full-tile fadd!
     scaled_acc_fusions: dict[int, tuple[int, int, int]] = {}
     for wid, wi in wgmmas.items():
-        if wi.use_ampere_mma or wid in sub_k_wgmmas or (not (wi.clear_accum or wi.acc_edge is None)):
+        if wi.uses_reg_mma or wid in sub_k_wgmmas or (not (wi.clear_accum or wi.acc_edge is None)):
             continue
         if wi.acc_dtype != "float32":
             continue
@@ -1837,7 +2145,7 @@ def _analyze_lowering(
     if not arch.supports_tma:
         all_ld_map = {**prologue_2d_loads, **inloop_loads}
         for wi in wgmmas.values():
-            if not (wi.use_ampere_mma and wi.paired_k_rw is not None):
+            if not (wi.uses_reg_mma and wi.paired_k_rw is not None):
                 continue
             if wi.b_edge.src_op not in all_ld_map:
                 continue
@@ -1867,7 +2175,7 @@ def _analyze_lowering(
             if oe.dst_op not in wgmmas or oe.id in scratch_bridges:
                 continue
             wi = wgmmas[oe.dst_op]
-            if wi.use_ampere_mma and wi.a_edge.id == oe.id and (not wi.a_is_smem):
+            if wi.uses_reg_mma and wi.a_edge.id == oe.id and (not wi.a_is_smem):
                 need_t = (wi.a_edge.view_perm == (1, 0)) ^ lb.hbm_transpose ^ wi.is_dual
                 ampere_hoisted_pro_a[lb.node_id] = (wi.node_id, wi.dot_a_layout_var, need_t)
 
@@ -1901,6 +2209,13 @@ def _smem_slot_load_expr(
     *,
     need_transpose: bool,
 ) -> str:
+    if lb.cdna2_g2r_b is not None:
+        # CDNA2 G2R Direct: `slot_expr` is already the in-register tensor in `dot_b_layout_var` (zero LDS!)
+        return (
+            slot_expr
+            if target_layout_var == lb.cdna2_g2r_b.dot_b_layout_var
+            else f"gl.convert_layout({slot_expr}, {target_layout_var})"
+        )
     if lb.use_gf2_128b:
         f2_var = ctx.gf2_layout_vars[lb.node_id]
         r_sh = lb.subbyte_byte_shape if (lb.subbyte_pf > 1 and lb.subbyte_byte_shape[0] > 0) else lb.phys_shape
@@ -1947,6 +2262,14 @@ def _emit_prologue_1d(
                 cv = f"_v{dn.id}"
                 lines.append(f"{indent}{cv} = {vname}.to({_gl_dtype(dn.dtype)})")
                 var_of[dn.id] = cv
+    # Handle loop-invariant prologue broadcasts hoisted out of scf.for (e.g. Triton HIP LICM on `sc[None, :]`)
+    for n in ctx.graph.topo_order():
+        if n.loop_id is None and n.kind == "broadcast" and n.id not in var_of:
+            ins = ctx.graph.in_edges(n.id)
+            if len(ins) == 1 and ins[0].src_op in var_of:
+                bv = f"_v{n.id}"
+                lines.append(f"{indent}{bv} = {_emit_broadcast_expr(ctx, n, ins[0].src_op, var_of[ins[0].src_op])}")
+                var_of[n.id] = bv
     return lines, var_of
 
 
@@ -2053,7 +2376,12 @@ def _emit_epilogue(
                 idx = len(epi_smem_cache)
                 blk_v = f"_epi_blk_{idx}"
                 epi_smem_cache[(st_shape, n.dtype, idx)] = blk_v
-                lines.append(f"{indent}{blk_v}: gl.constexpr = {_ampere_blocked_layout_expr((bh, bw), spec.elem_bits, ctx.num_warps)}")
+                epi_blk_expr = (
+                    _cdna_blocked_layout_expr((bh, bw), spec.elem_bits, ctx.num_warps)
+                    if ctx.arch.mma_isa == "mfma"
+                    else _ampere_blocked_layout_expr((bh, bw), spec.elem_bits, ctx.num_warps)
+                )
+                lines.append(f"{indent}{blk_v}: gl.constexpr = {epi_blk_expr}")
                 lines.append(f"{indent}_st_v_{idx} = gl.convert_layout({store_val}, {blk_v})")
                 b_off = str(n.attrs.get("ptr_batch_offset", "0"))
                 base_ptr = f"({sname} + ({b_off}))" if b_off != "0" else sname
@@ -2372,7 +2700,7 @@ def _emit_inloop_compute_body(
                 else val_of[wi.acc_edge.src_op]
             )
             acc_w = f"_acc_subk_{n.id}"
-            if wi.use_ampere_mma:
+            if wi.uses_reg_mma:
                 lines.append(f"{indent}{acc_w} = {acc_in}")
             else:
                 lines.append(f"{indent}{acc_w} = hopper.warpgroup_mma_init({acc_in})")
@@ -2463,7 +2791,7 @@ def _emit_inloop_compute_body(
             else:
                 p_desc = p_base
 
-            if wi.use_ampere_mma:
+            if wi.uses_reg_mma:
                 partner_lv = wi.dot_b_layout_var if side == "a" else wi.dot_a_layout_var
                 p_sl = (
                     f"{p_desc}.permute((1, 0)).slice(_ks * {sub_k}, {sub_k}, dim={p_k_eff})"
@@ -2473,7 +2801,8 @@ def _emit_inloop_compute_body(
                 p_var = f"_wp_sub_{n.id}"
                 lines.append(f"{si}{p_var} = {p_sl}.load({partner_lv})")
                 a_sub, b_sub = (chain_sub, p_var) if side == "a" else (p_var, chain_sub)
-                lines.append(f"{si}{acc_w} = ampere.mma_v2({a_sub}, {b_sub}, {acc_w})")
+                mma_call = "cdna3.mfma" if wi.use_amd_mfma else "ampere.mma_v2"
+                lines.append(f"{si}{acc_w} = {mma_call}({a_sub}, {b_sub}, {acc_w})")
                 out_v = acc_w
             else:
                 p_k_phys = (1 if need_perm_p else 0) if side == "a" else (0 if need_perm_p else 1)
@@ -2486,7 +2815,7 @@ def _emit_inloop_compute_body(
 
             for clid in chain_load_ids:
                 _maybe_early_release(clid)
-            if wi.use_ampere_mma and partner_edge.src_op in ctx.inloop_loads:
+            if wi.uses_reg_mma and partner_edge.src_op in ctx.inloop_loads:
                 _maybe_early_release(partner_edge.src_op)
             val_of[n.id] = out_v
             if after_node and n.id in after_node:
@@ -2520,7 +2849,7 @@ def _emit_inloop_compute_body(
                 src_v = val_of[wi.a_edge.src_op]
                 need_p = (wi.a_edge.view_perm == (1, 0)) ^ ctx.node_transposed.get(wi.a_edge.src_op, False) ^ wi.is_dual
                 lines.append(f"{indent}{br.var_name}.store(gl.permute({src_v}, (1, 0)))" if need_p else f"{indent}{br.var_name}.store({src_v})")
-                if wi.use_ampere_mma:
+                if wi.uses_reg_mma:
                     lines.append(f"{indent}gl.barrier()")
                     a_expr = f"_wa_{n.id}"
                     lines.append(f"{indent}{a_expr} = {br.var_name}.load({wi.dot_a_layout_var})")
@@ -2558,15 +2887,15 @@ def _emit_inloop_compute_body(
 
             # Pre-scale accumulator in-place BEFORE waiting on B operand (overlaps ALU with Producer VT/TMA!)
             sc_v_pre: str | None = None
-            if (not wi.use_ampere_mma) and n.id in active_scaled_acc:
+            if (not wi.uses_reg_mma) and n.id in active_scaled_acc:
                 _, phi_id, sc_id = active_scaled_acc[n.id]
                 sc_v_pre = f"_{vp}sc_acc_{n.id}"
                 lines.append(f"{indent}{sc_v_pre} = ({val_of[phi_id]} * {val_of[sc_id]})")
 
             _wait_op_edge(wi.b_edge)
 
-            # Resolve B operand (register tensor on Ampere mma_v2; SMEM descriptor on Hopper WGMMA)
-            if wi.use_ampere_mma:
+            # Resolve B operand (register tensor on Ampere mma_v2 / AMD MFMA; SMEM descriptor on Hopper WGMMA)
+            if wi.uses_reg_mma:
                 if wi.b_edge.id in ctx.scratch_bridges:
                     br = ctx.scratch_bridges[wi.b_edge.id]
                     if wi.b_edge.src_op in all_loads:
@@ -2576,13 +2905,20 @@ def _emit_inloop_compute_body(
                         need_p = (lb.phys_shape != br.shape) or ((wi.b_edge.view_perm != (1, 0)) and not lb.hbm_transpose and not wi.is_dual)
                         if need_p:
                             # F0 bilateral 2D micro-tile load along contiguous source axis -> in-reg permute (`ld.shared.v4 + prmt.b32 + st.shared.v4`, 0 `ld.b8`!)
-                            lines.append(
-                                f"{indent}{tmp_l}: gl.constexpr = "
-                                f"{_bilateral_transpose_blocked_expr(lb.phys_shape, lb.elem_bits, ctx.num_warps, br.microtile)}"
+                            bt_expr = (
+                                _cdna_bilateral_transpose_blocked_expr(lb.phys_shape, lb.elem_bits, ctx.num_warps, br.microtile)
+                                if wi.use_amd_mfma
+                                else _bilateral_transpose_blocked_expr(lb.phys_shape, lb.elem_bits, ctx.num_warps, br.microtile)
                             )
+                            lines.append(f"{indent}{tmp_l}: gl.constexpr = {bt_expr}")
                             lines.append(f"{indent}_tmp_br_{wi.b_edge.id} = gl.permute({s_expr}.load({tmp_l}), (1, 0))")
                         else:
-                            lines.append(f"{indent}{tmp_l}: gl.constexpr = {_ampere_blocked_layout_expr(br.shape, lb.elem_bits, ctx.num_warps)}")
+                            bl_expr = (
+                                _cdna_blocked_layout_expr(br.shape, lb.elem_bits, ctx.num_warps)
+                                if wi.use_amd_mfma
+                                else _ampere_blocked_layout_expr(br.shape, lb.elem_bits, ctx.num_warps)
+                            )
+                            lines.append(f"{indent}{tmp_l}: gl.constexpr = {bl_expr}")
                             lines.append(f"{indent}_tmp_br_{wi.b_edge.id} = {s_expr}.load({tmp_l})")
                         _maybe_early_release(lb.node_id)
                         st_e = f"_tmp_br_{wi.b_edge.id}"
@@ -2608,11 +2944,16 @@ def _emit_inloop_compute_body(
                         and (lb.param_name not in ctx.repack_fns)
                         and (lb.node_id not in ctx.ampere_cp_async_paired_k_loads)
                     ):
-                        # Dynamic R=1 `paired_contraction_k` on Ampere `mma_v2` RHS without offline
+                        # Dynamic R=1 `paired_contraction_k` on Ampere/CDNA2 RHS without offline
                         # HBM repack: load into BlockedLayout, apply matching K-axis permutation
                         # (`axis=0` on `(K, N)`), then convert to `dot_b_layout_var`.
                         tmp_bl = f"_blk_pkb_{n.id}"
-                        lines.append(f"{indent}{tmp_bl}: gl.constexpr = {_ampere_blocked_layout_expr((wi.k_dim, wi.n_dim), lb.elem_bits, ctx.num_warps)}")
+                        pk_bl_expr = (
+                            _cdna_blocked_layout_expr((wi.k_dim, wi.n_dim), lb.elem_bits, ctx.num_warps)
+                            if wi.use_amd_mfma
+                            else _ampere_blocked_layout_expr((wi.k_dim, wi.n_dim), lb.elem_bits, ctx.num_warps)
+                        )
+                        lines.append(f"{indent}{tmp_bl}: gl.constexpr = {pk_bl_expr}")
                         raw_b_e = _smem_slot_load_expr(ctx, lb, s_expr, tmp_bl, need_transpose=need_t)
                         lines.append(f"{indent}_wb_raw_{n.id} = {raw_b_e}")
                         _maybe_early_release(lb.node_id)
@@ -2636,12 +2977,13 @@ def _emit_inloop_compute_body(
                         b_expr = raw_b
 
                 out_v = f"_v{n.id}"
+                mma_call = "cdna3.mfma" if wi.use_amd_mfma else "ampere.mma_v2"
                 if wi.clear_accum or wi.acc_edge is None:
                     z_v = f"_z_{n.id}"
                     lines.append(f"{indent}{z_v} = gl.zeros(({wi.m_dim}, {wi.n_dim}), dtype={_gl_dtype(wi.acc_dtype)}, layout={wi.mma_layout_var})")
-                    lines.append(f"{indent}{out_v} = ampere.mma_v2({a_expr}, {b_expr}, {z_v})")
+                    lines.append(f"{indent}{out_v} = {mma_call}({a_expr}, {b_expr}, {z_v})")
                 else:
-                    lines.append(f"{indent}{out_v} = ampere.mma_v2({a_expr}, {b_expr}, {val_of[wi.acc_edge.src_op]})")
+                    lines.append(f"{indent}{out_v} = {mma_call}({a_expr}, {b_expr}, {val_of[wi.acc_edge.src_op]})")
                 val_of[n.id] = out_v
                 continue
 
@@ -2796,6 +3138,8 @@ def _emit_scratch_allocs(ctx: _LowerContext, indent: str) -> list[str]:
         eb = ctx.graph.edges[eid].elem_bits
         if ctx.arch.supports_tma:
             sl_expr = f"gl.NVMMASharedLayout(swizzle_byte_width={br.swizzle_bytes}, element_bitwidth={eb}, rank=2, transposed=False)"
+        elif ctx.arch.mma_isa == "mfma":
+            sl_expr = _cdna_swizzled_shared_expr(None, br.shape, eb, use_gf2_128b=False)
         else:
             sl_expr = _ampere_swizzled_shared_expr(None, br.shape, eb, use_gf2_128b=False)
         lines.append(f"{indent}{br.var_name}_sl: gl.constexpr = {sl_expr}")
@@ -2841,7 +3185,9 @@ def lower_triton_to_gluon(
 
     out_desc_specs = dict(ctx.desc_specs)
     launch_num_warps = ctx.num_warps
-    if not arch.supports_tma:
+    if arch.mma_isa == "mfma":
+        src = emit_cdna2_1group_kernel(ctx, func_name)
+    elif not arch.supports_tma:
         src = emit_ampere_1group_kernel(ctx, func_name)
     elif pp.warp_specialize and pp.num_consumer_groups == 2 and ctx.inloop_loads:
         src, out_desc_specs, launch_num_warps = emit_ws_2consumer_kernel(ctx, func_name)

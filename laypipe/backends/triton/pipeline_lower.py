@@ -2257,9 +2257,476 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ---------------------------------------------------------------------------
+# 5. AMD CDNA2 (`gfx90a`, MI210/MI250) 1-Group Emitter (wave64 + `AMDMFMALayout(v=2)` + `cdna3.mfma`)
+# ---------------------------------------------------------------------------
+
+_CDNA2_GLUON_HEADER: tuple[str, ...] = (
+    "import triton.experimental.gluon as gluon",
+    "import triton.experimental.gluon.language as gl",
+    "from triton.experimental.gluon.language import amd",
+    "from triton.experimental.gluon.language.amd import cdna3",
+    "",
+)
+
+
+def _emit_cdna2_g2r_load(
+    ctx: _LowerContext,
+    lb: _LoadBufPlan,
+    dst_var: str,
+    iter_idx_expr: str | None,
+    ind: str,
+    *,
+    extra_guard: str | None = None,
+) -> list[str]:
+    from laypipe.backends.triton.lower import _subst_ivar
+
+    if iter_idx_expr is not None:
+        k_e = _k_expr(ctx, iter_idx_expr)
+        c0 = _subst_ivar(lb.phys_coords[0], ctx.loop_ivar, k_e)
+        c1 = _subst_ivar(lb.phys_coords[1], ctx.loop_ivar, k_e)
+        b_off = _subst_ivar(lb.batch_offset, ctx.loop_ivar, k_e)
+    else:
+        c0, c1, b_off = lb.phys_coords[0], lb.phys_coords[1], lb.batch_offset
+
+    base_ptr = f"({lb.param_name} + ({b_off}))" if b_off != "0" else lb.param_name
+    r_e = f"(({c0}) + _ld_r_{lb.node_id})" if c0 != "0" else f"_ld_r_{lb.node_id}"
+    c_e = f"(({c1}) + _ld_c_{lb.node_id})" if c1 != "0" else f"_ld_c_{lb.node_id}"
+    # Use 32-bit AMD hardware `cdna3.buffer_load` when no scalar `extra_guard` is needed
+    # (halves address VGPRs & emits `buffer_load_dwordx4`); fall back to `gl.load` only for scalar-guarded loads.
+    if extra_guard is None:
+        off_i32 = f"({r_e}[:, None] * _lp_s0_{lb.param_name} + {c_e}[None, :] * _lp_s1_{lb.param_name}).to(gl.int32)"
+        if lb.has_mask:
+            mask_expr = f"({r_e}[:, None] < _lp_d0_{lb.param_name}) & ({c_e}[None, :] < _lp_d1_{lb.param_name})"
+            return [f"{ind}{dst_var} = cdna3.buffer_load({base_ptr}, {off_i32}, mask={mask_expr}, other=0)"]
+        return [f"{ind}{dst_var} = cdna3.buffer_load({base_ptr}, {off_i32})"]
+
+    ptrs = f"{base_ptr} + {r_e}[:, None] * _lp_s0_{lb.param_name} + {c_e}[None, :] * _lp_s1_{lb.param_name}"
+    mask_parts: list[str] = [f"({extra_guard})"]
+    if lb.has_mask:
+        mask_parts.append(f"({r_e}[:, None] < _lp_d0_{lb.param_name}) & ({c_e}[None, :] < _lp_d1_{lb.param_name})")
+    mask_expr = " & ".join(mask_parts)
+    return [f"{ind}{dst_var} = gl.load({ptrs}, mask={mask_expr}, other=0)"]
+
+
+def _emit_cdna2_direct_b_load(
+    ctx: _LowerContext,
+    lb: _LoadBufPlan,
+    dst_var: str,
+    iter_idx_expr: str,
+    ind: str,
+    *,
+    extra_guard: str | None = None,
+) -> list[str]:
+    """Emit zero-LDS 128-bit coalesced `cdna3.buffer_load` directly from prepacked CDNA2 MFMA-B HBM layout."""
+    from laypipe.backends.triton.lower import _subst_ivar
+
+    g = lb.cdna2_g2r_b
+    assert g is not None
+    k_val = _k_expr(ctx, iter_idx_expr)
+    k_e = _subst_ivar(g.k_coord, ctx.loop_ivar, k_val)
+    off_i32 = f"(_g2r_base_{lb.node_id} + ((({k_e}) // {g.bk}) * _lp_s0_{lb.param_name}).to(gl.int32))"
+    if extra_guard is None:
+        return [f"{ind}{dst_var} = cdna3.buffer_load({lb.param_name}, {off_i32})"]
+    return [f"{ind}{dst_var} = gl.load({lb.param_name} + {off_i32}, mask=({extra_guard}), other=0)"]
+
+
+def _emit_cdna2_direct_b_unpack(lb: _LoadBufPlan, raw_var: str, dst_var: str, ind: str) -> str:
+    """Zero-instruction metadata reshape+permute+convert_layout from CDNA2 G2R Direct `DistributedLinearLayout` to `dot_b`."""
+    g = lb.cdna2_g2r_b
+    assert g is not None
+    return (
+        f"{ind}{dst_var} = gl.convert_layout("
+        f"gl.permute({raw_var}.reshape({g.n_tiles}, 4, 16, {g.k_tiles}, 4), (3, 1, 4, 0, 2)).reshape({g.bk}, {g.bn}), "
+        f"{g.dot_b_layout_var})"
+    )
+
+
+def _emit_cdna2_g2r_1d_load(
+    ctx: _LowerContext,
+    ln: Any,
+    dst_var: str,
+    iter_idx_expr: str,
+    ind: str,
+    *,
+    extra_guard: str | None = None,
+) -> list[str]:
+    from laypipe.backends.triton.lower import _subst_ivar
+
+    pname = str(ln.attrs.get("ptr_param", ln.hbm_boundary.tensor_name if ln.hbm_boundary else ln.name))
+    k_val = _k_expr(ctx, iter_idx_expr)
+    base = _subst_ivar(str(ln.attrs.get("ptr_base_expr", "0")), ctx.loop_ivar, k_val)
+    ptrs = f"{pname} + ({base}) + _ld1d_c_{ln.id}" if base != "0" else f"{pname} + _ld1d_c_{ln.id}"
+    if extra_guard:
+        return [f"{ind}{dst_var} = gl.load({ptrs}, mask=({extra_guard}), other=0)"]
+    return [f"{ind}{dst_var} = gl.load({ptrs})"]
+
+
+def emit_cdna2_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
+    """Emit AMD CDNA2 (`gfx90a`, MI210/MI250) 1-Group `@gluon.jit` kernel using wave64 `AMDMFMALayout(v=2)`
+    + `cdna3.mfma` + `cdna3.buffer_load` + zero-LDS 128-bit G2R Direct `PrepackHBM` (100% isolated from Hopper/Ampere)."""
+    from laypipe.backends.triton.lower import (
+        _cdna_blocked_layout_expr,
+        _emit_epilogue,
+        _emit_inloop_compute_body,
+        _emit_phi_inits,
+        _emit_prologue_1d,
+        _emit_scratch_allocs,
+        _gl_dtype,
+        _smem_slot_load_expr,
+    )
+
+    S = max(1, int(ctx.pipeline_plan.num_stages))
+    loads = sorted(ctx.inloop_loads.values(), key=lambda lb: lb.first_use_rank)
+    lds_loads = [lb for lb in loads if lb.cdna2_g2r_b is None]
+    g2r_loads = [lb for lb in loads if lb.cdna2_g2r_b is not None]
+    pro_loads = list(ctx.prologue_2d_loads.values())
+
+    piped_1d_loads = [
+        ln for ln in sorted(ctx.inloop_1d_loads.values(), key=lambda nd: nd.id)
+        if len(ln.shape) == 1
+        and not ln.attrs.get("is_scalar")
+        and str(ln.attrs.get("ptr_elem_stride_expr", "1")) == "1"
+        and int(ln.shape[0]) >= 64
+        and (int(ln.shape[0]) & (int(ln.shape[0]) - 1)) == 0
+        and int(ln.elem_bits) in (16, 32)
+        and ln.id in ctx.node_reg_layout
+    ]
+    has_any_lds = bool(lds_loads or piped_1d_loads)
+    has_any_piped = bool(loads or piped_1d_loads)
+
+    extra_ptr_params = [
+        f"_lp_{field}_{p}"
+        for p in ctx.pointer_params
+        for field in ("s0", "s1", "d0", "d1")
+    ]
+    all_params = list(ctx.runtime_params) + extra_ptr_params
+
+    lines: list[str] = list(_CDNA2_GLUON_HEADER)
+    lines.append("@gluon.jit")
+    lines.append(f"def {func_name}({', '.join(all_params)}):")
+    ind = "    "
+    for lname, lexpr in ctx.layout_defs:
+        lines.append(f"{ind}{lname}: gl.constexpr = {lexpr}")
+
+    pro_lines, pro_vars = _emit_prologue_1d(ctx, ind)
+    lines.extend(pro_lines)
+
+    # Deduplicated wave64 coalesced BlockedLayout & tile index vectors for LDS-staged 2D loads
+    _seen_blk: dict[str, str] = {}
+    _seen_r: dict[tuple[int, str, Any], str] = {}
+    _seen_c: dict[tuple[int, str], str] = {}
+    for lb in pro_loads + lds_loads:
+        bh, bw = int(lb.phys_shape[0]), int(lb.phys_shape[1])
+        blk_expr = _cdna_blocked_layout_expr((bh, bw), lb.elem_bits, ctx.num_warps)
+        if blk_expr in _seen_blk:
+            blk_v = _seen_blk[blk_expr]
+        else:
+            blk_v = f"_ld_blk_{lb.node_id}"
+            _seen_blk[blk_expr] = blk_v
+            lines.append(f"{ind}{blk_v}: gl.constexpr = {blk_expr}")
+
+        pk_key = ctx.ampere_cp_async_paired_k_loads.get(lb.node_id)
+        r_key = (bh, blk_v, pk_key)
+        if r_key in _seen_r:
+            lines.append(f"{ind}_ld_r_{lb.node_id} = {_seen_r[r_key]}")
+        elif pk_key is not None:
+            pk_rows, c_k = pk_key
+            k_bits = len(pk_rows)
+            blk_mask = (1 << k_bits) - 1
+            base_r_key = (bh, blk_v, None)
+            if base_r_key in _seen_r:
+                raw_r = _seen_r[base_r_key]
+            else:
+                raw_r = f"_ld_r_raw_{lb.node_id}"
+                _seen_r[base_r_key] = raw_r
+                lines.append(f"{ind}{raw_r} = gl.arange(0, {bh}, layout=gl.SliceLayout(1, {blk_v}))")
+            terms: list[str] = [f"({raw_r} & {~blk_mask})"]
+            for src_b, rmask in enumerate(pk_rows):
+                xor_bits: list[str] = []
+                for dst_b in range(k_bits):
+                    if (rmask >> dst_b) & 1:
+                        xor_bits.append(f"(({raw_r} >> {dst_b}) & 1)" if dst_b > 0 else f"({raw_r} & 1)")
+                if (c_k >> src_b) & 1:
+                    xor_bits.append("1")
+                if xor_bits:
+                    b_expr = " ^ ".join(xor_bits)
+                    terms.append(f"(({b_expr}) << {src_b})" if src_b > 0 else f"({b_expr})")
+            lines.append(f"{ind}_ld_r_{lb.node_id} = " + " | ".join(terms))
+            _seen_r[r_key] = f"_ld_r_{lb.node_id}"
+        else:
+            lines.append(f"{ind}_ld_r_{lb.node_id} = gl.arange(0, {bh}, layout=gl.SliceLayout(1, {blk_v}))")
+            _seen_r[r_key] = f"_ld_r_{lb.node_id}"
+
+        c_key = (bw, blk_v)
+        if c_key in _seen_c:
+            lines.append(f"{ind}_ld_c_{lb.node_id} = {_seen_c[c_key]}")
+        else:
+            lines.append(f"{ind}_ld_c_{lb.node_id} = gl.arange(0, {bw}, layout=gl.SliceLayout(0, {blk_v}))")
+            _seen_c[c_key] = f"_ld_c_{lb.node_id}"
+
+    # Precomputed loop-invariant 32-bit offsets for zero-LDS CDNA2 G2R Direct MFMA-B loads
+    for lb in g2r_loads:
+        g = lb.cdna2_g2r_b
+        assert g is not None
+        lines.append(f"{ind}_ld_r_{lb.node_id} = gl.arange(0, {g.rows}, layout=gl.SliceLayout(1, {g.dll_var}))")
+        lines.append(f"{ind}_ld_c_{lb.node_id} = gl.arange(0, {g.vec_elems}, layout=gl.SliceLayout(0, {g.dll_var}))")
+        lines.append(
+            f"{ind}_g2r_base_{lb.node_id} = ((({g.n_coord}) * 4 + _ld_r_{lb.node_id})[:, None] * {g.vec_elems} "
+            f"+ _ld_c_{lb.node_id}[None, :]).to(gl.int32)"
+        )
+
+    # Deduplicated 1D wave64 BlockedLayout & index vectors for pipelined in-loop 1D loads
+    _seen_1d_blk: dict[int, str] = {}
+    _seen_1d_c: dict[tuple[int, int], str] = {}
+    for ln in piped_1d_loads:
+        eb = int(ln.elem_bits)
+        vec_1d = max(1, 32 // eb)
+        n_el = int(ln.shape[0])
+        if vec_1d not in _seen_1d_blk:
+            bv = f"_ld1d_blk_{vec_1d}"
+            _seen_1d_blk[vec_1d] = bv
+            lines.append(
+                f"{ind}{bv}: gl.constexpr = gl.BlockedLayout("
+                f"size_per_thread=[{vec_1d}], threads_per_warp=[64], warps_per_cta=[{ctx.num_warps}], order=[0])"
+            )
+        bv = _seen_1d_blk[vec_1d]
+        ckey = (n_el, vec_1d)
+        if ckey in _seen_1d_c:
+            lines.append(f"{ind}_ld1d_c_{ln.id} = {_seen_1d_c[ckey]}")
+        else:
+            lines.append(f"{ind}_ld1d_c_{ln.id} = gl.arange(0, {n_el}, layout={bv})")
+            _seen_1d_c[ckey] = f"_ld1d_c_{ln.id}"
+
+    # 2D prologue loads (e.g., `Q` in FlashAttention / MLA) staged through LDS -> optional reg hoisting
+    pro2d_slots: dict[int, str] = {}
+    if pro_loads:
+        for lb in pro_loads:
+            lines.append(f"{ind}_pro_sl_{lb.node_id}: gl.constexpr = {lb.smem_layout_expr}")
+            lines.append(
+                f"{ind}_pro_smem_{lb.node_id} = gl.allocate_shared_memory("
+                f"{_gl_dtype(lb.dtype)}, [{lb.phys_shape[0]}, {lb.phys_shape[1]}], _pro_sl_{lb.node_id})"
+            )
+            lines.extend(_emit_cdna2_g2r_load(ctx, lb, f"_pro_tmp_{lb.node_id}", None, ind))
+            lines.append(f"{ind}_pro_smem_{lb.node_id}.store(_pro_tmp_{lb.node_id})")
+            pro2d_slots[lb.node_id] = f"_pro_smem_{lb.node_id}"
+        lines.append(f"{ind}gl.barrier()")
+        for lb in pro_loads:
+            if lb.node_id in ctx.ampere_hoisted_pro_a:
+                _, dot_a_var, need_t = ctx.ampere_hoisted_pro_a[lb.node_id]
+                vname = f"_pro_a_{lb.node_id}"
+                lines.append(
+                    f"{ind}{vname} = {_smem_slot_load_expr(ctx, lb, pro2d_slots[lb.node_id], dot_a_var, need_transpose=need_t)}"
+                )
+                pro_vars[lb.node_id] = vname
+
+    # In-loop LDS ring buffers ONLY for `lds_loads` (`g2r_loads` consume 0 bytes of LDS!)
+    ring_slots = 1 if S == 1 else min(S, 2)
+    for lb in lds_loads:
+        lines.append(f"{ind}_sl_{lb.node_id}: gl.constexpr = {lb.smem_layout_expr}")
+        lines.append(
+            f"{ind}_smem_{lb.node_id} = gl.allocate_shared_memory("
+            f"{_gl_dtype(lb.dtype)}, [{ring_slots}, {lb.phys_shape[0]}, {lb.phys_shape[1]}], _sl_{lb.node_id})"
+        )
+    for ln in piped_1d_loads:
+        vec_1d = max(1, 32 // int(ln.elem_bits))
+        lines.append(f"{ind}_sl1d_{ln.id}: gl.constexpr = gl.SwizzledSharedLayout(vec={vec_1d}, per_phase=1, max_phase=1, order=[0])")
+        lines.append(
+            f"{ind}_smem_1d_{ln.id} = gl.allocate_shared_memory("
+            f"{_gl_dtype(ln.dtype)}, [{ring_slots}, {int(ln.shape[0])}], _sl1d_{ln.id})"
+        )
+
+    lines.extend(_emit_scratch_allocs(ctx, ind))
+    lines.append(_emit_num_iters(ctx, ind))
+    cm_cdna = _find_causal_mask(ctx)
+    if cm_cdna is not None:
+        lines.append(_emit_causal_main_iters(ctx, cm_cdna, ind))
+
+    lines.extend(_emit_phi_inits(ctx, pro_vars, ind))
+
+    if ring_slots == 1:
+        lines.append(f"{ind}for _ki in range(_num_iters):")
+        bi = ind + "    "
+        slot_map: dict[int, str] = dict(pro2d_slots)
+        if has_any_piped:
+            if has_any_lds:
+                lines.append(f"{bi}if _ki > 0:")
+                lines.append(f"{bi}    gl.barrier()")
+            for lb in lds_loads:
+                lines.extend(_emit_cdna2_g2r_load(ctx, lb, f"_ld_v_{lb.node_id}", "_ki", bi))
+                lines.append(f"{bi}_smem_{lb.node_id}.index(0).store(_ld_v_{lb.node_id})")
+            for lb in g2r_loads:
+                lines.extend(_emit_cdna2_direct_b_load(ctx, lb, f"_g2r_raw_{lb.node_id}", "_ki", bi))
+            for ln in piped_1d_loads:
+                lines.extend(_emit_cdna2_g2r_1d_load(ctx, ln, f"_ld1d_v_{ln.id}", "_ki", bi))
+                lines.append(f"{bi}_smem_1d_{ln.id}.index(0).store(_ld1d_v_{ln.id})")
+            if has_any_lds:
+                lines.append(f"{bi}gl.barrier()")
+            for lb in g2r_loads:
+                lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_raw_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
+        for lb in lds_loads:
+            slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(0)"
+        for lb in g2r_loads:
+            slot_map[lb.node_id] = f"_g2r_{lb.node_id}"
+        for ln in piped_1d_loads:
+            slot_map[ln.id] = f"_smem_1d_{ln.id}.index(0)"
+
+        body_lines, val_of = _emit_inloop_compute_body(
+            ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
+            arrive_after_reg_load=None, is_async_wgmma=False,
+            causal_guard_var="_main_iters" if cm_cdna is not None else None,
+        )
+        lines.extend(body_lines)
+        for p in ctx.phis.values():
+            if p.back_edge is not None:
+                lines.append(f"{bi}{p.var_name} = {val_of[p.back_edge.src_op]}")
+    elif cm_cdna is None and has_any_piped:
+        # S >= 2 unmasked peeled double-buffered register prefetch:
+        # eliminates per-iteration `mask=(_has_nxt), other=0` from the hot loop and uses 32-bit `cdna3.buffer_load`!
+        lines.append(f"{ind}if _num_iters > 0:")
+        ii = ind + "    "
+        for lb in lds_loads:
+            lines.extend(_emit_cdna2_g2r_load(ctx, lb, f"_p0_{lb.node_id}", "0", ii))
+            lines.append(f"{ii}_smem_{lb.node_id}.index(0).store(_p0_{lb.node_id})")
+        for lb in g2r_loads:
+            lines.extend(_emit_cdna2_direct_b_load(ctx, lb, f"_g2r_cur_{lb.node_id}", "0", ii))
+        for ln in piped_1d_loads:
+            lines.extend(_emit_cdna2_g2r_1d_load(ctx, ln, f"_p0_1d_{ln.id}", "0", ii))
+            lines.append(f"{ii}_smem_1d_{ln.id}.index(0).store(_p0_1d_{ln.id})")
+        if has_any_lds:
+            lines.append(f"{ii}gl.barrier()")
+        lines.append(f"{ii}_cs = 0")
+        lines.append(f"{ii}_ns = 1")
+        lines.append(f"{ii}for _ki in range(_num_iters - 1):")
+        bi = ii + "    "
+        lines.append(f"{bi}_nxt = _ki + 1")
+        for lb in lds_loads:
+            lines.extend(_emit_cdna2_g2r_load(ctx, lb, f"_pf_{lb.node_id}", "_nxt", bi))
+        for lb in g2r_loads:
+            lines.extend(_emit_cdna2_direct_b_load(ctx, lb, f"_g2r_nxt_{lb.node_id}", "_nxt", bi))
+        for ln in piped_1d_loads:
+            lines.extend(_emit_cdna2_g2r_1d_load(ctx, ln, f"_pf1d_{ln.id}", "_nxt", bi))
+        for lb in g2r_loads:
+            lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
+        slot_map = dict(pro2d_slots)
+        for lb in lds_loads:
+            slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
+        for lb in g2r_loads:
+            slot_map[lb.node_id] = f"_g2r_{lb.node_id}"
+        for ln in piped_1d_loads:
+            slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
+
+        body_lines, val_of = _emit_inloop_compute_body(
+            ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
+            arrive_after_reg_load=None, is_async_wgmma=False,
+        )
+        lines.extend(body_lines)
+        for p in ctx.phis.values():
+            if p.back_edge is not None:
+                lines.append(f"{bi}{p.var_name} = {val_of[p.back_edge.src_op]}")
+        for lb in lds_loads:
+            lines.append(f"{bi}_smem_{lb.node_id}.index(_ns).store(_pf_{lb.node_id})")
+        for ln in piped_1d_loads:
+            lines.append(f"{bi}_smem_1d_{ln.id}.index(_ns).store(_pf1d_{ln.id})")
+        if has_any_lds:
+            lines.append(f"{bi}gl.barrier()")
+        for lb in g2r_loads:
+            lines.append(f"{bi}_g2r_cur_{lb.node_id} = _g2r_nxt_{lb.node_id}")
+        lines.append(f"{bi}_cs = _cs ^ 1")
+        lines.append(f"{bi}_ns = _ns ^ 1")
+
+        # Peeled final iteration (`_ki = _num_iters - 1`): compute only, zero redundant prefetch/barrier
+        lines.append(f"{ii}_ki = _num_iters - 1")
+        for lb in g2r_loads:
+            lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_tl_{lb.node_id}", ii))
+        tail_slot_map = dict(pro2d_slots)
+        for lb in lds_loads:
+            tail_slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
+        for lb in g2r_loads:
+            tail_slot_map[lb.node_id] = f"_g2r_tl_{lb.node_id}"
+        for ln in piped_1d_loads:
+            tail_slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
+        tl_lines, tl_val_of = _emit_inloop_compute_body(
+            ctx, indent=ii, pro_vars=pro_vars, slot_expr_for_load=tail_slot_map,
+            arrive_after_reg_load=None, is_async_wgmma=False, var_prefix="tl_",
+        )
+        lines.extend(tl_lines)
+        for p in ctx.phis.values():
+            if p.back_edge is not None:
+                lines.append(f"{ii}{p.var_name} = {tl_val_of[p.back_edge.src_op]}")
+    else:
+        # S >= 2 causal-masked loop (single loop to avoid duplicating FlashAttention online softmax body)
+        if has_any_piped:
+            lines.append(f"{ind}if 0 < _num_iters:")
+            for lb in lds_loads:
+                lines.extend(_emit_cdna2_g2r_load(ctx, lb, f"_p0_{lb.node_id}", "0", ind + "    "))
+                lines.append(f"{ind}    _smem_{lb.node_id}.index(0).store(_p0_{lb.node_id})")
+            for lb in g2r_loads:
+                lines.extend(_emit_cdna2_direct_b_load(ctx, lb, f"_g2r_cur_{lb.node_id}", "0", ind + "    "))
+            for ln in piped_1d_loads:
+                lines.extend(_emit_cdna2_g2r_1d_load(ctx, ln, f"_p0_1d_{ln.id}", "0", ind + "    "))
+                lines.append(f"{ind}    _smem_1d_{ln.id}.index(0).store(_p0_1d_{ln.id})")
+            if has_any_lds:
+                lines.append(f"{ind}gl.barrier()")
+        lines.append(f"{ind}_cs = 0")
+        lines.append(f"{ind}_ns = 1")
+        lines.append(f"{ind}for _ki in range(_num_iters):")
+        bi = ind + "    "
+        slot_map = dict(pro2d_slots)
+        if has_any_piped:
+            lines.append(f"{bi}_nxt = _ki + 1")
+            lines.append(f"{bi}_has_nxt = _nxt < _num_iters")
+            for lb in lds_loads:
+                lines.extend(
+                    _emit_cdna2_g2r_load(ctx, lb, f"_pf_{lb.node_id}", "_nxt", bi, extra_guard="_has_nxt")
+                )
+            for lb in g2r_loads:
+                lines.extend(
+                    _emit_cdna2_direct_b_load(ctx, lb, f"_g2r_nxt_{lb.node_id}", "_nxt", bi, extra_guard="_has_nxt")
+                )
+            for ln in piped_1d_loads:
+                lines.extend(
+                    _emit_cdna2_g2r_1d_load(ctx, ln, f"_pf1d_{ln.id}", "_nxt", bi, extra_guard="_has_nxt")
+                )
+            for lb in g2r_loads:
+                lines.append(_emit_cdna2_direct_b_unpack(lb, f"_g2r_cur_{lb.node_id}", f"_g2r_{lb.node_id}", bi))
+        for lb in lds_loads:
+            slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
+        for lb in g2r_loads:
+            slot_map[lb.node_id] = f"_g2r_{lb.node_id}"
+        for ln in piped_1d_loads:
+            slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
+
+        body_lines, val_of = _emit_inloop_compute_body(
+            ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
+            arrive_after_reg_load=None, is_async_wgmma=False,
+            causal_guard_var="_main_iters" if cm_cdna is not None else None,
+        )
+        lines.extend(body_lines)
+        for p in ctx.phis.values():
+            if p.back_edge is not None:
+                lines.append(f"{bi}{p.var_name} = {val_of[p.back_edge.src_op]}")
+        if has_any_piped:
+            for lb in lds_loads:
+                lines.append(f"{bi}_smem_{lb.node_id}.index(_ns).store(_pf_{lb.node_id})")
+            for ln in piped_1d_loads:
+                lines.append(f"{bi}_smem_1d_{ln.id}.index(_ns).store(_pf1d_{ln.id})")
+            if has_any_lds:
+                lines.append(f"{bi}gl.barrier()")
+            for lb in g2r_loads:
+                lines.append(f"{bi}_g2r_cur_{lb.node_id} = _g2r_nxt_{lb.node_id}")
+        lines.append(f"{bi}_cs = _cs ^ 1")
+        lines.append(f"{bi}_ns = _ns ^ 1")
+
+    phi_vars = {pid: p.var_name for pid, p in ctx.phis.items()}
+    lines.extend(_emit_epilogue(ctx, phi_vars, pro_vars, ind))
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
     "emit_1group_kernel",
     "emit_ampere_1group_kernel",
+    "emit_cdna2_1group_kernel",
     "emit_ws_2consumer_kernel",
     "emit_ws_consumer_kernel",
     "emit_ws_prep_offload_kernel",
