@@ -50,17 +50,21 @@ from laypipe.core.verify import verify_plan
 # 1. Exact Loop-Separated Pareto Pruning (reuses core.ir resource_key / capability_group)
 # ---------------------------------------------------------------------------
 
-def _is_ws_ready_plan(plan: Any) -> bool:
+def _is_ws_ready_plan(plan: Any, graph: Graph | None = None) -> bool:
     """Return True iff `plan` has NO 2D+ in-loop G2R load (preserves full-G2S/TMA WS-ready capability)."""
-    return not any(
-        c.loop_depth > 0
-        and c.scope == "reg"
-        and (
+    for eid, c in plan.contracts.items():
+        if c.loop_depth <= 0 or c.scope != "reg":
+            continue
+        if (
             "prepack_hbm_reg" in c.call_action
             or (("g2r" in c.call_action or "ldg" in c.call_action) and c.tile_bytes >= 1024)
-        )
-        for c in plan.contracts.values()
-    )
+        ):
+            return False
+        if graph is not None and eid in graph.edges:
+            sn = graph.nodes[graph.edges[eid].src_op]
+            if sn.kind == "load" and len(sn.shape) >= 2:
+                return False
+    return True
 
 
 def _has_opt_rewrite_or_prepack(plan: Any) -> bool:
@@ -72,14 +76,14 @@ def _has_opt_rewrite_or_prepack(plan: Any) -> bool:
     )
 
 
-def _balanced_cap(plans: list[Any], max_keep: int) -> list[Any]:
+def _balanced_cap(plans: list[Any], max_keep: int, graph: Graph | None = None) -> list[Any]:
     """Cap sorted Pareto plans without starving WS-ready algebraic/PrepackHBM plans behind G2R or local SHFL."""
     if len(plans) <= max_keep:
         return plans
     buckets = [
-        [p for p in plans if _is_ws_ready_plan(p) and _has_opt_rewrite_or_prepack(p)],
-        [p for p in plans if _is_ws_ready_plan(p) and not _has_opt_rewrite_or_prepack(p)],
-        [p for p in plans if not _is_ws_ready_plan(p)],
+        [p for p in plans if _is_ws_ready_plan(p, graph) and _has_opt_rewrite_or_prepack(p)],
+        [p for p in plans if _is_ws_ready_plan(p, graph) and not _has_opt_rewrite_or_prepack(p)],
+        [p for p in plans if not _is_ws_ready_plan(p, graph)],
     ]
     non_empty = [b for b in buckets if b]
     if len(non_empty) <= 1:
@@ -103,6 +107,7 @@ def pareto_prune_by_capability(
     plans: list[Any],
     *,
     max_keep: int = 32,
+    graph: Graph | None = None,
 ) -> list[Any]:
     """Lossless Pareto pruning inside each `capability_group` using 10D `pareto_resource_key`."""
     groups: dict[tuple, list[Any]] = {}
@@ -119,7 +124,7 @@ def pareto_prune_by_capability(
             if not any(dominates(vec_j, vec_i) for vec_j, _ in items if vec_j != vec_i):
                 kept.append(pi)
     kept.sort(key=resource_key)
-    return _balanced_cap(kept, max_keep)
+    return _balanced_cap(kept, max_keep, graph=graph)
 
 
 # ---------------------------------------------------------------------------
@@ -602,18 +607,20 @@ def compose_and_verify(
             return []
         comp_frontiers.append(pruned)
 
-    # Combine independent components (capability-balanced cap so 0-SMEM G2R never starves WS-ready G2S!)
-    per_comp_cap = max(2, int(round(max_total_plans ** (1.0 / max(1, len(comp_frontiers))))) + 1)
-    capped = [_balanced_cap(cf, per_comp_cap) for cf in comp_frontiers]
-
-    combined_bases: list[CandidatePlan] = []
-    max_raw_bases = max_total_plans * 4
-    for combo in itertools.product(*capped):
-        m = apply_rule_a_b(graph, combo)
-        if m is not None:
-            combined_bases.append(m)
-        if len(combined_bases) >= max_raw_bases:
-            break
+    # Combine independent components via incremental fold + capability-balanced Pareto pruning
+    # so lexicographic product truncation never starves All-G2S / PrepackHBM plans behind G2R
+    # plans on multi-GEMM DAGs (e.g. 3-weight Fused QKV with 10+ independent conflict components).
+    combined_bases: list[CandidatePlan] = list(comp_frontiers[0])
+    for cf in comp_frontiers[1:]:
+        nxt: list[CandidatePlan] = []
+        for p_acc in combined_bases:
+            for p_cur in cf:
+                m = apply_rule_a_b(graph, (p_acc, p_cur))
+                if m is not None:
+                    nxt.append(m)
+        if not nxt:
+            return []
+        combined_bases = pareto_prune_by_capability(nxt, max_keep=max(max_total_plans * 2, 96))
 
     combined_bases = pareto_prune_by_capability(combined_bases, max_keep=max_total_plans)
 
@@ -629,7 +636,7 @@ def compose_and_verify(
                 verified.append(lp)
 
     # Final Pareto dedup across whole-graph plans by (capability_group -> resource_key)
-    return pareto_prune_by_capability(verified, max_keep=max_total_plans)
+    return pareto_prune_by_capability(verified, max_keep=max_total_plans, graph=graph)
 
 
 def solve_graph_layouts(

@@ -1905,6 +1905,22 @@ def _emit_ampere_cp_async_issue(
     return [f"{ind}async_copy.async_copy_global_to_shared({slot_expr}, {ptrs})"]
 
 
+def _emit_ampere_cp_async_1d_issue(
+    ctx: _LowerContext,
+    ln: Any,
+    slot_expr: str,
+    iter_idx_expr: str,
+    ind: str,
+) -> list[str]:
+    from laypipe.backends.triton.lower import _subst_ivar
+
+    pname = str(ln.attrs.get("ptr_param", ln.hbm_boundary.tensor_name if ln.hbm_boundary else ln.name))
+    k_val = _k_expr(ctx, iter_idx_expr)
+    base = _subst_ivar(str(ln.attrs.get("ptr_base_expr", "0")), ctx.loop_ivar, k_val)
+    ptrs = f"{pname} + ({base}) + _ld1d_c_{ln.id}" if base != "0" else f"{pname} + _ld1d_c_{ln.id}"
+    return [f"{ind}async_copy.async_copy_global_to_shared({slot_expr}, {ptrs})"]
+
+
 def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
     """Emit Ampere SM80 1-Group `@gluon.jit` kernel using `ampere.async_copy` + `ampere.mma_v2` (zero TMA/Hopper)."""
     from laypipe.backends.triton.lower import (
@@ -1915,11 +1931,27 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         _emit_prologue_1d,
         _emit_scratch_allocs,
         _gl_dtype,
+        _smem_slot_load_expr,
     )
 
     S = max(1, int(ctx.pipeline_plan.num_stages))
     loads = sorted(ctx.inloop_loads.values(), key=lambda lb: lb.first_use_rank)
     pro_loads = list(ctx.prologue_2d_loads.values())
+
+    # Eligible contiguous in-loop 1D vector loads (e.g. SageAttention `Ks`, KV8 `Ks`/`Vs`, Mamba-2 `G_k`):
+    # pipeline them via `cp.async` into tiny SMEM ring buffers alongside 2D tiles to avoid synchronous
+    # post-MMA `ld.global` stalls and redundant cross-warp global traffic!
+    piped_1d_loads = [
+        ln for ln in sorted(ctx.inloop_1d_loads.values(), key=lambda nd: nd.id)
+        if len(ln.shape) == 1
+        and not ln.attrs.get("is_scalar")
+        and str(ln.attrs.get("ptr_elem_stride_expr", "1")) == "1"
+        and int(ln.shape[0]) >= 32
+        and (int(ln.shape[0]) & (int(ln.shape[0]) - 1)) == 0
+        and int(ln.elem_bits) in (16, 32)
+        and ln.id in ctx.node_reg_layout
+    ]
+    has_any_piped = bool(loads or piped_1d_loads)
 
     extra_ptr_params = [
         f"_lp_{field}_{p}"
@@ -1938,13 +1970,81 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
     pro_lines, pro_vars = _emit_prologue_1d(ctx, ind)
     lines.extend(pro_lines)
 
-    # Pre-declare coalesced BlockedLayout & tile index ranges for every 2D pointer load
+    # Pre-declare deduplicated coalesced BlockedLayout & tile index ranges for every 2D pointer load
+    # (avoids holding duplicate 16-reg `gl.arange` vectors live across the K-loop for K/V or W_q/W_k/W_v!).
+    _seen_blk: dict[str, str] = {}
+    _seen_r: dict[tuple[int, str, Any], str] = {}
+    _seen_c: dict[tuple[int, str], str] = {}
     for lb in pro_loads + loads:
         bh, bw = int(lb.phys_shape[0]), int(lb.phys_shape[1])
-        blk_v = f"_ld_blk_{lb.node_id}"
-        lines.append(f"{ind}{blk_v}: gl.constexpr = {_ampere_blocked_layout_expr((bh, bw), lb.elem_bits, ctx.num_warps)}")
-        lines.append(f"{ind}_ld_r_{lb.node_id} = gl.arange(0, {bh}, layout=gl.SliceLayout(1, {blk_v}))")
-        lines.append(f"{ind}_ld_c_{lb.node_id} = gl.arange(0, {bw}, layout=gl.SliceLayout(0, {blk_v}))")
+        blk_expr = _ampere_blocked_layout_expr((bh, bw), lb.elem_bits, ctx.num_warps)
+        if blk_expr in _seen_blk:
+            blk_v = _seen_blk[blk_expr]
+        else:
+            blk_v = f"_ld_blk_{lb.node_id}"
+            _seen_blk[blk_expr] = blk_v
+            lines.append(f"{ind}{blk_v}: gl.constexpr = {blk_expr}")
+
+        pk_key = ctx.ampere_cp_async_paired_k_loads.get(lb.node_id)
+        r_key = (bh, blk_v, pk_key)
+        if r_key in _seen_r:
+            lines.append(f"{ind}_ld_r_{lb.node_id} = {_seen_r[r_key]}")
+        elif pk_key is not None:
+            pk_rows, c_k = pk_key
+            k_bits = len(pk_rows)
+            blk_mask = (1 << k_bits) - 1
+            base_r_key = (bh, blk_v, None)
+            if base_r_key in _seen_r:
+                raw_r = _seen_r[base_r_key]
+            else:
+                raw_r = f"_ld_r_raw_{lb.node_id}"
+                _seen_r[base_r_key] = raw_r
+                lines.append(f"{ind}{raw_r} = gl.arange(0, {bh}, layout=gl.SliceLayout(1, {blk_v}))")
+            terms: list[str] = [f"({raw_r} & {~blk_mask})"]
+            for src_b, rmask in enumerate(pk_rows):
+                xor_bits: list[str] = []
+                for dst_b in range(k_bits):
+                    if (rmask >> dst_b) & 1:
+                        xor_bits.append(f"(({raw_r} >> {dst_b}) & 1)" if dst_b > 0 else f"({raw_r} & 1)")
+                if (c_k >> src_b) & 1:
+                    xor_bits.append("1")
+                if xor_bits:
+                    b_expr = " ^ ".join(xor_bits)
+                    terms.append(f"(({b_expr}) << {src_b})" if src_b > 0 else f"({b_expr})")
+            lines.append(f"{ind}_ld_r_{lb.node_id} = " + " | ".join(terms))
+            _seen_r[r_key] = f"_ld_r_{lb.node_id}"
+        else:
+            lines.append(f"{ind}_ld_r_{lb.node_id} = gl.arange(0, {bh}, layout=gl.SliceLayout(1, {blk_v}))")
+            _seen_r[r_key] = f"_ld_r_{lb.node_id}"
+
+        c_key = (bw, blk_v)
+        if c_key in _seen_c:
+            lines.append(f"{ind}_ld_c_{lb.node_id} = {_seen_c[c_key]}")
+        else:
+            lines.append(f"{ind}_ld_c_{lb.node_id} = gl.arange(0, {bw}, layout=gl.SliceLayout(0, {blk_v}))")
+            _seen_c[c_key] = f"_ld_c_{lb.node_id}"
+
+    # Pre-declare deduplicated 1D cp.async BlockedLayout & index vectors for pipelined in-loop 1D loads
+    _seen_1d_blk: dict[int, str] = {}
+    _seen_1d_c: dict[tuple[int, int], str] = {}
+    for ln in piped_1d_loads:
+        eb = int(ln.elem_bits)
+        vec_1d = max(1, 32 // eb)
+        n_el = int(ln.shape[0])
+        if vec_1d not in _seen_1d_blk:
+            bv = f"_ld1d_blk_{vec_1d}"
+            _seen_1d_blk[vec_1d] = bv
+            lines.append(
+                f"{ind}{bv}: gl.constexpr = gl.BlockedLayout("
+                f"size_per_thread=[{vec_1d}], threads_per_warp=[32], warps_per_cta=[{ctx.num_warps}], order=[0])"
+            )
+        bv = _seen_1d_blk[vec_1d]
+        ckey = (n_el, vec_1d)
+        if ckey in _seen_1d_c:
+            lines.append(f"{ind}_ld1d_c_{ln.id} = {_seen_1d_c[ckey]}")
+        else:
+            lines.append(f"{ind}_ld1d_c_{ln.id} = gl.arange(0, {n_el}, layout={bv})")
+            _seen_1d_c[ckey] = f"_ld1d_c_{ln.id}"
 
     # 2D prologue cp.async loads (e.g. `Q` in FlashAttention)
     pro2d_slots: dict[int, str] = {}
@@ -1960,6 +2060,14 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         lines.append(f"{ind}async_copy.commit_group()")
         lines.append(f"{ind}async_copy.wait_group(0)")
         lines.append(f"{ind}gl.barrier()")
+        for lb in pro_loads:
+            if lb.node_id in ctx.ampere_hoisted_pro_a:
+                _, dot_a_var, need_t = ctx.ampere_hoisted_pro_a[lb.node_id]
+                vname = f"_pro_a_{lb.node_id}"
+                lines.append(
+                    f"{ind}{vname} = {_smem_slot_load_expr(ctx, lb, pro2d_slots[lb.node_id], dot_a_var, need_transpose=need_t)}"
+                )
+                pro_vars[lb.node_id] = vname
 
     # Detect Ampere FIFO-Safe Early-Slot Reuse Ring:
     # For lead `L = S - 1 >= 2`, early-release loads (including ALL S2R-loaded buffers on `mma.sync`!)
@@ -1972,10 +2080,10 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
     ]
     early_reuse_ids = {lb.node_id for lb in early_reuse_loads}
     use_early_reuse = (S >= 3) and bool(early_reuse_loads)
-    has_non_early = use_early_reuse and (len(early_reuse_loads) < len(loads))
+    has_non_early = use_early_reuse and (len(early_reuse_loads) < len(loads) or bool(piped_1d_loads))
     L_lead = S - 1
 
-    # In-loop SMEM ring buffers
+    # In-loop SMEM ring buffers (2D + pipelined 1D)
     for lb in loads:
         alloc_d = L_lead if (use_early_reuse and lb.node_id in early_reuse_ids) else S
         lines.append(f"{ind}_sl_{lb.node_id}: gl.constexpr = {lb.smem_layout_expr}")
@@ -1983,21 +2091,43 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
             f"{ind}_smem_{lb.node_id} = gl.allocate_shared_memory("
             f"{_gl_dtype(lb.dtype)}, [{alloc_d}, {lb.phys_shape[0]}, {lb.phys_shape[1]}], _sl_{lb.node_id})"
         )
+    for ln in piped_1d_loads:
+        vec_1d = max(1, 32 // int(ln.elem_bits))
+        lines.append(f"{ind}_sl1d_{ln.id}: gl.constexpr = gl.SwizzledSharedLayout(vec={vec_1d}, per_phase=1, max_phase=1, order=[0])")
+        lines.append(
+            f"{ind}_smem_1d_{ln.id} = gl.allocate_shared_memory("
+            f"{_gl_dtype(ln.dtype)}, [{S}, {int(ln.shape[0])}], _sl1d_{ln.id})"
+        )
     lines.extend(_emit_scratch_allocs(ctx, ind))
     lines.append(_emit_num_iters(ctx, ind))
     cm_amp = _find_causal_mask(ctx)
     if cm_amp is not None:
         lines.append(_emit_causal_main_iters(ctx, cm_amp, ind))
 
-    # Prologue prefetch `S - 1` stages; wait for slot 0 + CTA barrier so slot 0 is visible to all warps
-    if S >= 2 and loads:
+    # Prologue prefetch:
+    # - For S == 2 (double-buffered, L = 1): prefetch iter 0, wait & barrier in prologue, then issue
+    #   `cp.async(_nxt = _ki + 1 -> _ns)` at TOP of loop so iter `k+1` overlaps 100% with iter `k` compute,
+    #   followed by a single unconditional `wait_group(0); gl.barrier()` at bottom (zero `if/else` split).
+    # - For S >= 3 (L >= 2): prefetch `S - 1` stages with unconditional `commit_group()` in prologue,
+    #   single top-of-loop `wait_group(S - 2); gl.barrier()`, and bottom-of-loop `cp.async` + unconditional
+    #   `commit_group()` (keeps `S - 2 >= 1` tiles in flight during compute with zero mid-loop LLVM hazard!).
+    if S == 2 and has_any_piped:
+        lines.append(f"{ind}if 0 < _num_iters:")
+        for lb in loads:
+            lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(0)", "0", ind + "    "))
+        for ln in piped_1d_loads:
+            lines.extend(_emit_ampere_cp_async_1d_issue(ctx, ln, f"_smem_1d_{ln.id}.index(0)", "0", ind + "    "))
+        lines.append(f"{ind}    async_copy.commit_group()")
+        lines.append(f"{ind}    async_copy.wait_group(0)")
+        lines.append(f"{ind}gl.barrier()")
+    elif S >= 3 and has_any_piped:
         lines.append(f"{ind}for _p in gl.static_range({S - 1}):")
         lines.append(f"{ind}    if _p < _num_iters:")
         for lb in loads:
             lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(_p)", "_p", ind + "        "))
+        for ln in piped_1d_loads:
+            lines.extend(_emit_ampere_cp_async_1d_issue(ctx, ln, f"_smem_1d_{ln.id}.index(_p)", "_p", ind + "        "))
         lines.append(f"{ind}    async_copy.commit_group()")
-        lines.append(f"{ind}async_copy.wait_group({S - 2})")
-        lines.append(f"{ind}gl.barrier()")
 
     lines.extend(_emit_phi_inits(ctx, pro_vars, ind))
 
@@ -2013,17 +2143,37 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
     slot_map: dict[int, str] = dict(pro2d_slots)
     arrive_map: dict[int, list[str]] = {}
     if S == 1:
-        if loads:
+        if has_any_piped:
             lines.append(f"{bi}if _ki > 0:")
             lines.append(f"{bi}    gl.barrier()")
             for lb in loads:
                 lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(0)", "_ki", bi))
+            for ln in piped_1d_loads:
+                lines.extend(_emit_ampere_cp_async_1d_issue(ctx, ln, f"_smem_1d_{ln.id}.index(0)", "_ki", bi))
             lines.append(f"{bi}async_copy.commit_group()")
             lines.append(f"{bi}async_copy.wait_group(0)")
             lines.append(f"{bi}gl.barrier()")
         for lb in loads:
             slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(0)"
+        for ln in piped_1d_loads:
+            slot_map[ln.id] = f"_smem_1d_{ln.id}.index(0)"
+    elif S == 2:
+        if has_any_piped:
+            lines.append(f"{bi}_nxt = _ki + 1")
+            lines.append(f"{bi}if _nxt < _num_iters:")
+            for lb in loads:
+                lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(_ns)", "_nxt", bi + "    "))
+            for ln in piped_1d_loads:
+                lines.extend(_emit_ampere_cp_async_1d_issue(ctx, ln, f"_smem_1d_{ln.id}.index(_ns)", "_nxt", bi + "    "))
+            lines.append(f"{bi}    async_copy.commit_group()")
+        for lb in loads:
+            slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
+        for ln in piped_1d_loads:
+            slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
     elif use_early_reuse:
+        if has_any_piped:
+            lines.append(f"{bi}async_copy.wait_group({L_lead - 1})")
+            lines.append(f"{bi}gl.barrier()")
         lines.append(f"{bi}_nxt = _ki + {L_lead}")
         for lb in loads:
             if lb.node_id in early_reuse_ids:
@@ -2035,15 +2185,16 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
                 arrive_map[lb.node_id] = pf_lines
             else:
                 slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
+        for ln in piped_1d_loads:
+            slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
     else:
-        if loads:
-            lines.append(f"{bi}_nxt = _ki + {S - 1}")
-            lines.append(f"{bi}if _nxt < _num_iters:")
-            for lb in loads:
-                lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(_ns)", "_nxt", bi + "    "))
-            lines.append(f"{bi}    async_copy.commit_group()")
+        if has_any_piped:
+            lines.append(f"{bi}async_copy.wait_group({S - 2})")
+            lines.append(f"{bi}gl.barrier()")
         for lb in loads:
             slot_map[lb.node_id] = f"_smem_{lb.node_id}.index(_cs)"
+        for ln in piped_1d_loads:
+            slot_map[ln.id] = f"_smem_1d_{ln.id}.index(_cs)"
 
     body_lines, val_of = _emit_inloop_compute_body(
         ctx, indent=bi, pro_vars=pro_vars, slot_expr_for_load=slot_map,
@@ -2056,24 +2207,32 @@ def emit_ampere_1group_kernel(ctx: _LowerContext, func_name: str) -> str:
         if p.back_edge is not None:
             lines.append(f"{bi}{p.var_name} = {val_of[p.back_edge.src_op]}")
 
-    if loads:
+    if has_any_piped and S == 2:
+        lines.append(f"{bi}async_copy.wait_group(0)")
+        lines.append(f"{bi}gl.barrier()")
+    elif has_any_piped and S >= 3:
         if use_early_reuse:
-            # Issue any remaining (non-early) loads for `_nxt = _ki + L` and commit BOTH early + non-early in 1 group!
+            # Issue any remaining (non-early + 1D) loads for `_nxt = _ki + L` and commit BOTH early + non-early in 1 group!
+            if has_non_early:
+                lines.append(f"{bi}if _nxt < _num_iters:")
+                for lb in loads:
+                    if lb.node_id not in early_reuse_ids:
+                        lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(_ns)", "_nxt", bi + "    "))
+                for ln in piped_1d_loads:
+                    lines.extend(_emit_ampere_cp_async_1d_issue(ctx, ln, f"_smem_1d_{ln.id}.index(_ns)", "_nxt", bi + "    "))
+            lines.append(f"{bi}async_copy.commit_group()")
+        else:
+            lines.append(f"{bi}_nxt = _ki + {S - 1}")
             lines.append(f"{bi}if _nxt < _num_iters:")
             for lb in loads:
-                if lb.node_id not in early_reuse_ids:
-                    lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(_ns)", "_nxt", bi + "    "))
-            lines.append(f"{bi}    async_copy.commit_group()")
-            lines.append(f"{bi}    async_copy.wait_group({L_lead - 1})")
-            lines.append(f"{bi}else:")
-            lines.append(f"{bi}    async_copy.wait_group(0)")
-        elif S >= 2:
-            lines.append(f"{bi}if _nxt < _num_iters:")
-            lines.append(f"{bi}    async_copy.wait_group({S - 2})")
-            lines.append(f"{bi}else:")
-            lines.append(f"{bi}    async_copy.wait_group(0)")
-        lines.append(f"{bi}gl.barrier()")
-    if S >= 2:
+                lines.extend(_emit_ampere_cp_async_issue(ctx, lb, f"_smem_{lb.node_id}.index(_ns)", "_nxt", bi + "    "))
+            for ln in piped_1d_loads:
+                lines.extend(_emit_ampere_cp_async_1d_issue(ctx, ln, f"_smem_1d_{ln.id}.index(_ns)", "_nxt", bi + "    "))
+            lines.append(f"{bi}async_copy.commit_group()")
+    if S == 2:
+        lines.append(f"{bi}_cs = _cs ^ 1")
+        lines.append(f"{bi}_ns = _ns ^ 1")
+    elif S >= 3:
         if (not use_early_reuse) or has_non_early:
             lines.extend([
                 f"{bi}_cs = _cs + 1",

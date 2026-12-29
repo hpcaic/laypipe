@@ -2398,6 +2398,49 @@ def _lower_node_pis(
     if not buf_pi:
         return func
 
+    # When lowering a full solved `LayoutPlan` (`layout_plan.contracts` non-empty), only rewrite
+    # logical indices of `db` when a downstream consumer explicitly cancels `P` (`mech3_smem_new_buf`
+    # bridge or pure transpose `trans_A/B` flip). Pure upward layout-propagation steps (`cast_up` /
+    # `elem_up` with `mech2_g2s_ldsm` on input and unpermuted `mma.rhs` on output) are already
+    # realized physically via `layout_map` — permuting logical indices without consumer cancellation
+    # would scramble the operand tensor!
+    bridge_unperm: dict[tuple[str, str], tuple[tuple[int, int], tuple[int, ...], int]] = {}
+    gemm_trans_cancel: set[str] = set()
+    if layout_plan.contracts:
+        from laypipe.core.f2_core import invert_f2, matvec_f2
+        from laypipe.core.ir import F2Matrix, axis_perm_view_matrix
+
+        folded = graph.attrs.get("folded_copies", ())
+        cancelled_bufs: set[str] = set()
+        for nid, (P_mat, c_off) in pending.items():
+            n = graph.nodes[nid]
+            db = n.attrs.get("dst_buffer", "")
+            if db not in buf_pi:
+                continue
+            sh = (int(n.shape[0]), int(n.shape[1]))
+            P_inv = invert_f2(F2Matrix(rows=P_mat.rows, n_cols=P_mat.n_cols))
+            if P_inv is None:
+                continue
+            c_inv = matvec_f2(P_inv, int(c_off))
+            trans_mat = axis_perm_view_matrix(sh, (1, 0))
+            is_pure_t = (trans_mat is not None and P_mat.rows == trans_mat.rows and int(c_off) == 0)
+
+            for oe in graph.out_edges(nid):
+                oc = layout_plan.contracts.get(oe.id)
+                if oc is not None and oc.call_action == "mech3_smem_new_buf":
+                    for fc in folded:
+                        if fc["src_buf"] == db and fc["dst_buf"] == oe.buffer_name:
+                            bridge_unperm[(db, oe.buffer_name)] = (sh, P_inv.rows, c_inv)
+                            cancelled_bufs.add(db)
+                if is_pure_t and oe.view_perm == (1, 0) and graph.nodes[oe.dst_op].kind in ("mma", "wgmma"):
+                    if oe.buffer_name == db and sh[0] == sh[1]:
+                        gemm_trans_cancel.add(db)
+                        cancelled_bufs.add(db)
+
+        buf_pi = {db: v for db, v in buf_pi.items() if db in cancelled_bufs}
+        if not buf_pi:
+            return func
+
     def _rw_parallel(node: Any) -> Any:
         if isinstance(node, tirx.For) and int(node.kind) == int(tirx.ForKind.PARALLEL):
             if isinstance(node.body, tirx.For) and int(node.body.kind) == int(tirx.ForKind.PARALLEL):
@@ -2428,46 +2471,9 @@ def _lower_node_pis(
 
     new_body = ir_transform(root.body, None, _rw_parallel, ["tirx.For"])
 
-    # When solving full plans (`layout_plan.contracts` non-empty), propagate the inverse permutation
-    # onto downstream consumers of `db`:
-    # 1) `T.copy(db, dst_smem)` on a `mech3_smem_new_buf` bridge -> unpermute back via `dst_smem[i, j] = db[P_inv(i, j)]`
-    # 2) Pure 2D transpose `(1, 0)` on `db` feeding `tl.gemm` with `view_perm == (1, 0)` -> flip `trans_A`/`trans_B`!
-    if layout_plan.contracts:
-        from laypipe.core.f2_core import invert_f2, matvec_f2
-        from laypipe.core.ir import F2Matrix, axis_perm_view_matrix
-
+    if bridge_unperm or gemm_trans_cancel:
         allocs = {str(b.name): b for b in root.alloc_buffers}
-        folded = graph.attrs.get("folded_copies", ())
-        # Map `db` -> `(dst_smem_name, shape, P_inv_rows, c_inv)` for Mech 3 SMEM unpermute bridges
-        bridge_unperm: dict[tuple[str, str], tuple[tuple[int, int], tuple[int, ...], int]] = {}
-        # Map `db` -> transpose flip flag when `db` directly feeds `tl.gemm` with `view_perm == (1, 0)`
-        gemm_trans_cancel: set[str] = set()
-
-        for nid, (P_mat, c_off) in pending.items():
-            n = graph.nodes[nid]
-            db = n.attrs.get("dst_buffer", "")
-            if db not in buf_pi:
-                continue
-            sh = (int(n.shape[0]), int(n.shape[1]))
-            P_inv = invert_f2(F2Matrix(rows=P_mat.rows, n_cols=P_mat.n_cols))
-            if P_inv is None:
-                continue
-            c_inv = matvec_f2(P_inv, int(c_off))
-            trans_mat = axis_perm_view_matrix(sh, (1, 0))
-            is_pure_t = (trans_mat is not None and P_mat.rows == trans_mat.rows and int(c_off) == 0)
-
-            for oe in graph.out_edges(nid):
-                oc = layout_plan.contracts.get(oe.id)
-                if oc is not None and oc.call_action == "mech3_smem_new_buf":
-                    # Check if there is a folded shell copy `db -> oe.buffer_name`
-                    for fc in folded:
-                        if fc["src_buf"] == db and fc["dst_buf"] == oe.buffer_name:
-                            bridge_unperm[(db, oe.buffer_name)] = (sh, P_inv.rows, c_inv)
-                if is_pure_t and oe.view_perm == (1, 0) and graph.nodes[oe.dst_op].kind in ("mma", "wgmma"):
-                    if oe.buffer_name == db and sh[0] == sh[1]:
-                        gemm_trans_cancel.add(db)
-
-        if bridge_unperm or gemm_trans_cancel:
+        if True:
             def _rw_consumers(node: Any) -> Any:
                 if isinstance(node, tirx.Evaluate) and isinstance(node.value, tirx.Call):
                     op = str(node.value.op.name)

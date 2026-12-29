@@ -448,10 +448,26 @@ def emit_load_mechanisms(
                 plans.append(_build_single_plan(graph, f"mech2_prepack_hbm_{sc_use}", edge, c, L_d_dst, fp_steps, extra_repacks=repack_meta))
 
     # --- Mech 3 fallback when allow_shared is required and no on-chip (0-prep) shared plan exists (e.g. FP8 transpose) ---
-    if allow_shared and not any(
-        p.contracts[edge.id].scope == "shared" and p.contracts[edge.id].prep_action is None
-        for p in plans
-    ):
+    # Also emit on non-TMA MMA arches (e.g. A100 SM80) for 8-bit N-major dynamic R=1 `mma.rhs` where
+    # hardware `ldmatrix.trans` is unavailable (so F0 bilateral SMEM transpose avoids 512x scalar `ld.shared.b8`).
+    dst_n_m3 = graph.nodes[edge.dst_op]
+    need_8b_mma_rhs_m3 = (
+        (not arch.supports_tma)
+        and dst_n_m3.kind in ("wgmma", "mma")
+        and edge.dst_port == "rhs"
+        and int(load_node.elem_bits) not in arch.ldsm_trans_bits
+        and not any(
+            p.contracts[edge.id].call_action in ("mech2_g2s_ldsm", "mech2_g2s_ldsm_trans")
+            for p in plans
+        )
+    )
+    if (
+        allow_shared
+        and not any(
+            p.contracts[edge.id].scope == "shared" and p.contracts[edge.id].prep_action is None
+            for p in plans
+        )
+    ) or need_8b_mma_rhs_m3:
         sw, bc = synthesize_swizzle(
             [_smem_read_port_phi(L_d_ld, smem_bits)], smem_bits, load_node.elem_bits,
             tma_restricted=arch.supports_tma, access_bytes=16,

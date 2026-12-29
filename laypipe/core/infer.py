@@ -275,7 +275,7 @@ def _analyze_warp_policy_topology(
                 dn = graph.nodes[oe.dst_op]
                 if dn.kind == "reduce" and dn.attrs.get("dim", dn.attrs.get("axis", 1)) == 1:
                     return True
-                if dn.kind in ("elem", "cast"):
+                if dn.kind in ("elem", "cast") or (dn.kind in ("mma", "wgmma") and oe.dst_port == "acc"):
                     stack.append(dn.id)
         return False
 
@@ -295,7 +295,7 @@ def _analyze_warp_policy_topology(
                 dn = graph.nodes[oe.dst_op]
                 if dn.kind in ("mma", "wgmma") and oe.dst_port == "lhs":
                     targets.add(dn.id)
-                elif dn.kind in ("elem", "cast"):
+                elif dn.kind in ("elem", "cast") or (dn.kind in ("mma", "wgmma") and oe.dst_port == "acc"):
                     stack.append(dn.id)
         return targets
 
@@ -325,13 +325,41 @@ def _analyze_warp_policy_topology(
                     stack.append(sn.id)
         return False
 
+    def _downstream_row_reduce_coupled_gemms(gemm_id: int) -> set[int]:
+        """Find downstream GEMMs coupled to `gemm_id` via row-wise `reduce(dim=1)` (e.g. online softmax `alpha -> acc_o`)."""
+        targets: set[int] = set()
+        stack: list[tuple[int, bool]] = [(gemm_id, False)]
+        seen: set[tuple[int, bool]] = set()
+        while stack:
+            u, passed_red = stack.pop()
+            if (u, passed_red) in seen:
+                continue
+            seen.add((u, passed_red))
+            for oe in graph.out_edges(u):
+                dn = graph.nodes[oe.dst_op]
+                if dn.kind == "reduce" and dn.attrs.get("dim", dn.attrs.get("axis", 1)) == 1:
+                    stack.append((dn.id, True))
+                elif passed_red and dn.kind in ("mma", "wgmma") and oe.dst_port in ("acc", "lhs"):
+                    targets.add(dn.id)
+                elif dn.kind in ("elem", "cast", "broadcast", "phi"):
+                    stack.append((dn.id, passed_red))
+                elif (not passed_red) and dn.kind in ("mma", "wgmma") and oe.dst_port == "acc":
+                    stack.append((dn.id, False))
+        return targets
+
     gemm_nodes = [n for n in graph.nodes.values() if n.kind in ("mma", "wgmma") and len(n.shape) == 2]
     chained_fullrow_ops: set[int] = set()
+    row_reduce_couplings: list[set[int]] = []
     for gn in gemm_nodes:
         tgts = _downstream_reg_mma_lhs_targets(gn.id)
         if tgts:
             chained_fullrow_ops.add(gn.id)
             chained_fullrow_ops.update(tgts)
+        rtgts = _downstream_row_reduce_coupled_gemms(gn.id)
+        if rtgts:
+            chained_fullrow_ops.add(gn.id)
+            chained_fullrow_ops.update(rtgts)
+            row_reduce_couplings.append({gn.id} | rtgts)
 
     fullrow_triggers = {
         gn.id for gn in gemm_nodes
@@ -342,6 +370,8 @@ def _analyze_warp_policy_topology(
     }
 
     gemm_consumers: dict[int, set[int]] = {}
+    for idx_rc, rc_set in enumerate(row_reduce_couplings):
+        gemm_consumers[-(idx_rc + 1)] = set(rc_set)
     for gn in gemm_nodes:
         stack = [gn.id]
         seen: set[int] = set()
@@ -352,8 +382,10 @@ def _analyze_warp_policy_topology(
             seen.add(u)
             for oe in graph.out_edges(u):
                 dn = graph.nodes[oe.dst_op]
-                if dn.kind in ("elem", "cast"):
+                if dn.kind in ("elem", "cast") or (dn.kind in ("mma", "wgmma") and oe.dst_port == "acc"):
                     gemm_consumers.setdefault(dn.id, set()).add(gn.id)
+                    if dn.kind in ("mma", "wgmma") and oe.dst_port == "acc":
+                        gemm_consumers[dn.id].add(dn.id)
                     stack.append(dn.id)
 
     return gemm_nodes, fullrow_triggers, fullcol_triggers, gemm_consumers
@@ -483,7 +515,14 @@ def enumerate_graph_warp_policy_candidates(
 
     out: list[dict[int, tuple[int, int, int]]] = [primary]
     seen_sigs: set[tuple] = {tuple(sorted(primary.items()))}
-    for alt_pid in (2, 0, 1):  # FullCol, Square, FullRow
+    # TileLang row-wise `T.reduce_max/sum(..., dim=1)` on A100 requires `n_warp == 1` (`FullRow`),
+    # so skip cross-warp `n_warp > 1` (`FullCol` / `Square`) on TileLang GEMMs feeding a row-reduce!
+    has_tl_row_reduce = (graph.frontend == "tilelang") and any(
+        n.kind == "reduce" and n.attrs.get("dim", n.attrs.get("axis", 1)) == 1
+        for n in graph.nodes.values()
+    )
+    alt_pids = (1,) if has_tl_row_reduce else (2, 0, 1)
+    for alt_pid in alt_pids:  # FullCol, Square, FullRow
         cand = dict(primary)
         valid = True
         for cg in conflicted_gemms:

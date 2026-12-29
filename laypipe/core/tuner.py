@@ -409,7 +409,18 @@ def stratified_shortlist(
             bkey = (tkey, "native", False, ())
         else:
             wkey = tuple(sorted(jp.layout.warp_policies.items())) if jp.layout.warp_policies else ()
-            bkey = (tkey, layout_family_tag(jp.layout, g), jp.pipeline.warp_specialize, wkey)
+            if not arch.supports_tma:
+                pro_reg = any(
+                    c.loop_depth == 0
+                    and c.scope == "reg"
+                    and eid in g.edges
+                    and g.nodes[g.edges[eid].src_op].kind == "load"
+                    and len(g.nodes[g.edges[eid].src_op].shape) == 2
+                    for eid, c in jp.layout.contracts.items()
+                )
+                bkey = (tkey, layout_family_tag(jp.layout, g), jp.pipeline.warp_specialize, wkey, pro_reg)
+            else:
+                bkey = (tkey, layout_family_tag(jp.layout, g), jp.pipeline.warp_specialize, wkey)
         sc = loop_weighted_score(g, jp, arch)
         buckets.setdefault(bkey, []).append((sc, jp))
 
@@ -668,13 +679,27 @@ def ptxas_guided_tune(
         p = jp.pipeline
         tkey = tuple(sorted(jp.tile.items()))
         wkey = tuple(sorted(jp.layout.warp_policies.items())) if jp.layout.warp_policies else ()
+        g = norm_graphs.get(tkey)
+        # On non-TMA targets (e.g. A100 SM80), separate prologue-in-reg (`Q:reg`) vs prologue-in-SMEM (`Q:shared`)
+        # so a register-spilling `Q:reg` variant never poisons `killed_min_stage` for `Q:shared`!
+        pro_reg = False
+        if (not arch.supports_tma) and (not jp.layout.native_equivalent) and g is not None:
+            pro_reg = any(
+                c.loop_depth == 0
+                and c.scope == "reg"
+                and eid in g.edges
+                and g.nodes[g.edges[eid].src_op].kind == "load"
+                and len(g.nodes[g.edges[eid].src_op].shape) >= 2
+                for eid, c in jp.layout.contracts.items()
+            )
         return (
             tkey,
-            layout_family_tag(jp.layout, norm_graphs.get(tkey)),
+            layout_family_tag(jp.layout, g),
             p.num_warps,
             p.warp_specialize,
             p.prep_mode,
             wkey,
+            pro_reg,
         )
 
     def _base_stage_key(jp: JointPlan) -> tuple:
@@ -774,8 +799,17 @@ def ptxas_guided_tune(
         if is_smem_oom or ((not jp.layout.native_equivalent) and (is_spill or is_fake_async)):
             if (not is_smem_oom) and is_spill and (not is_fake_async):
                 spilled_fallback.append((jp, art, ledger, ir_sha))
-            prev_min = killed_min_stage.get(fam, 10**9)
-            killed_min_stage[fam] = min(prev_min, jp.pipeline.num_stages)
+            # On non-TMA targets (A100 SM80), a tiny boundary spill (<= 32B) or `_lu` variant at `s=2` does not
+            # monotonically guarantee `s=3` spills (e.g. `kv8_fa_causal`: `s=2 spill=8B` vs `s=3 spill=0B`).
+            poison_higher_stages = (
+                arch.supports_tma
+                or is_smem_oom
+                or is_fake_async
+                or (ledger.spill_bytes > 32 and not jp.pipeline.per_buf_last_use_prefetch)
+            )
+            if poison_higher_stages:
+                prev_min = killed_min_stage.get(fam, 10**9)
+                killed_min_stage[fam] = min(prev_min, jp.pipeline.num_stages)
             pruned_ptxas += 1
             return
 
