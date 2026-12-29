@@ -287,6 +287,7 @@ A100_SPEC = ArchSpec(
     ldsm_trans_bits=frozenset({16}),
     smem_cap_bytes=163 * 1024,
     smem_2cta_cliff_bytes=83_456,
+    max_tolerable_spill_bytes=128,
     ws_reg_profiles=(),
     lane_bits=5,
     smem_banks=32,

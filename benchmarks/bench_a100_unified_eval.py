@@ -1216,20 +1216,241 @@ def _tr_mamba2_ssd_causal_ptr(
     tl.store(Y_ptr + pid_b * S_len * DH + offs_m[:, None] * DH + offs_dh[None, :], acc.to(tl.float16))
 
 
+def _make_w8a8_qkv_sq_pf(M: int, N: int, K: int, BM: int, BN: int, BK: int, threads: int):
+    @T.prim_func
+    def _tl_w8a8_qkv_sq_pf(
+        X: T.Tensor((M, K), "int8"),
+        Wq: T.Tensor((K, N), "int8"),
+        Wk: T.Tensor((K, N), "int8"),
+        Wv: T.Tensor((K, N), "int8"),
+        Sx: T.Tensor((M,), "float32"),
+        Sq: T.Tensor((N,), "float32"),
+        Sk: T.Tensor((N,), "float32"),
+        Sv: T.Tensor((N,), "float32"),
+        Yq: T.Tensor((M, N), "float16"),
+        Yk: T.Tensor((M, N), "float16"),
+        Yv: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=threads) as (bx, by):
+            Xs = T.alloc_shared((BM, BK), "int8")
+            Wqs = T.alloc_shared((BK, BN), "int8")
+            Wks = T.alloc_shared((BK, BN), "int8")
+            Wvs = T.alloc_shared((BK, BN), "int8")
+            Cq = T.alloc_fragment((BM, BN), "int32")
+            Ck = T.alloc_fragment((BM, BN), "int32")
+            Cv = T.alloc_fragment((BM, BN), "int32")
+            sx_r = T.alloc_fragment((BM,), "float32")
+            sq_r = T.alloc_fragment((BN,), "float32")
+            sk_r = T.alloc_fragment((BN,), "float32")
+            sv_r = T.alloc_fragment((BN,), "float32")
+            Oq = T.alloc_fragment((BM, BN), "float16")
+            Ok = T.alloc_fragment((BM, BN), "float16")
+            Ov = T.alloc_fragment((BM, BN), "float16")
+            T.clear(Cq)
+            T.clear(Ck)
+            T.clear(Cv)
+            T.copy(Sx[by * BM], sx_r)
+            T.copy(Sq[bx * BN], sq_r)
+            T.copy(Sk[bx * BN], sk_r)
+            T.copy(Sv[bx * BN], sv_r)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=2):
+                T.copy(X[by * BM, k * BK], Xs)
+                T.copy(Wq[k * BK, bx * BN], Wqs)
+                T.copy(Wk[k * BK, bx * BN], Wks)
+                T.copy(Wv[k * BK, bx * BN], Wvs)
+                T.gemm(Xs, Wqs, Cq, policy=T.GemmWarpPolicy.Square)
+                T.gemm(Xs, Wks, Ck, policy=T.GemmWarpPolicy.Square)
+                T.gemm(Xs, Wvs, Cv, policy=T.GemmWarpPolicy.Square)
+            for i, j in T.Parallel(BM, BN):
+                Oq[i, j] = T.cast(T.cast(Cq[i, j], "float32") * sx_r[i] * sq_r[j], "float16")
+                Ok[i, j] = T.cast(T.cast(Ck[i, j], "float32") * sx_r[i] * sk_r[j], "float16")
+                Ov[i, j] = T.cast(T.cast(Cv[i, j], "float32") * sx_r[i] * sv_r[j], "float16")
+            T.copy(Oq, Yq[by * BM, bx * BN])
+            T.copy(Ok, Yk[by * BM, bx * BN])
+            T.copy(Ov, Yv[by * BM, bx * BN])
+    return _tl_w8a8_qkv_sq_pf
+
+
+@triton.jit
+def _tr_w8a8_qkv_sq_ptr(
+    X_ptr, Wq_ptr, Wk_ptr, Wv_ptr, Sx_ptr, Sq_ptr, Sk_ptr, Sv_ptr,
+    Yq_ptr, Yk_ptr, Yv_ptr, M, N, K,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    pm = tl.program_id(0) * BM + tl.arange(0, BM)
+    pn = tl.program_id(1) * BN + tl.arange(0, BN)
+    sx = tl.load(Sx_ptr + pm)
+    sq = tl.load(Sq_ptr + pn)
+    sk = tl.load(Sk_ptr + pn)
+    sv = tl.load(Sv_ptr + pn)
+    cq = tl.zeros((BM, BN), dtype=tl.int32)
+    ck = tl.zeros((BM, BN), dtype=tl.int32)
+    cv = tl.zeros((BM, BN), dtype=tl.int32)
+    for k in range(0, K, BK):
+        pk = k + tl.arange(0, BK)
+        x = tl.load(X_ptr + pm[:, None] * K + pk[None, :])
+        wq = tl.load(Wq_ptr + pk[:, None] * N + pn[None, :])
+        wk = tl.load(Wk_ptr + pk[:, None] * N + pn[None, :])
+        wv = tl.load(Wv_ptr + pk[:, None] * N + pn[None, :])
+        cq = tl.dot(x, wq, acc=cq)
+        ck = tl.dot(x, wk, acc=ck)
+        cv = tl.dot(x, wv, acc=cv)
+    tl.store(Yq_ptr + pm[:, None] * N + pn[None, :], (cq.to(tl.float32) * sx[:, None] * sq[None, :]).to(tl.float16))
+    tl.store(Yk_ptr + pm[:, None] * N + pn[None, :], (ck.to(tl.float32) * sx[:, None] * sk[None, :]).to(tl.float16))
+    tl.store(Yv_ptr + pm[:, None] * N + pn[None, :], (cv.to(tl.float32) * sx[:, None] * sv[None, :]).to(tl.float16))
+
+
+def _make_w8a8_gemm_sq_pf(M: int, N: int, K: int, BM: int, BN: int, BK: int, threads: int):
+    @T.prim_func
+    def _tl_w8a8_gemm_sq_pf(
+        X: T.Tensor((M, K), "int8"),
+        W: T.Tensor((K, N), "int8"),
+        Sx: T.Tensor((M,), "float32"),
+        Sw: T.Tensor((N,), "float32"),
+        Y: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=threads) as (bx, by):
+            Xs = T.alloc_shared((BM, BK), "int8")
+            Ws = T.alloc_shared((BK, BN), "int8")
+            C = T.alloc_fragment((BM, BN), "int32")
+            sx_r = T.alloc_fragment((BM,), "float32")
+            sw_r = T.alloc_fragment((BN,), "float32")
+            Out = T.alloc_fragment((BM, BN), "float16")
+            T.clear(C)
+            T.copy(Sx[by * BM], sx_r)
+            T.copy(Sw[bx * BN], sw_r)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=2):
+                T.copy(X[by * BM, k * BK], Xs)
+                T.copy(W[k * BK, bx * BN], Ws)
+                T.gemm(Xs, Ws, C, policy=T.GemmWarpPolicy.Square)
+            for i, j in T.Parallel(BM, BN):
+                Out[i, j] = T.cast(T.cast(C[i, j], "float32") * sx_r[i] * sw_r[j], "float16")
+            T.copy(Out, Y[by * BM, bx * BN])
+    return _tl_w8a8_gemm_sq_pf
+
+
+@triton.jit
+def _tr_w8a8_gemm_sq_ptr(
+    X_ptr, W_ptr, Sx_ptr, Sw_ptr, Y_ptr, M, N, K,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    pm = tl.program_id(0) * BM + tl.arange(0, BM)
+    pn = tl.program_id(1) * BN + tl.arange(0, BN)
+    sx = tl.load(Sx_ptr + pm)
+    sw = tl.load(Sw_ptr + pn)
+    acc = tl.zeros((BM, BN), dtype=tl.int32)
+    for k in range(0, K, BK):
+        pk = k + tl.arange(0, BK)
+        x = tl.load(X_ptr + pm[:, None] * K + pk[None, :])
+        w = tl.load(W_ptr + pk[:, None] * N + pn[None, :])
+        acc = tl.dot(x, w, acc=acc)
+    tl.store(Y_ptr + pm[:, None] * N + pn[None, :], (acc.to(tl.float32) * sx[:, None] * sw[None, :]).to(tl.float16))
+
+
+def _make_qserve_w4a8_pf(M: int, N: int, K: int, G: int, BM: int, BN: int, BK: int, threads: int):
+    @T.prim_func
+    def _tl_qserve_w4a8_pf(
+        X: T.Tensor((M, K), "int8"),
+        Wq: T.Tensor((K, N), "uint4"),
+        Sg: T.Tensor((K // G, N), "int8"),
+        Sx: T.Tensor((M,), "float32"),
+        Sch: T.Tensor((N,), "float32"),
+        Y: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=threads) as (bx, by):
+            Xs = T.alloc_shared((BM, BK), "int8")
+            Wqs = T.alloc_shared((BK, BN), "uint4")
+            Wf = T.alloc_fragment((BK, BN), "int8")
+            Ws = T.alloc_shared((BK, BN), "int8")
+            C = T.alloc_fragment((BM, BN), "int32")
+            sx_r = T.alloc_fragment((BM,), "float32")
+            sch_r = T.alloc_fragment((BN,), "float32")
+            Out = T.alloc_fragment((BM, BN), "float16")
+            T.clear(C)
+            T.copy(Sx[by * BM], sx_r)
+            T.copy(Sch[bx * BN], sch_r)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=2):
+                T.copy(X[by * BM, k * BK], Xs)
+                T.copy(Wq[k * BK, bx * BN], Wqs)
+                for i, j in T.Parallel(BK, BN):
+                    Wf[i, j] = (T.cast(Wqs[i, j], "int8") - T.int8(8)) * Sg[(k * BK) // G, bx * BN + j]
+                T.copy(Wf, Ws)
+                T.gemm(Xs, Ws, C, policy=T.GemmWarpPolicy.Square)
+            for i, j in T.Parallel(BM, BN):
+                Out[i, j] = T.cast(T.cast(C[i, j], "float32") * sx_r[i] * sch_r[j], "float16")
+            T.copy(Out, Y[by * BM, bx * BN])
+    return _tl_qserve_w4a8_pf
+
+
+def _make_qserve_w4a8_sr_pf(M: int, N: int, K: int, G: int, BM: int, BN: int, BK: int, threads: int):
+    @T.prim_func
+    def _tl_qserve_w4a8_sr_pf(
+        X: T.Tensor((M, K), "int8"),
+        Wq: T.Tensor((K, N), "uint4"),
+        Sg: T.Tensor((K // G, N), "int8"),
+        Sx: T.Tensor((M,), "float32"),
+        Sch: T.Tensor((N,), "float32"),
+        Y: T.Tensor((M, N), "float16"),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=threads) as (bx, by):
+            Xs = T.alloc_shared((BM, BK), "int8")
+            Wqs = T.alloc_shared((BK, BN), "uint4")
+            Wf = T.alloc_fragment((BK, BN), "int8")
+            C = T.alloc_fragment((BM, BN), "int32")
+            sx_r = T.alloc_fragment((BM,), "float32")
+            sch_r = T.alloc_fragment((BN,), "float32")
+            Out = T.alloc_fragment((BM, BN), "float16")
+            T.clear(C)
+            T.copy(Sx[by * BM], sx_r)
+            T.copy(Sch[bx * BN], sch_r)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=2):
+                T.copy(X[by * BM, k * BK], Xs)
+                T.copy(Wq[k * BK, bx * BN], Wqs)
+                for i, j in T.Parallel(BK, BN):
+                    Wf[i, j] = (T.cast(Wqs[i, j], "int8") - T.int8(8)) * Sg[(k * BK) // G, bx * BN + j]
+                T.gemm(Xs, Wf, C, policy=T.GemmWarpPolicy.Square)
+            for i, j in T.Parallel(BM, BN):
+                Out[i, j] = T.cast(T.cast(C[i, j], "float32") * sx_r[i] * sch_r[j], "float16")
+            T.copy(Out, Y[by * BM, bx * BN])
+    return _tl_qserve_w4a8_sr_pf
+
+
+@triton.jit
+def _tr_qserve_w4a8_ptr(
+    X_ptr, Wq_ptr, Sg_ptr, Sx_ptr, Sch_ptr, Y_ptr, M, N, K,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, G: tl.constexpr,
+):
+    pm = tl.program_id(0) * BM + tl.arange(0, BM)
+    pn = tl.program_id(1) * BN + tl.arange(0, BN)
+    pnp = tl.program_id(1) * (BN // 2) + tl.arange(0, BN // 2)
+    sx = tl.load(Sx_ptr + pm)
+    sch = tl.load(Sch_ptr + pn)
+    acc = tl.zeros((BM, BN), dtype=tl.int32)
+    for k in range(0, K, BK):
+        pk = k + tl.arange(0, BK)
+        x = tl.load(X_ptr + pm[:, None] * K + pk[None, :])
+        wq = tl.load(Wq_ptr + pk[:, None] * (N // 2) + pnp[None, :])
+        w_f = tl.interleave((wq & 0x0F).to(tl.float16) - 8.0, ((wq >> 4) & 0x0F).to(tl.float16) - 8.0)
+        sg = tl.load(Sg_ptr + (k // G) * N + pn)
+        w8 = (w_f * sg[None, :]).to(tl.int8)
+        acc = tl.dot(x, w8, acc=acc)
+    tl.store(Y_ptr + pm[:, None] * N + pn[None, :], (acc.to(tl.float32) * sx[:, None] * sch[None, :]).to(tl.float16))
+
+
 CURATED_A100_WORKLOADS: tuple[str, ...] = (
-    "marlin_int8",
     "llama3_70b_ffn_int8",
     "marlin_w4_g128",
     "w8a16_swiglu_int8",
     "w4a16_swiglu",
     "w8a16_qkv",
+    "w8a8_llama3_ffn_sq",
     "w8a8_swiglu_sq",
+    "w8a8_qkv_sq",
+    "qserve_w4a8_gemm",
     "fp16_fa_causal",
-    "fp16_gqa_causal",
     "deepseek_mla_prefill_fp16",
     "kv8_fa_causal",
     "sage_attn_int8_qk",
-    "mamba2_ssd_causal",
 )
 
 
@@ -2934,6 +3155,181 @@ def main() -> None:
             ))
             _save()
         del C_m, B_m, X_m, dA_m, G_m, Y_m, decay_m, ref_m2
+        torch.cuda.empty_cache()
+
+    # 14-16. Real 624-TOPS A100 INT8 / W4A8 LLM Production Kernels (SmoothQuant QKV, SmoothQuant Llama-3 70B FFN, QServe W4A8)
+    tl_i8_sq_tiles = (
+        [{"BM": 64, "BN": 64, "BK": 64, "threads": 128}]
+        if args.smoke else
+        [
+            {"BM": 64, "BN": 128, "BK": 64, "threads": 128},
+            {"BM": 128, "BN": 64, "BK": 64, "threads": 128},
+            {"BM": 128, "BN": 128, "BK": 128, "threads": 256},
+        ]
+    )
+    tr_i8_sq_tiles = (
+        [{"BM": 64, "BN": 64, "BK": 64, "num_warps": 4}]
+        if args.smoke else
+        [
+            {"BM": 64, "BN": 128, "BK": 64, "num_warps": 4},
+            {"BM": 128, "BN": 64, "BK": 64, "num_warps": 4},
+            {"BM": 128, "BN": 128, "BK": 64, "num_warps": 8},
+        ]
+    )
+
+    if _should_run("tilelang", "w8a8_qkv_sq") or _should_run("triton", "w8a8_qkv_sq"):
+        Mq8, Nq8, Kq8 = (128, 256, 256) if args.smoke else (512, 4096, 4096)
+        Xq8 = torch.randint(-8, 8, (Mq8, Kq8), device="cuda", dtype=torch.int8)
+        Wq8 = torch.randint(-8, 8, (Kq8, Nq8), device="cuda", dtype=torch.int8)
+        Wk8 = torch.randint(-8, 8, (Kq8, Nq8), device="cuda", dtype=torch.int8)
+        Wv8 = torch.randint(-8, 8, (Kq8, Nq8), device="cuda", dtype=torch.int8)
+        Sx8 = torch.rand(Mq8, device="cuda", dtype=torch.float32) * 0.02 + 0.005
+        Sq8 = torch.rand(Nq8, device="cuda", dtype=torch.float32) * 0.02 + 0.005
+        Sk8 = torch.rand(Nq8, device="cuda", dtype=torch.float32) * 0.02 + 0.005
+        Sv8 = torch.rand(Nq8, device="cuda", dtype=torch.float32) * 0.02 + 0.005
+        Yq8 = torch.empty(Mq8, Nq8, device="cuda", dtype=torch.float16)
+        Yk8 = torch.empty(Mq8, Nq8, device="cuda", dtype=torch.float16)
+        Yv8 = torch.empty(Mq8, Nq8, device="cuda", dtype=torch.float16)
+        rq8 = ((Xq8[:128].float() @ Wq8[:, :128].float()) * Sx8[:128, None] * Sq8[None, :128]).half()
+        rk8 = ((Xq8[:128].float() @ Wk8[:, :128].float()) * Sx8[:128, None] * Sk8[None, :128]).half()
+        rv8 = ((Xq8[:128].float() @ Wv8[:, :128].float()) * Sx8[:128, None] * Sv8[None, :128]).half()
+        flops_q8 = 6.0 * Mq8 * Nq8 * Kq8
+        if _should_run("tilelang", "w8a8_qkv_sq"):
+            results.append(eval_tl_workload(
+                "w8a8_qkv_sq", "W8A8 SmoothQuant QKV", f"{Mq8}x{Nq8}x{Kq8}", flops_q8,
+                tl_i8_sq_tiles,
+                lambda tc: _make_w8a8_qkv_sq_pf(Mq8, Nq8, Kq8, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    (lambda wqp, wkp, wvp: (lambda: art.kernel(Xq8, wqp, wkp, wvp, Sx8, Sq8, Sk8, Sv8, Yq8, Yk8, Yv8)))(
+                        art.repack_fns["Wq"](Wq8) if "Wq" in art.repack_fns else Wq8,
+                        art.repack_fns["Wk"](Wk8) if "Wk" in art.repack_fns else Wk8,
+                        art.repack_fns["Wv"](Wv8) if "Wv" in art.repack_fns else Wv8,
+                    ),
+                    lambda: (Yq8[:128, :128].zero_(), Yk8[:128, :128].zero_(), Yv8[:128, :128].zero_()),
+                    lambda: max(
+                        (Yq8[:128, :128] - rq8).abs().max().item(),
+                        (Yk8[:128, :128] - rk8).abs().max().item(),
+                        (Yv8[:128, :128] - rv8).abs().max().item(),
+                    ),
+                ),
+                static_weights=("Wq", "Wk", "Wv", "Sq", "Sk", "Sv"),
+                max_stages=4, err_tol=0.05, budget=bdg, per_bucket=pb, warmup=bw, rep=br, smoke=args.smoke,
+            ))
+            _save()
+        if _should_run("triton", "w8a8_qkv_sq"):
+            results.append(eval_tr_workload(
+                "w8a8_qkv_sq", "W8A8 SmoothQuant QKV", f"{Mq8}x{Nq8}x{Kq8}", flops_q8,
+                _tr_w8a8_qkv_sq_ptr,
+                tr_i8_sq_tiles,
+                lambda tc: (
+                    (Xq8, Wq8, Wk8, Wv8, Sx8, Sq8, Sk8, Sv8, Yq8, Yk8, Yv8, Mq8, Nq8, Kq8),
+                    {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"]},
+                    (Mq8 // tc["BM"], Nq8 // tc["BN"]),
+                    lambda: (Yq8[:128, :128].zero_(), Yk8[:128, :128].zero_(), Yv8[:128, :128].zero_()),
+                    lambda: max(
+                        (Yq8[:128, :128] - rq8).abs().max().item(),
+                        (Yk8[:128, :128] - rk8).abs().max().item(),
+                        (Yv8[:128, :128] - rv8).abs().max().item(),
+                    ),
+                ),
+                static_weights=("Wq_ptr", "Wk_ptr", "Wv_ptr"),
+                max_stages=4, err_tol=0.05, budget=bdg, per_bucket=pb, warmup=bw, rep=br, smoke=args.smoke,
+            ))
+            _save()
+        del Xq8, Wq8, Wk8, Wv8, Sx8, Sq8, Sk8, Sv8, Yq8, Yk8, Yv8, rq8, rk8, rv8
+        torch.cuda.empty_cache()
+
+    if _should_run("tilelang", "w8a8_llama3_ffn_sq") or _should_run("triton", "w8a8_llama3_ffn_sq"):
+        Ml8, Nl8, Kl8 = (128, 384, 256) if args.smoke else (512, 14336, 8192)
+        Xl8 = torch.randint(-8, 8, (Ml8, Kl8), device="cuda", dtype=torch.int8)
+        Wl8 = torch.randint(-8, 8, (Kl8, Nl8), device="cuda", dtype=torch.int8)
+        Sxl8 = torch.rand(Ml8, device="cuda", dtype=torch.float32) * 0.015 + 0.005
+        Swl8 = torch.rand(Nl8, device="cuda", dtype=torch.float32) * 0.015 + 0.005
+        Yl8 = torch.empty(Ml8, Nl8, device="cuda", dtype=torch.float16)
+        refl8 = ((Xl8[:128].float() @ Wl8[:, :128].float()) * Sxl8[:128, None] * Swl8[None, :128]).half()
+        flops_l8 = 2.0 * Ml8 * Nl8 * Kl8
+        if _should_run("tilelang", "w8a8_llama3_ffn_sq"):
+            results.append(eval_tl_workload(
+                "w8a8_llama3_ffn_sq", "W8A8 Llama-3 70B FFN", f"{Ml8}x{Nl8}x{Kl8}", flops_l8,
+                tl_i8_sq_tiles,
+                lambda tc: _make_w8a8_gemm_sq_pf(Ml8, Nl8, Kl8, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    (lambda wp: (lambda: art.kernel(Xl8, wp, Sxl8, Swl8, Yl8)))(
+                        art.repack_fns["W"](Wl8) if "W" in art.repack_fns else Wl8,
+                    ),
+                    lambda: Yl8[:128, :128].zero_(),
+                    lambda: (Yl8[:128, :128] - refl8).abs().max().item(),
+                ),
+                static_weights=("W", "Sw"),
+                max_stages=4, err_tol=0.05, budget=bdg, per_bucket=pb, warmup=bw, rep=br, smoke=args.smoke,
+            ))
+            _save()
+        if _should_run("triton", "w8a8_llama3_ffn_sq"):
+            results.append(eval_tr_workload(
+                "w8a8_llama3_ffn_sq", "W8A8 Llama-3 70B FFN", f"{Ml8}x{Nl8}x{Kl8}", flops_l8,
+                _tr_w8a8_gemm_sq_ptr,
+                tr_i8_sq_tiles,
+                lambda tc: (
+                    (Xl8, Wl8, Sxl8, Swl8, Yl8, Ml8, Nl8, Kl8),
+                    {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"]},
+                    (Ml8 // tc["BM"], Nl8 // tc["BN"]),
+                    lambda: Yl8[:128, :128].zero_(),
+                    lambda: (Yl8[:128, :128] - refl8).abs().max().item(),
+                ),
+                static_weights=("W_ptr",),
+                max_stages=4, err_tol=0.05, budget=bdg, per_bucket=pb, warmup=bw, rep=br, smoke=args.smoke,
+            ))
+            _save()
+        del Xl8, Wl8, Sxl8, Swl8, Yl8, refl8
+        torch.cuda.empty_cache()
+
+    if _should_run("tilelang", "qserve_w4a8_gemm") or _should_run("triton", "qserve_w4a8_gemm"):
+        M48, N48, K48, G48 = (128, 256, 256, 128) if args.smoke else (512, 4096, 4096, 128)
+        X48 = torch.randint(-8, 8, (M48, K48), device="cuda", dtype=torch.int8)
+        Wqu48 = torch.randint(0, 16, (K48, N48), device="cuda", dtype=torch.uint8)
+        Wqp48 = _pack_subbyte_last_dim(Wqu48, 4).contiguous()
+        Sg48 = torch.randint(1, 5, (K48 // G48, N48), device="cuda", dtype=torch.int8)
+        Sx48 = torch.rand(M48, device="cuda", dtype=torch.float32) * 0.01 + 0.002
+        Sch48 = torch.rand(N48, device="cuda", dtype=torch.float32) * 0.01 + 0.002
+        Y48 = torch.empty(M48, N48, device="cuda", dtype=torch.float16)
+        Weff48 = ((Wqu48[:, :128].to(torch.int16) - 8) * Sg48[:, :128].to(torch.int16).repeat_interleave(G48, dim=0)).float()
+        ref48 = ((X48[:128].float() @ Weff48) * Sx48[:128, None] * Sch48[None, :128]).half()
+        flops_48 = 2.0 * M48 * N48 * K48
+        if _should_run("tilelang", "qserve_w4a8_gemm"):
+            results.append(eval_tl_workload(
+                "qserve_w4a8_gemm", "QServe W4A8 g=128 GEMM", f"{M48}x{N48}x{K48}", flops_48,
+                tl_i8_sq_tiles,
+                lambda tc: _make_qserve_w4a8_pf(M48, N48, K48, G48, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                lambda art: (
+                    (lambda wp: (lambda: art.kernel(X48, wp, Sg48, Sx48, Sch48, Y48)))(
+                        art.repack_fns["Wq"](Wqp48) if "Wq" in art.repack_fns else Wqp48,
+                    ),
+                    lambda: Y48[:128, :128].zero_(),
+                    lambda: (Y48[:128, :128] - ref48).abs().max().item(),
+                ),
+                static_weights=("Wq", "Sg", "Sch"),
+                make_rs_pf_fn=lambda tc: _make_qserve_w4a8_sr_pf(M48, N48, K48, G48, tc["BM"], tc["BN"], tc["BK"], tc["threads"]),
+                max_stages=4, err_tol=0.05, budget=bdg, per_bucket=pb, warmup=bw, rep=br, smoke=args.smoke,
+            ))
+            _save()
+        if _should_run("triton", "qserve_w4a8_gemm"):
+            Sg48_f16 = Sg48.to(torch.float16)
+            results.append(eval_tr_workload(
+                "qserve_w4a8_gemm", "QServe W4A8 g=128 GEMM", f"{M48}x{N48}x{K48}", flops_48,
+                _tr_qserve_w4a8_ptr,
+                tr_i8_sq_tiles,
+                lambda tc: (
+                    (X48, Wqp48, Sg48_f16, Sx48, Sch48, Y48, M48, N48, K48),
+                    {"BM": tc["BM"], "BN": tc["BN"], "BK": tc["BK"], "G": G48},
+                    (M48 // tc["BM"], N48 // tc["BN"]),
+                    lambda: Y48[:128, :128].zero_(),
+                    lambda: (Y48[:128, :128] - ref48).abs().max().item(),
+                ),
+                static_weights=("Wq_ptr",),
+                max_stages=4, err_tol=0.05, budget=bdg, per_bucket=pb, warmup=bw, rep=br, smoke=args.smoke,
+            ))
+            _save()
+        del X48, Wqu48, Wqp48, Sg48, Sx48, Sch48, Y48, Weff48, ref48
         torch.cuda.empty_cache()
 
     # Final Summary Print
