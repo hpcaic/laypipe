@@ -490,6 +490,144 @@ def solve_left_pi(L_s: Layout, L_d: Layout) -> tuple[F2Matrix, int] | None:
     return P, c
 
 
+def _is_block_diag_for_slices(P: F2Matrix, axis_slices: list[tuple[int, int]]) -> bool:
+    total = sum(nb for _, nb in axis_slices)
+    if P.n_rows != total or P.n_cols != total:
+        return False
+    for st, nb in axis_slices:
+        if nb == 0:
+            continue
+        ax_mask = ((1 << nb) - 1) << st
+        for r in range(st, st + nb):
+            if (P.rows[r] & ~ax_mask) != 0:
+                return False
+    return True
+
+
+def solve_left_pi_mod_reg(
+    L_s: Layout,
+    L_d: Layout,
+    axis_slices: list[tuple[int, int]] | None = None,
+) -> tuple[F2Matrix, int] | None:
+    """Quotient Left-Propagation modulo zero-cost intra-thread register rename `GL(V_reg)`.
+
+    Solves invertible `pi(y) = P@y ^ c` (block-diagonal on `axis_slices` when provided) such that
+    there exists an invertible intra-thread register rename `R_reg = diag(I_slot, Q_reg, I_lane, I_warp)`
+    satisfying `P @ M_d @ R_reg == M_s` and `P @ b_d ^ c == b_s`.
+
+    Fast path: if exact `solve_left_pi(L_s, L_d)` already satisfies the block-diagonal requirement,
+    returns it identically (100% invariant on aligned column orderings).
+    """
+    if (
+        L_s.repeat != L_d.repeat
+        or L_s.M.n_rows != L_d.M.n_rows
+        or L_s.M.n_cols != L_d.M.n_cols
+    ):
+        return None
+
+    exact = solve_left_pi(L_s, L_d)
+    if exact is not None and (axis_slices is None or _is_block_diag_for_slices(exact[0], axis_slices)):
+        return exact
+    if L_s.dims != L_d.dims:
+        return exact
+
+    n_rows = L_s.M.n_rows
+    slices = axis_slices if axis_slices is not None else [(0, n_rows)]
+    if sum(nb for _, nb in slices) != n_rows:
+        return exact
+
+    n_slot, n_reg, n_lane, n_warp = L_s.dims
+    total_cols = n_slot + n_reg + n_lane + n_warp
+    fixed_cols = list(range(0, n_slot)) + list(range(n_slot + n_reg, total_cols))
+    reg_cols = list(range(n_slot, n_slot + n_reg))
+
+    full_rows = [1 << r for r in range(n_rows)]
+    for st, nb in slices:
+        if nb == 0:
+            continue
+        mask = (1 << nb) - 1
+
+        # 1. Fixed hardware columns (V_slot, V_lane, V_warp) uniquely pin P_a on their span U_a
+        pivot_map: dict[int, tuple[int, int]] = {}
+        for col_i in fixed_cols:
+            ud = (L_d.M.col(col_i) >> st) & mask
+            us = (L_s.M.col(col_i) >> st) & mask
+            x, y = ud, us
+            while x:
+                p = x.bit_length() - 1
+                if p in pivot_map:
+                    px, py = pivot_map[p]
+                    x ^= px
+                    y ^= py
+                else:
+                    pivot_map[p] = (x, y)
+                    break
+            else:
+                if y != 0:
+                    return exact  # Inconsistent on hardware-fixed columns -> no block-diag P exists
+
+        src_vecs = [px for px, _ in pivot_map.values()]
+        dst_vecs = [py for _, py in pivot_map.values()]
+
+        # 2. Pair remaining V_reg basis directions modulo U_a (preferring identity v -> v first!)
+        d_ech: dict[int, int] = {}
+        s_ech: dict[int, int] = {}
+        for sv, dv in zip(src_vecs, dst_vecs):
+            if not _insert_echelon_basis(d_ech, sv) or not _insert_echelon_basis(s_ech, dv):
+                return exact
+
+        d_extra: list[int] = []
+        s_extra: list[int] = []
+        for col_i in reg_cols:
+            vd = (L_d.M.col(col_i) >> st) & mask
+            if _insert_echelon_basis(d_ech, vd):
+                d_extra.append(vd)
+            vs = (L_s.M.col(col_i) >> st) & mask
+            if _insert_echelon_basis(s_ech, vs):
+                s_extra.append(vs)
+
+        if len(d_extra) != len(s_extra):
+            return exact
+
+        # Preserve identity on unchanged V_reg bits before pairing remaining basis vectors
+        s_rem = list(s_extra)
+        d_rem: list[int] = []
+        for vd in d_extra:
+            if vd in s_rem:
+                src_vecs.append(vd)
+                dst_vecs.append(vd)
+                s_rem.remove(vd)
+            else:
+                d_rem.append(vd)
+        for vd, vs in zip(d_rem, s_rem):
+            src_vecs.append(vd)
+            dst_vecs.append(vs)
+
+        P_a = extend_to_invertible_f2(src_vecs, dst_vecs, nb)
+        if P_a is None:
+            return exact
+        for k in range(nb):
+            full_rows[st + k] = P_a.rows[k] << st
+
+    P = F2Matrix(rows=tuple(full_rows), n_cols=n_rows)
+    if invert_f2(P) is None:
+        return exact
+    c_off = L_s.b ^ matvec_f2(P, L_d.b)
+    L_d_moved = apply_left_pi(L_d, P, c_off)
+
+    # Exact bilateral algebraic verification: L_d_moved and L_s MUST differ ONLY by invertible GL(V_reg)!
+    rt_fwd = solve_right_T(L_d_moved, L_s)
+    rt_bwd = solve_right_T(L_s, L_d_moved)
+    if (
+        rt_fwd is not None
+        and rt_bwd is not None
+        and classify_right_T(rt_fwd[0], rt_fwd[1], L_d.dims) in ("identity", "zero_reg_rename")
+        and classify_right_T(rt_bwd[0], rt_bwd[1], L_d.dims) in ("identity", "zero_reg_rename")
+    ):
+        return P, c_off
+    return exact
+
+
 # ---------------------------------------------------------------------------
 # 4. Core Function 3: Law 2 Filtration Factorization `factorize_filtration`
 # ---------------------------------------------------------------------------

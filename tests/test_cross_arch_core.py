@@ -419,3 +419,64 @@ def test_tilelang_tuner_verify_guard_and_zero_rebuild_hotpath():
     assert calls["build"] == builds_after_tune
 
 
+def test_blind_spot2_conflict_aware_2d_warp_policies_and_a100_invariance():
+    """Verify Blind Spot 2:
+    1) On non-conflicting A100 graphs (Marlin W4A16, SwiGLU), `enumerate_graph_warp_policy_candidates`
+       returns `[primary]` only (100% A100 invariance — zero regressions on existing workloads!).
+    2) On a conflicting 2D-warp graph (Quantized Attention `Q @ dequant(Kq) -> row_max` on A100/MI300,
+       where `row_reduce` wants FullRow and `reg RHS dequant` wants FullCol), ALL valid competing
+       policies (`FullRow`, `FullCol`, `Square`) are surfaced as verified Pareto candidates!
+    """
+    from laypipe.core.infer import enumerate_graph_warp_policy_candidates
+    from laypipe.core.ir import HbmBoundary, LoopInfo, build_hbm_bit_strides
+
+    # 1. A100 invariance check on non-conflicting Marlin W4A16
+    ga = extract_graph(_make_marlin_pf("uint4", BM=64, BN=64, BK=64, threads=128), static_weights=("Wq_t", "S_t"), arch=A100_SPEC)
+    _, plans_a = solve_graph_layouts(ga, A100_SPEC)
+    gemm_a = [n.id for n in ga.nodes.values() if n.kind == "mma"][0]
+    sr_a = [p for p in plans_a if any(c.call_action == "mech2_prepack_hbm_shared" for c in p.contracts.values())]
+    assert sr_a and all(p.warp_policies[gemm_a] == (2, 1, 4) for p in sr_a)
+
+    # 2. Competing constraints on A100: Quantized GEMM + Row-Wise Reduce (`Q @ dequant(Kq) -> row_max`)
+    hb_k = HbmBoundary("Kq", "int8", 8, 0, build_hbm_bit_strides((64, 64), (64, 1), 8), (64, 64), "static_weight")
+    g_qa = Graph(
+        "quant_attn_a100", "test",
+        nodes={
+            0: Node(0, "load", "load_Q", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float16", elem_bits=16),
+            1: Node(1, "load", "load_Kq", loop_id=0, phase="in_loop", shape=(64, 64), dtype="int8", elem_bits=8, hbm_boundary=hb_k),
+            2: Node(2, "cast", "deq_K", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float16", elem_bits=16),
+            3: Node(3, "mma", "qk_gemm", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float32", elem_bits=32),
+            4: Node(4, "reduce", "row_max", loop_id=0, phase="in_loop", shape=(64,), dtype="float32", elem_bits=32,
+                    contraction_axes=(1,), free_axes=(0,), attrs={"axis": 1}),
+            5: Node(5, "store", "store_m", loop_id=None, phase="epilogue", shape=(64,), dtype="float32", elem_bits=32),
+        },
+        edges={
+            0: Edge(0, 0, 3, "lhs", shape=(64, 64), dtype="float16", elem_bits=16),
+            1: Edge(1, 1, 2, "in", shape=(64, 64), dtype="int8", elem_bits=8),
+            2: Edge(2, 2, 3, "rhs", shape=(64, 64), dtype="float16", elem_bits=16),
+            3: Edge(3, 3, 4, "in", shape=(64, 64), dtype="float32", elem_bits=32),
+            4: Edge(4, 4, 5, "in", shape=(64,), dtype="float32", elem_bits=32),
+        },
+        loops={0: LoopInfo(0, 1, 16, True)},
+        attrs={"num_warps": 4},
+    )
+    cands = enumerate_graph_warp_policy_candidates(g_qa, {}, A100_SPEC)
+    pol_ids = {c[3][0] for c in cands}
+    assert pol_ids == {0, 1, 2}, f"Expected competing Square/FullRow/FullCol policies, got {cands}"
+
+    _, plans_qa = solve_graph_layouts(g_qa, A100_SPEC)
+    assert plans_qa
+    reg_rhs_pols = {
+        p.warp_policies[3][0]
+        for p in plans_qa
+        if p.contracts[2].scope == "reg" and 3 in p.warp_policies
+    }
+    assert reg_rhs_pols == {0, 1, 2}, f"Expected Pareto frontier to preserve all 3 competing warp policies, got {reg_rhs_pols}"
+    for p in plans_qa:
+        ok_v, errs_v = verify_plan(g_qa, p, A100_SPEC)
+        assert ok_v, errs_v
+
+    # 3. H100 invariance: always returns `[{}]`
+    assert enumerate_graph_warp_policy_candidates(g_qa, {}, H100_SPEC) == [{}]
+
+

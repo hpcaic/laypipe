@@ -667,3 +667,141 @@ def test_stratified_shortlist_depth_first_includes_s4_before_duplicate_s3():
     gbt = {(("BK", 64), ("BM", 128), ("BN", 128)): (g, [lp])}
     sl = stratified_shortlist(gbt, [jp_s2, jp_s3_asym, jp_s3_sym, jp_s4_asym], H100_SPEC, per_bucket=3, max_total=3)
     assert [jp.tag for jp in sl] == ["s2", "s3_asym", "s4_asym"], f"Expected s2, s3_asym, s4_asym first, got {[jp.tag for jp in sl]}"
+
+
+def test_tuner_1d_scale_family_tag_non_regression_polish_and_zero_spill_occ():
+    """Verify:
+    1) 1D in-loop scale `S_t` (`mech2_g2r_direct`) never pollutes `layout_family_tag` with `g2r`;
+    2) Steady-state shortlist defers dominated same-rewrite non-Prepack siblings behind primary stages,
+       and `ptxas_guided_tune` Phase-2 baseline polish finds plain `1g_s3` / fused `ws_c_d3` when faster;
+    3) Dynamic `mode="occupancy"` strictly rejects `spill_bytes > 0` (even `8B`), and 8-warp WS does not
+       statically attach `(40, 160)` (which cannot reach 2 CTA/SM).
+    """
+    from laypipe.core.ir import CarrierContract, Edge, Graph, LoopInfo, Node
+    from laypipe.core.tuner import (
+        build_conditional_joint_pool,
+        layout_family_tag,
+        ptxas_guided_tune,
+        stratified_shortlist,
+    )
+
+    # 1. 1D scale vs 2D weight G2R discrimination
+    nodes = {
+        0: Node(0, "load", "Wq_ld", loop_id=0, phase="in_loop", shape=(64, 128), dtype="uint4", elem_bits=4),
+        1: Node(1, "load", "S_ld", loop_id=0, phase="in_loop", shape=(128,), dtype="float16", elem_bits=16),
+        2: Node(2, "load", "X_ld", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float16", elem_bits=16),
+        3: Node(3, "elem", "deq", loop_id=0, phase="in_loop", shape=(64, 128), dtype="float16", elem_bits=16),
+        4: Node(4, "wgmma", "gemm", loop_id=0, phase="in_loop", shape=(64, 128), dtype="float32", elem_bits=32),
+    }
+    edges = {
+        0: Edge(0, 0, 3, "in0", shape=(64, 128), dtype="uint4", elem_bits=4, buffer_name="Wq_s"),
+        1: Edge(1, 1, 3, "in1", shape=(128,), dtype="float16", elem_bits=16, buffer_name="S_r"),
+        2: Edge(2, 2, 4, "lhs", shape=(64, 64), dtype="float16", elem_bits=16, buffer_name="X_s"),
+        3: Edge(3, 3, 4, "rhs", shape=(64, 128), dtype="float16", elem_bits=16),
+    }
+    g = Graph("w4_g128", "test", nodes, edges, {0: LoopInfo(0, 1, 64, True, "k", 64)}, attrs={"num_warps": 4})
+    c_s_1d = CarrierContract(1, "reg", 0, 1, "in_loop", tile_bytes=256, call_action="mech2_g2r_direct")
+    c_x = CarrierContract(2, "shared", 0, 1, "in_loop", tile_bytes=8192, can_async_copy=True, call_action="default_shared")
+    c_wf = CarrierContract(3, "reg", 0, 1, "in_loop", tile_bytes=16384, call_action="default_reg")
+    c_w_sh = CarrierContract(
+        0, "shared", 0, 1, "in_loop", tile_bytes=4096, can_async_copy=True, early_release=True,
+        prep_action="prepack_Wq", call_action="mech2_prepack_hbm_shared",
+    )
+    c_w_reg = CarrierContract(
+        0, "reg", 0, 1, "in_loop", tile_bytes=4096, can_async_copy=False,
+        prep_action="prepack_Wq", call_action="mech2_prepack_hbm_reg",
+    )
+    c_w_noprep = CarrierContract(
+        0, "shared", 0, 1, "in_loop", tile_bytes=4096, can_async_copy=True, early_release=True,
+        shfl_words=16, call_action="mech2_g2s_lds_shfl_1r",
+    )
+    rw = ({"kind": "wgmma_bilinear_dual", "op_id": 4},)
+    lp_sh = LayoutPlan("dual_prep_sh", contracts={0: c_w_sh, 1: c_s_1d, 2: c_x, 3: c_wf}, rewrites=rw)
+    lp_reg = LayoutPlan("dual_prep_reg", contracts={0: c_w_reg, 1: c_s_1d, 2: c_x, 3: c_wf}, rewrites=rw)
+    lp_noprep = LayoutPlan("dual_noprep_sh", contracts={0: c_w_noprep, 1: c_s_1d, 2: c_x, 3: c_wf}, rewrites=rw)
+
+    assert layout_family_tag(lp_sh, g) == "wgmma_bilinear_dual+prepack+rs_clean"
+    assert layout_family_tag(lp_reg, g) == "wgmma_bilinear_dual+prepack+g2r"
+    assert layout_family_tag(lp_sh) == "wgmma_bilinear_dual+prepack+rs_clean"
+    assert layout_family_tag(lp_reg) == "wgmma_bilinear_dual+prepack+g2r"
+
+    # 2. Steady-state shortlist defers dominated non-Prepack sibling behind primary deepening
+    gbt = {
+        (("BK", 64), ("BM", 64), ("BN", 128)): (g, [lp_sh, lp_noprep]),
+        (("BK", 64), ("BM", 128), ("BN", 64)): (g, [lp_sh, lp_noprep]),
+    }
+    pool = build_conditional_joint_pool(gbt, H100_SPEC, max_stages=4, include_native=False, include_ws_profiles=False)
+    sl_ss = stratified_shortlist(gbt, pool, H100_SPEC, per_bucket=4, max_total=12, prefer_steady_state=True)
+    assert all(jp.layout.tag == "dual_prep_sh" for jp in sl_ss[:12]), (
+        f"Dominated non-Prepack sibling starved primary stages in steady-state: {[jp.layout.tag for jp in sl_ss[:12]]}"
+    )
+
+    # 3. Phase-2 baseline polish finds plain `1g_s3` (0.20ms) over speculative `_lu`/`_k2` (0.25ms)
+    #    AND `mode="occupancy"` strictly rejects an 8B-spill slim-down!
+    measured_occ_spills: list[int] = []
+
+    def _compile_mock(jp: JointPlan):
+        p = jp.pipeline
+        if p.warp_specialize and jp.reg_profile is not None:
+            led = PtxasLedger(regs_per_thread=96, spill_bytes=8, smem_bytes=32768, cta_per_sm=1, tma_cp_count=2, raw_ptx_sha256="occ")
+        else:
+            led = PtxasLedger(regs_per_thread=96, spill_bytes=0, smem_bytes=32768, cta_per_sm=1, tma_cp_count=2, raw_ptx_sha256="ok")
+        sha = f"{jp.tile}_{jp.layout.tag}_{p.warp_specialize}_{p.num_stages}_{p.per_buf_last_use_prefetch}_{p.k_sub_stages}_{bool(p.sync_edges)}_{jp.reg_profile}"
+        return jp, led, sha
+
+    def _bench_mock(art, jp: JointPlan):
+        p = jp.pipeline
+        if p.warp_specialize and jp.reg_profile is not None:
+            measured_occ_spills.append(1)
+        is_plain_1g_s3 = (
+            (not p.warp_specialize)
+            and p.num_stages == 3
+            and (not p.per_buf_last_use_prefetch)
+            and p.k_sub_stages == 1
+        )
+        ms = 0.20 if is_plain_1g_s3 else (0.25 if (not p.warp_specialize) else 0.28)
+        return ms, 0.0, 0.0, True
+
+    res = ptxas_guided_tune(
+        gbt, _compile_mock, _bench_mock, H100_SPEC,
+        budget=14, max_stages=4, per_bucket=5,
+        include_native=False, include_ws_profiles=True,
+    )
+    assert res.best is not None
+    assert res.best.t_call_ms == 0.20, f"Expected Phase-2 baseline polish to find plain 1g_s3 (0.20ms), got {res.best.plan.tag} ({res.best.t_call_ms}ms)"
+    assert not measured_occ_spills, "Occupancy slim-down with 8B spill MUST NOT be measured or selected!"
+
+    # 4. 8-warp WS must NOT statically pre-attach `(40, 160)` (46080 regs > 32768, cannot unlock 2 CTA/SM)
+    g8 = Graph("w4_8w", "test", nodes, edges, {0: LoopInfo(0, 1, 64, True, "k", 64)}, attrs={"num_warps": 8})
+    pool8 = build_conditional_joint_pool(
+        {(("BK", 64), ("BM", 128), ("BN", 128)): (g8, [lp_sh])},
+        H100_SPEC, max_stages=3, include_native=False, include_ws_profiles=True,
+    )
+    assert all(jp.reg_profile is None for jp in pool8), f"8-warp WS should not pre-attach static reg_profile, got {[jp.reg_profile for jp in pool8 if jp.reg_profile]}"
+
+    # 5. Spilled 2-CTA occupancy slim-down `(40, 160)` at s=2 MUST NOT poison `killed_min_stage` for
+    #    normal (`reg_profile=None`) WS stages s=3/s=4 in the same family!
+    ws_s3_measured: list[int] = []
+
+    def _compile_occ_spill_no_poison(jp: JointPlan):
+        p = jp.pipeline
+        sp = 8 if (p.warp_specialize and jp.reg_profile is not None) else 0
+        led = PtxasLedger(regs_per_thread=96, spill_bytes=sp, smem_bytes=32768, cta_per_sm=1, tma_cp_count=2, raw_ptx_sha256="ok")
+        sha = f"np_{p.warp_specialize}_{p.num_stages}_{p.per_buf_last_use_prefetch}_{p.k_sub_stages}_{bool(p.sync_edges)}_{jp.reg_profile}"
+        return jp, led, sha
+
+    def _bench_occ_no_poison(art, jp: JointPlan):
+        p = jp.pipeline
+        if p.warp_specialize and jp.reg_profile is None and p.num_stages >= 3:
+            ws_s3_measured.append(p.num_stages)
+            return 0.15, 0.0, 0.0, True
+        return 0.25, 0.0, 0.0, True
+
+    res_np = ptxas_guided_tune(
+        {(("BK", 64), ("BM", 64), ("BN", 128)): (g, [lp_sh])},
+        _compile_occ_spill_no_poison, _bench_occ_no_poison, H100_SPEC,
+        budget=10, max_stages=4, per_bucket=4,
+        include_native=False, include_ws_profiles=True,
+    )
+    assert ws_s3_measured, "Spilled occupancy slim-down poisoned killed_min_stage and killed clean WS s>=3!"
+    assert res_np.best is not None and res_np.best.t_call_ms == 0.15

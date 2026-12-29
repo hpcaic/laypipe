@@ -29,6 +29,7 @@ from laypipe.core.f2_core import (
     extract_bfly_shfl_rounds,
     factorize_filtration,
     solve_left_pi,
+    solve_left_pi_mod_reg,
     solve_right_T,
     synthesize_swizzle,
 )
@@ -46,6 +47,7 @@ from laypipe.core.ir import (
     capability_group,
     dominates,
     eye_f2,
+    pareto_resource_key,
     resource_key,
 )
 
@@ -407,7 +409,7 @@ def emit_load_mechanisms(
 
     # --- Mech 2d (PrepackHBM): offline static_weight repack (strict mutability + B_valid guard!) ---
     if hb is not None and hb.mutability == "static_weight" and not _is_zero_cost_reg_rename(L_s_ld, L_d_ld):
-        pi_hbm = solve_left_pi(L_d_ld, L_s_ld)
+        pi_hbm = solve_left_pi_mod_reg(L_d_ld, L_s_ld)
         if pi_hbm is not None and check_affine_preserves_box(pi_hbm[0], pi_hbm[1], hb.valid_shape):
             prep_tag = f"prepack_{hb.tensor_name}"
             repack_meta = ({
@@ -445,8 +447,11 @@ def emit_load_mechanisms(
                 )
                 plans.append(_build_single_plan(graph, f"mech2_prepack_hbm_{sc_use}", edge, c, L_d_dst, fp_steps, extra_repacks=repack_meta))
 
-    # --- Mech 3 fallback when allow_shared is required and no Mech 0-2 produced a shared plan (e.g. FP8 transpose) ---
-    if allow_shared and not any(p.contracts[edge.id].scope == "shared" for p in plans):
+    # --- Mech 3 fallback when allow_shared is required and no on-chip (0-prep) shared plan exists (e.g. FP8 transpose) ---
+    if allow_shared and not any(
+        p.contracts[edge.id].scope == "shared" and p.contracts[edge.id].prep_action is None
+        for p in plans
+    ):
         sw, bc = synthesize_swizzle(
             [_smem_read_port_phi(L_d_ld, smem_bits)], smem_bits, load_node.elem_bits,
             tma_restricted=arch.supports_tma, access_bytes=16,
@@ -758,7 +763,7 @@ def pareto_prune_candidates(plans: list[CandidatePlan], *, max_keep: int = 24) -
     for grp in groups.values():
         uniq_by_vec: dict[tuple, CandidatePlan] = {}
         for p in grp:
-            uniq_by_vec.setdefault(resource_key(p), p)
+            uniq_by_vec.setdefault(pareto_resource_key(p), p)
         items = list(uniq_by_vec.items())
         for vec_i, pi in items:
             if not any(dominates(vec_j, vec_i) for vec_j, _ in items if vec_j != vec_i):
@@ -854,8 +859,23 @@ def propagate_edge(
         edge = graph.edges[eid]
 
         # 1. Local absorption at `edge` (0-hop strictly covers Triton convert_layout superset!)
+        #    Guard: on a multi-consumer Load fork reached by single-edge walk (`s_sc is None`),
+        #    do NOT unilaterally emit single-edge PrepackHBM without coordinating sibling consumers
+        #    (coordinated fork-Load PrepackHBM is handled cleanly in Step 2 below!).
+        src_is_load_fork = (
+            graph.nodes[edge.src_op].kind == "load"
+            and _is_multi_consumer_fork(graph, edge.src_op)
+            and s_sc is None
+        )
         local = emit_edge_mechanisms(graph, edge, cur_Ls, cur_Ld, fp, arch, s_sc, t_sc)
-        plans.extend(p for p in local if _passes_loop_hoist_guard(p, origin_depth))
+        local_prep_for_fork: list[CandidatePlan] = []
+        for p in local:
+            if not _passes_loop_hoist_guard(p, origin_depth):
+                continue
+            if src_is_load_fork and p.repacks:
+                local_prep_for_fork.append(p)
+            else:
+                plans.append(p)
 
         scopes_ok = _edge_scopes_compatible(graph, edge, arch, s_sc, t_sc)
         if _is_zero_cost_reg_rename(cur_Ls, cur_Ld) and scopes_ok:
@@ -867,8 +887,91 @@ def propagate_edge(
                 continue
             op = graph.nodes[op_id]
 
-            # Never let a single-edge upward walk unilaterally mutate a multi-consumer fork!
+            # Coordinated upward propagation across unconflicted multi-consumer forks (Blind Spot 3.2):
+            # Never unilaterally mutate a fork; instead emit AND subgoals that jointly propagate `pi`
+            # UP through `op` (or offline-prepack a static_weight Load) AND DOWN into EVERY sibling
+            # outgoing consumer edge `sib_e != edge` (strictly checked by Rule A + verify_plan!).
             if d == "up" and _is_multi_consumer_fork(graph, op.id):
+                out_es = graph.out_edges(op.id)
+                if len(out_es) <= 4 and not any(st.mutated_node_id == op.id for st in fp):
+                    L_d_op = apply_view_backward(cur_Ld, edge.view_matrix, edge.view_perm)
+                    L_s_op = apply_view_backward(cur_Ls, edge.view_matrix, edge.view_perm)
+                    pi_op = solve_left_pi_mod_reg(L_d_op, L_s_op)
+
+                    def _make_sib_down_steps(node_pi_use: tuple[F2Matrix, int], step_tag: str) -> list[PropStep]:
+                        steps: list[PropStep] = []
+                        for sib_e in out_es:
+                            if sib_e.id == edge.id:
+                                continue
+                            sib_ls_new = apply_view_forward(L_d_op, sib_e.view_matrix, sib_e.view_perm)
+                            sib_ld = bwd.get(sib_e.id)
+                            if sib_ld is None:
+                                sib_ld = (
+                                    apply_view_forward(fwd[sib_e.id], sib_e.view_matrix, sib_e.view_perm)
+                                    if sib_e.id in fwd
+                                    else sib_ls_new
+                                )
+                            steps.append(
+                                PropStep(
+                                    edge_id=sib_e.id, L_s=sib_ls_new, L_d=sib_ld,
+                                    dirs=frozenset({"down"}), mutated_node_id=op.id,
+                                    node_pi=node_pi_use, tag=step_tag,
+                                )
+                            )
+                        return steps
+
+                    if op.kind == "load" and local_prep_for_fork and pi_op is not None:
+                        # Static-weight Load fork: coordinate HBM prepack across ALL sibling consumers!
+                        sib_down_steps = _make_sib_down_steps(pi_op, "fork_load_sibling_down")
+                        if sib_down_steps:
+                            sib_plans = _solve_and_subgoals(
+                                graph, sib_down_steps, fp, op.id, fwd, bwd, arch,
+                                max_depth, origin_depth,
+                            )
+                            for p_prep in local_prep_for_fork[:4]:
+                                prep_c = p_prep.contracts[edge.id]
+                                prep_act = prep_c.prep_action
+                                for p_sib in sib_plans[:6]:
+                                    # Tag EVERY sibling load-edge contract with matching `prep_action`
+                                    # (including siblings whose conflict was pushed further downstream!)
+                                    # so Rule A verifies all consumers consistently read prepacked HBM.
+                                    adj_contracts = dict(p_sib.contracts)
+                                    for se in out_es:
+                                        if se.id == edge.id:
+                                            continue
+                                        if se.id in adj_contracts:
+                                            sc_c = adj_contracts[se.id]
+                                            if sc_c.prep_action is None:
+                                                adj_contracts[se.id] = replace(sc_c, prep_action=prep_act)
+                                        else:
+                                            adj_contracts[se.id] = replace(
+                                                prep_c,
+                                                edge_id=se.id,
+                                                extra_smem_bytes=0,
+                                                last_use_op=se.dst_op,
+                                            )
+                                    p_sib_adj = replace(p_sib, contracts=adj_contracts)
+                                    merged = merge_subplans([p_prep, p_sib_adj], "fork_prep")
+                                    if merged is not None and _passes_loop_hoist_guard(merged, origin_depth):
+                                        plans.append(merged)
+
+                    elif op.kind in ("elem", "cast", "phi", "wgmma", "mma", "reduce") and scopes_ok:
+                        _, fork_or_branches = apply_axis_equivariance(
+                            graph, op, edge, "up", cur_Ls, cur_Ld, fwd, bwd, arch
+                        )
+                        for up_steps in fork_or_branches:
+                            op_pi_use = next(
+                                (st.node_pi for st in up_steps if st.mutated_node_id == op.id),
+                                pi_op if pi_op is not None else (eye_f2(L_d_op.M.n_rows), 0),
+                            )
+                            sib_down_steps = _make_sib_down_steps(op_pi_use, "fork_sibling_down")
+                            if sib_down_steps:
+                                plans.extend(
+                                    _solve_and_subgoals(
+                                        graph, up_steps + sib_down_steps, fp, op.id, fwd, bwd, arch,
+                                        max_depth, origin_depth,
+                                    )
+                                )
                 continue
 
             # HBM boundaries already emitted by emit_edge_mechanisms above (stop walking past Load/Store)

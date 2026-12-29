@@ -856,18 +856,53 @@ def resource_key(plan: Any) -> tuple[int, ...]:
     )
 
 
+def est_inloop_reg_words(plan: Any) -> int:
+    """Coarse live in-loop per-thread 32-bit register pressure estimate (bucketed to 8 regs).
+
+    Prevents high-register-pressure plans from Pareto-dominating spill-avoiding lower-register
+    plans inside the same capability group before `ptxas`-First verification runs.
+    """
+    mut = getattr(plan, "mutated_layouts", {}) or {}
+    total_regs = 0
+    for eid, c in plan.contracts.items():
+        if c.loop_depth <= 0:
+            continue
+        if c.scope == "reg":
+            lay = mut.get(eid)
+            if lay is not None:
+                rep_mul = 1
+                for r in lay.repeat:
+                    rep_mul *= max(1, int(r))
+                total_regs += max(1, (1 << int(lay.dims[1])) * rep_mul)
+            else:
+                total_regs += max(1, (c.tile_bytes + 511) // 512)
+        if c.shfl_words > 0:
+            total_regs += max(1, min(32, c.shfl_words // 2))
+    return (total_regs + 7) // 8
+
+
+def pareto_resource_key(plan: Any) -> tuple[int, ...]:
+    """10D Pareto dominance key: exact 9D `resource_key` + coarse live in-loop register pressure."""
+    return resource_key(plan) + (est_inloop_reg_words(plan),)
+
+
 def capability_group(plan: Any) -> tuple:
     """Capability partition key preserving pipeline-relevant degrees of freedom."""
-    return tuple(sorted(
+    edge_caps = tuple(sorted(
         (
             eid,
             c.scope,
             c.can_async_copy if c.loop_depth > 0 else False,
             c.early_release if c.loop_depth > 0 else False,
             c.prep_action is not None,
+            c.is_m_independent_bridge if c.loop_depth > 0 else False,
         )
         for eid, c in plan.contracts.items()
     ))
+    wpols = getattr(plan, "warp_policies", None)
+    if wpols:
+        return (edge_caps, tuple(sorted(wpols.items())))
+    return edge_caps
 
 
 def dominates(a: tuple[int, ...], b: tuple[int, ...]) -> bool:

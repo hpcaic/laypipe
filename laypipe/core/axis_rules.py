@@ -22,7 +22,7 @@ from laypipe.core.f2_core import (
     matvec_f2,
     rank_f2,
     slice_cols_f2,
-    solve_left_pi,
+    solve_left_pi_mod_reg,
     solve_right_T,
 )
 from laypipe.core.infer import (
@@ -266,7 +266,10 @@ def apply_axis_equivariance(
                 ])
             return mech0, or_branches
         # Unseeded input edge (e.g., synthetic broadcast test): check pure dropped-axis Mech 0 absorption
-        pi_b = solve_left_pi(L_d, L_s)
+        pi_b = solve_left_pi_mod_reg(
+            L_d, L_s,
+            axis_slices=axis_bit_slices(_effective_edge_shape(edge) if edge is not None else op.shape),
+        )
         if pi_b is not None:
             conj_b = conjugate_pi_across_view(
                 pi_b[0], pi_b[1], edge.view_matrix if edge is not None else None, forward=False
@@ -278,19 +281,24 @@ def apply_axis_equivariance(
                                       reason="broadcast_dropped_axis_absorb", mutated_layout=L_d))
         return mech0, or_branches
 
-    # Compute exact left affine map pi in the active port's coordinate space:
-    # - direction == "down": change op's input from L_d -> L_s => pi_dn(L_d) == L_s
-    # - direction == "up":   change op's output from L_s -> L_d => pi_up(L_s) == L_d
+    # Compute exact left affine map pi in the active port's coordinate space (modulo zero-cost GL(V_reg)
+    # so arbitrary intra-thread register column orderings never block block-diagonal axis equivariance!):
+    # - direction == "down": change op's input from L_d -> L_s => pi_dn(L_d) == L_s (mod GL(V_reg))
+    # - direction == "up":   change op's output from L_s -> L_d => pi_up(L_s) == L_d (mod GL(V_reg))
+    needs_blk_diag = op.kind in ("wgmma", "mma", "reduce", "broadcast")
     if direction == "down":
-        pi = solve_left_pi(L_s, L_d)
+        port_shape = _effective_edge_shape(edge) if edge is not None else op.shape
+        ax_sl = axis_bit_slices(port_shape) if needs_blk_diag else None
+        pi = solve_left_pi_mod_reg(L_s, L_d, axis_slices=ax_sl)
         if pi is None:
             return mech0, or_branches
         P_port, c_port = pi
-        port_shape = _effective_edge_shape(edge) if edge is not None else op.shape
         if op.kind not in ("elem", "cast", "phi") and not _check_repeat_guard(P_port, c_port, L_d, port_shape):
             return mech0, or_branches
     else:
-        pi_raw = solve_left_pi(L_d, L_s)
+        eff_sh = _effective_edge_shape(edge) if edge is not None else op.shape
+        ax_sl = axis_bit_slices(eff_sh) if needs_blk_diag else None
+        pi_raw = solve_left_pi_mod_reg(L_d, L_s, axis_slices=ax_sl)
         if pi_raw is None:
             return mech0, or_branches
         # Pull pi backward across edge.view_matrix into op's own output coordinate space!

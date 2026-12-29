@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from laypipe.core.ir import (
     ArchSpec,
+    CarrierContract,
     Graph,
     H100_SPEC,
     JointPlan,
@@ -63,20 +64,36 @@ class TuneResult:
     stats: dict[str, Any] = field(default_factory=dict)
 
 
-def layout_family_tag(layout: LayoutPlan) -> str:
+def layout_family_tag(layout: LayoutPlan, graph: Graph | None = None) -> str:
     """Compact structural family label preserving distinct diagonal basins (dual / paired / prepack / RS / SS / G2R)."""
     if layout.native_equivalent:
         return "native"
     rws = sorted({rw.get("kind", "") for rw in layout.rewrites if rw.get("kind")})
     has_prep = any(c.prep_action is not None for c in layout.contracts.values())
-    has_inloop_g2r = any(
-        c.loop_depth > 0 and c.scope == "reg" and ("g2r" in c.call_action or "ldg" in c.call_action or "prepack_hbm_reg" in c.call_action)
-        for c in layout.contracts.values()
-    )
+
+    def _is_2d_inloop_g2r(eid: int, c: CarrierContract) -> bool:
+        if c.loop_depth <= 0 or c.scope != "reg":
+            return False
+        if not ("g2r" in c.call_action or "ldg" in c.call_action or "prepack_hbm_reg" in c.call_action):
+            return False
+        if graph is not None and eid in graph.edges:
+            src_n = graph.nodes[graph.edges[eid].src_op]
+            return len(src_n.shape) >= 2
+        return ("prepack_hbm_reg" in c.call_action) or (c.tile_bytes >= 1024)
+
+    has_inloop_g2r = any(_is_2d_inloop_g2r(eid, c) for eid, c in layout.contracts.items())
     has_inloop_shared_bridge = any(
         c.loop_depth > 0
         and c.scope == "shared"
         and (c.bar_ops > 0 or "r2s" in c.call_action or "smem_" in c.call_action)
+        for c in layout.contracts.values()
+    )
+    has_prod_trans_bridge = any(
+        c.loop_depth > 0 and c.is_m_independent_bridge
+        for c in layout.contracts.values()
+    )
+    has_dual_r2s_ss = any(
+        c.loop_depth > 0 and c.call_action == "dual_r2s_wgmma_ss"
         for c in layout.contracts.values()
     )
     parts = rws if rws else ["base"]
@@ -84,11 +101,31 @@ def layout_family_tag(layout: LayoutPlan) -> str:
         parts.append("prepack")
     if has_inloop_g2r:
         parts.append("g2r")
+    elif has_prod_trans_bridge:
+        parts.append("pt_br")
     elif has_inloop_shared_bridge:
         parts.append("smem_br")
     else:
         parts.append("rs_clean")
+    if has_dual_r2s_ss:
+        parts.append("ss_lhs")
     return "+".join(parts)
+
+
+def _is_base_pipeline(jp: JointPlan) -> bool:
+    """Return True iff `jp` is a clean non-speculative baseline pipeline (`1g_s{d}` or fused-barrier `ws_c_d{d}`)."""
+    p = jp.pipeline
+    return (
+        p.num_consumer_groups == 1
+        and (not p.ping_pong)
+        and p.k_sub_stages == 1
+        and (not p.async_wgmma_overlap)
+        and (not p.cross_iter_compute_overlap)
+        and (not p.per_buf_last_use_prefetch)
+        and (not p.sync_edges)
+        and p.prep_mode == "consumer"
+        and jp.reg_profile is None
+    )
 
 
 def pipeline_mode_tag(pipe: PipelinePlan) -> str:
@@ -220,6 +257,7 @@ def loop_weighted_score(
         if c.loop_depth > 0 and c.prep_action is not None
     )
     layout_tiebreak = 0.01 * min(4, in_trans_ops) - 0.002 * min(8, in_prep_ops)
+    in_g2r_cost = (64.0 * t_est) if (sg.has_inloop_g2r and (arch.supports_tma or arch.supports_ldmatrix)) else 0.0
     in_cost = t_est * (
         in_shfl * 2.0
         + in_bar * 256.0
@@ -227,7 +265,7 @@ def loop_weighted_score(
         + in_scalar_lds * 512.0
         + in_sec * 0.5
         + in_smem / 4096.0
-    )
+    ) + in_g2r_cost
     out_cost = out_shfl * 2.0 + out_bar * 256.0 + out_sec * 0.5 + out_smem / 4096.0
     return (
         1 if plan.layout.native_equivalent else 0,
@@ -326,7 +364,12 @@ def build_conditional_joint_pool(
             for pipe in pipes:
                 profiles: list[tuple[int, int] | None] = [None]
                 if include_ws_profiles and pipe.warp_specialize and pipe.sync_edges and arch.ws_reg_profiles and pipe.prep_mode != "producer_transpose":
-                    profiles.append(arch.ws_reg_profiles[1] if len(arch.ws_reg_profiles) > 1 else arch.ws_reg_profiles[0])
+                    cand_rp = arch.ws_reg_profiles[1] if len(arch.ws_reg_profiles) > 1 else arch.ws_reg_profiles[0]
+                    # Only pre-attach a static tightened reg_profile when it can physically unlock 2 CTA/SM
+                    # (`<= reg_file_per_sm // 2`); 8-warp+ WS is register-bound to 1 CTA/SM and relies on
+                    # dynamic `ptxas`-feedback `mode="rescue"` instead of needless consumer-register squeezing.
+                    if (4 * arch.warp_size * cand_rp[0] + pipe.num_warps * arch.warp_size * cand_rp[1]) <= (arch.reg_file_per_sm // 2):
+                        profiles.append(cand_rp)
                 for rp in profiles:
                     mode_tag = pipeline_mode_tag(pipe)
                     if rp is not None:
@@ -351,6 +394,7 @@ def stratified_shortlist(
     *,
     per_bucket: int = 3,
     max_total: int = 32,
+    prefer_steady_state: bool = True,
 ) -> list[JointPlan]:
     """Stratify by `(tile, layout_family, warp_specialize)` in tile-interleaved analytical score order
     so every primary diagonal basin (`RS`/`SS`, `Dual`/`Paired`/`Prepack`, `1-Group`/`WS`/`2-Consumer`/`Sub-K`)
@@ -362,9 +406,10 @@ def stratified_shortlist(
         tkey = tuple(sorted(jp.tile.items()))
         g = norm_graphs[tkey]
         if jp.layout.native_equivalent:
-            bkey = (tkey, "native", False)
+            bkey = (tkey, "native", False, ())
         else:
-            bkey = (tkey, layout_family_tag(jp.layout), jp.pipeline.warp_specialize)
+            wkey = tuple(sorted(jp.layout.warp_policies.items())) if jp.layout.warp_policies else ()
+            bkey = (tkey, layout_family_tag(jp.layout, g), jp.pipeline.warp_specialize, wkey)
         sc = loop_weighted_score(g, jp, arch)
         buckets.setdefault(bkey, []).append((sc, jp))
 
@@ -372,9 +417,9 @@ def stratified_shortlist(
     for bkey, raw_items in buckets.items():
         items = sorted(raw_items, key=lambda x: x[0])
         best_sc = items[0][0]
-        # Tier 1 inside bucket: 1 best-scoring candidate per distinct `(ws, prep_mode, num_stages, reg_profile)`
-        # so s=2, s=3, AND s=4 ALWAYS make the shortlist; ALSO guarantee the baseline (`k_sub=1, 1-Cons, no_aw`)
-        # at the best stage isn't evicted by a speculative micro-optimization (strict non-regression!),
+        # Tier 1 inside bucket: 1 best-scoring candidate per distinct `(ws, prep_mode, num_stages)`
+        # so s=2, s=3, AND s=4 ALWAYS make the shortlist; ALSO guarantee the clean baseline (`_is_base_pipeline`:
+        # plain `1g_s{d}` or fused-barrier `ws_c_d{d}`) isn't evicted by speculative micro-optimizations,
         # and Tier 2 adds complementary structural pipeline variants (2-Consumer / Ping-Pong / Sub-K / Async / Knapsack).
         chosen_depth: list[JointPlan] = []
         chosen_base: list[JointPlan] = []
@@ -390,14 +435,7 @@ def stratified_shortlist(
                 p.prep_mode,
                 p.num_stages,
             )
-            is_base_pipe = (
-                p.num_consumer_groups == 1
-                and (not p.ping_pong)
-                and p.k_sub_stages == 1
-                and (not p.async_wgmma_overlap)
-                and (not p.per_buf_last_use_prefetch)
-                and jp.reg_profile is None
-            )
+            is_base_pipe = _is_base_pipeline(jp)
             psig = (
                 p.warp_specialize,
                 p.prep_mode,
@@ -405,6 +443,7 @@ def stratified_shortlist(
                 p.ping_pong,
                 p.k_sub_stages,
                 p.async_wgmma_overlap,
+                p.cross_iter_compute_overlap,
                 p.per_buf_last_use_prefetch,
                 p.num_stages,
                 tuple(sorted(p.versions.items())),
@@ -429,43 +468,69 @@ def stratified_shortlist(
                 chosen_variant.append(jp)
             else:
                 deferred.append(jp)
-        chosen = chosen_depth + chosen_base[:2] + chosen_variant + deferred
+        chosen = chosen_depth + chosen_base[:3] + chosen_variant + deferred
         bucket_entries[bkey] = (best_sc, chosen[:per_bucket])
 
     tile_keys = sorted({bk[0] for bk in bucket_entries})
-    lp_by_tile: list[list[list[JointPlan]]] = []
+    lead_by_tile: list[list[list[JointPlan]]] = []
+    distinct_tail_by_tile: list[list[list[JointPlan]]] = []
+    dominated_tail_by_tile: list[list[list[JointPlan]]] = []
     native_buckets: list[list[JointPlan]] = []
+
+    def _strip_prepack(fam_tag: str) -> str:
+        return "+".join(tok for tok in fam_tag.split("+") if tok != "prepack")
+
     for tkey in tile_keys:
         t_lp = [
-            (sc, bk[2], cands)
+            (sc, bk[1], bk[2], cands)
             for bk, (sc, cands) in bucket_entries.items()
             if bk[0] == tkey and bk[1] != "native"
         ]
         t_lp.sort(key=lambda x: x[0])
         lead: list[list[JointPlan]] = []
-        rest: list[list[JointPlan]] = []
+        lead_prepack_bases: set[tuple[bool, str]] = set()
+        dist_tail: list[list[JointPlan]] = []
+        dom_tail: list[list[JointPlan]] = []
         seen_ws: set[bool] = set()
-        for _sc, ws_flag, cands in t_lp:
+        for _sc, fam_tag, ws_flag, cands in t_lp:
             if ws_flag not in seen_ws:
                 seen_ws.add(ws_flag)
                 lead.append(cands)
+                if "prepack" in fam_tag.split("+"):
+                    lead_prepack_bases.add((ws_flag, _strip_prepack(fam_tag)))
             else:
-                rest.append(cands)
-        lp_by_tile.append(lead + rest)
-        nat = bucket_entries.get((tkey, "native", False))
+                # In steady-state tuning (`reuse_R is None`), a non-Prepack sibling with the exact same
+                # rewrite & scope as an already-selected `+prepack` primary bucket is strictly dominated
+                # on in-loop cost; defer it behind primary deepening instead of starving primary stages!
+                is_dom_non_prepack = (
+                    prefer_steady_state
+                    and ("prepack" not in fam_tag.split("+"))
+                    and ((ws_flag, _strip_prepack(fam_tag)) in lead_prepack_bases)
+                )
+                if is_dom_non_prepack:
+                    dom_tail.append(cands)
+                else:
+                    dist_tail.append(cands)
+        lead_by_tile.append(lead)
+        distinct_tail_by_tile.append(dist_tail)
+        dominated_tail_by_tile.append(dom_tail)
+        nat = bucket_entries.get((tkey, "native", False, ()))
         if nat is not None:
             native_buckets.append(nat[1])
 
-    ordered_lp: list[list[JointPlan]] = []
-    max_len = max((len(lst) for lst in lp_by_tile), default=0)
-    for idx in range(max_len):
-        for lst in lp_by_tile:
-            if idx < len(lst):
-                ordered_lp.append(lst[idx])
+    def _interleave(groups: list[list[list[JointPlan]]]) -> list[list[JointPlan]]:
+        out: list[list[JointPlan]] = []
+        mlen = max((len(lst) for lst in groups), default=0)
+        for idx in range(mlen):
+            for lst in groups:
+                if idx < len(lst):
+                    out.append(lst[idx])
+        return out
 
-    primary_n = min(len(ordered_lp), max(4, 2 * len(tile_keys)))
-    primary = ordered_lp[:primary_n]
-    tail_lp = ordered_lp[primary_n:]
+    primary = _interleave(lead_by_tile)
+    distinct_tail = _interleave(distinct_tail_by_tile)
+    dominated_tail = _interleave(dominated_tail_by_tile)
+    primary_n = max(4, len(primary))
 
     shortlist: list[JointPlan] = []
 
@@ -478,20 +543,22 @@ def stratified_shortlist(
                         return True
         return False
 
-    if _emit(primary, range(min(2, per_bucket))):
+    if _emit(primary, range(min(1, per_bucket))):
         return shortlist
     if _emit(native_buckets, range(min(1, per_bucket))):
         return shortlist
-    # Sample rank-0 of distinct secondary Pareto layout families (e.g., Dual vs Mech3) before rank-2 deepening
-    if _emit(tail_lp[:primary_n], range(min(1, per_bucket))):
+    if per_bucket > 1 and _emit(primary, range(1, min(3, per_bucket))):
         return shortlist
-    if per_bucket > 2 and _emit(primary, range(2, min(3, per_bucket))):
+    # Sample rank-0 of genuinely distinct secondary Pareto layout families (e.g., Dual vs Mech3)
+    if _emit(distinct_tail[:primary_n], range(min(1, per_bucket))):
         return shortlist
-    if _emit(tail_lp[primary_n:], range(min(1, per_bucket))):
+    if _emit(distinct_tail[primary_n:], range(min(1, per_bucket))):
         return shortlist
     if _emit(primary, range(min(3, per_bucket), per_bucket)):
         return shortlist
-    _emit(native_buckets + tail_lp, range(min(1, per_bucket), per_bucket))
+    if _emit(native_buckets + distinct_tail, range(min(1, per_bucket), per_bucket)):
+        return shortlist
+    _emit(dominated_tail, range(per_bucket))
     return shortlist
 
 
@@ -579,9 +646,12 @@ def ptxas_guided_tune(
         graph_by_tile, pool, arch,
         per_bucket=per_bucket,
         max_total=max(budget * 3, 24),
+        prefer_steady_state=(reuse_R is None),
     )
 
+    norm_graphs = {tuple(sorted(k)): v[0] for k, v in graph_by_tile.items()}
     seen_ir: set[str] = set()
+    attempted_base_keys: set[tuple] = set()
     killed_min_stage: dict[tuple, int] = {}
     measured: list[TuneRecord] = []
     spilled_fallback: list[tuple[JointPlan, Any, PtxasLedger, str]] = []
@@ -590,17 +660,29 @@ def ptxas_guided_tune(
     deduped = 0
     compile_fails = 0
     reg_refinements = 0
+    baseline_polish = 0
     tried_reg_refines: set[tuple] = set()
     compile_wall_s = 0.0
 
     def _family_key(jp: JointPlan) -> tuple:
         p = jp.pipeline
+        tkey = tuple(sorted(jp.tile.items()))
+        wkey = tuple(sorted(jp.layout.warp_policies.items())) if jp.layout.warp_policies else ()
         return (
-            tuple(sorted(jp.tile.items())),
-            layout_family_tag(jp.layout),
+            tkey,
+            layout_family_tag(jp.layout, norm_graphs.get(tkey)),
             p.num_warps,
             p.warp_specialize,
             p.prep_mode,
+            wkey,
+        )
+
+    def _base_stage_key(jp: JointPlan) -> tuple:
+        return (
+            tuple(sorted(jp.tile.items())),
+            jp.layout.tag,
+            jp.pipeline.warp_specialize,
+            jp.pipeline.num_stages,
         )
 
     def _try_measure(jp: JointPlan, art: Any, ledger: PtxasLedger, ir_sha: str) -> TuneRecord | None:
@@ -632,7 +714,20 @@ def ptxas_guided_tune(
         seen_ir.add(ir_sha)
 
         fam = _family_key(jp)
+        if _is_base_pipeline(jp):
+            attempted_base_keys.add(_base_stage_key(jp))
         # ptxas-First real hardware-cliff gate BEFORE GPU timing!
+        is_occ_slim = (
+            jp.reg_profile is not None
+            and jp.pipeline.warp_specialize
+            and (4 * arch.warp_size * jp.reg_profile[0] + jp.pipeline.num_warps * arch.warp_size * jp.reg_profile[1])
+            <= (arch.reg_file_per_sm // 2)
+        )
+        if is_occ_slim and ledger.spill_bytes > 0:
+            # Reject spilled 2-CTA occupancy slim-down WITHOUT poisoning `killed_min_stage[fam]`
+            # for un-slimmed (`reg_profile=None`) WS stages in the same family!
+            pruned_ptxas += 1
+            return
         is_spill = ledger.spill_bytes > arch.max_tolerable_spill_bytes
         is_smem_oom = ledger.smem_bytes > arch.smem_cap_bytes
         is_fake_async = (
@@ -709,7 +804,7 @@ def ptxas_guided_tune(
                     art_o, led_o, sha_o = pay_o
                     if (
                         sha_o not in seen_ir
-                        and led_o.spill_bytes <= arch.max_tolerable_spill_bytes
+                        and led_o.spill_bytes == 0
                         and led_o.smem_bytes <= arch.smem_cap_bytes
                     ):
                         seen_ir.add(sha_o)
@@ -718,30 +813,45 @@ def ptxas_guided_tune(
                 else:
                     compile_fails += 1
 
-    if n_workers <= 1:
-        for jp in shortlist:
-            if len(measured) >= budget:
-                break
-            fam = _family_key(jp)
-            if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
-                pruned_ptxas += 1
-                killed_skipped.append(jp)
-                continue
-            t0 = time.perf_counter()
-            ok_c, pay_c = _safe_compile(jp)
-            compile_wall_s += time.perf_counter() - t0
-            _consume_compiled(jp, ok_c, pay_c)
-    else:
-        cursor = 0
-        n_short = len(shortlist)
+    cursor = 0
+    n_short = len(shortlist)
+
+    def _eval_candidates(
+        cands: list[JointPlan],
+        limit: int,
+        *,
+        start_idx: int = 0,
+        track_polish: bool = False,
+    ) -> int:
+        nonlocal pruned_ptxas, compile_wall_s, baseline_polish
+        idx = start_idx
+        n_c = len(cands)
+        if n_workers <= 1:
+            while idx < n_c and len(measured) < limit:
+                jp = cands[idx]
+                idx += 1
+                fam = _family_key(jp)
+                if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
+                    pruned_ptxas += 1
+                    killed_skipped.append(jp)
+                    continue
+                before_m = len(measured)
+                t0 = time.perf_counter()
+                ok_c, pay_c = _safe_compile(jp)
+                compile_wall_s += time.perf_counter() - t0
+                _consume_compiled(jp, ok_c, pay_c)
+                if track_polish and len(measured) > before_m:
+                    baseline_polish += len(measured) - before_m
+            return idx
+
         with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="lp-comp") as executor:
-            while cursor < n_short and len(measured) < budget:
-                rem_budget = max(1, budget - len(measured))
+            while idx < n_c and len(measured) < limit:
+                rem_budget = max(1, limit - len(measured))
                 wave_cap = min(n_workers, rem_budget)
                 wave: list[JointPlan] = []
-                while cursor < n_short and len(wave) < wave_cap:
-                    jp = shortlist[cursor]
-                    cursor += 1
+                while idx < n_c and len(wave) < wave_cap:
+                    jp = cands[idx]
+                    idx += 1
                     fam = _family_key(jp)
                     if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
                         pruned_ptxas += 1
@@ -755,14 +865,86 @@ def ptxas_guided_tune(
                 wave_results = [f.result() for f in futs]
                 compile_wall_s += time.perf_counter() - t0
                 for jp, (ok_c, pay_c) in zip(wave, wave_results):
-                    if len(measured) >= budget:
+                    if len(measured) >= limit:
                         break
                     fam = _family_key(jp)
                     if jp.pipeline.num_stages >= killed_min_stage.get(fam, 10**9):
                         pruned_ptxas += 1
                         killed_skipped.append(jp)
                         continue
+                    before_m = len(measured)
                     _consume_compiled(jp, ok_c, pay_c)
+                    if track_polish and len(measured) > before_m:
+                        baseline_polish += len(measured) - before_m
+        return idx
+
+    # Phase 1: Stratified exploration across all (tile, primary_layout, {1G, WS}) basins
+    polish_reserve = min(4, budget // 6) if budget >= 12 else 0
+    cursor = _eval_candidates(shortlist, max(1, budget - polish_reserve), start_idx=cursor)
+
+    # Phase 2: Empirical Top-2 Basin Non-Regression Polish (strictly inside `budget`) —
+    # Verify unmeasured clean baselines (`1g_s{d}` / fused-barrier `ws_c_d{d}`) on the Top-2
+    # empirically fastest `(tile, layout, ws)` basins so speculative micro-opts never regress!
+    if polish_reserve > 0 and measured and len(measured) < budget:
+        best_by_basin: dict[tuple, TuneRecord] = {}
+        for rec in measured:
+            if rec.plan.layout.native_equivalent:
+                continue
+            bkey = (
+                tuple(sorted(rec.plan.tile.items())),
+                rec.plan.layout.tag,
+                rec.plan.pipeline.warp_specialize,
+            )
+            prev = best_by_basin.get(bkey)
+            rec_key = (amortized_latency(rec, reuse_R), -rec.plan.pipeline.num_stages)
+            prev_key = (amortized_latency(prev, reuse_R), -prev.plan.pipeline.num_stages) if prev is not None else None
+            if prev_key is None or rec_key < prev_key:
+                best_by_basin[bkey] = rec
+        top_basins = sorted(best_by_basin.items(), key=lambda kv: amortized_latency(kv[1], reuse_R))[:2]
+
+        base_pool_by_key: dict[tuple, JointPlan] = {}
+        for jp in pool:
+            if (not jp.layout.native_equivalent) and _is_base_pipeline(jp):
+                base_pool_by_key.setdefault(_base_stage_key(jp), jp)
+
+        per_basin_cands: list[list[JointPlan]] = []
+        for (tkey_b, lp_tag_b, ws_b), best_rec in top_basins:
+            best_s = best_rec.plan.pipeline.num_stages
+            stage_order: list[int] = []
+            for st in (best_s, 3, 4, 2):
+                if 2 <= st <= max_stages and st not in stage_order:
+                    stage_order.append(st)
+            bcands: list[JointPlan] = []
+            for st in stage_order:
+                bsk = (tkey_b, lp_tag_b, ws_b, st)
+                if bsk in attempted_base_keys:
+                    continue
+                cand = base_pool_by_key.get(bsk)
+                if cand is not None:
+                    fam_c = _family_key(cand)
+                    if cand.pipeline.num_stages < killed_min_stage.get(fam_c, 10**9):
+                        bcands.append(cand)
+            if bcands:
+                per_basin_cands.append(bcands)
+
+        polish_queue: list[JointPlan] = []
+        if per_basin_cands:
+            # Give #1 fastest basin its top 2 clean stages first, then interleave #2 and remaining stages of #1
+            b0 = per_basin_cands[0]
+            polish_queue.extend(b0[:2])
+            if len(per_basin_cands) > 1:
+                b1 = per_basin_cands[1]
+                polish_queue.extend(b1[:1])
+                polish_queue.extend(b0[2:])
+                polish_queue.extend(b1[1:])
+            else:
+                polish_queue.extend(b0[2:])
+        if polish_queue:
+            _eval_candidates(polish_queue, budget, track_polish=True)
+
+    # Phase 3: Spend any remaining budget continuing `shortlist[cursor:]`
+    if len(measured) < budget and cursor < n_short:
+        cursor = _eval_candidates(shortlist, budget, start_idx=cursor)
 
     # Inherent-spill fallback (e.g., DeepSeek-V3 MLA D=512 where `acc_o` alone occupies >=256 regs/thread,
     # making 0B spill physically impossible for every non-OOM plan): adaptively relax spill ceiling to
@@ -808,6 +990,7 @@ def ptxas_guided_tune(
             "measured_count": len(measured),
             "killed_families": len(killed_min_stage),
             "reg_refinements": reg_refinements,
+            "baseline_polish": baseline_polish,
             "compile_workers": n_workers,
             "compile_wall_s": round(compile_wall_s, 4),
         },

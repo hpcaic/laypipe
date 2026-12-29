@@ -82,14 +82,18 @@ def bench_ms(fn: Callable[[], Any], *, warmup: int = 15, rep: int = 60) -> float
 
 
 def is_all_g2s_tma_layout(graph: Any, lp: LayoutPlan) -> bool:
-    """Return True iff `lp` has ZERO in-loop G2R loads (100% G2S/TMA legal, no G2R strawmen)."""
+    """Return True iff `lp` has ZERO 2D+ in-loop G2R loads (100% G2S/TMA legal for matrix tiles; 1D vector scales allowed)."""
     if lp.native_equivalent:
         return True
     for eid, c in lp.contracts.items():
         if c.loop_depth > 0 and c.scope == "reg":
             e = graph.edges.get(eid)
-            if e is not None and graph.nodes[e.src_op].kind == "load":
-                return False
+            if e is not None:
+                src_n = graph.nodes[e.src_op]
+                if src_n.kind == "load" and len(src_n.shape) >= 2:
+                    return False
+                if len(src_n.shape) < 2:
+                    continue
             if "g2r" in c.call_action or "ldg" in c.call_action or "prepack_hbm_reg" in c.call_action:
                 return False
     return True

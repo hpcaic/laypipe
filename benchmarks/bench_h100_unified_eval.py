@@ -420,7 +420,7 @@ def _filter_representative_layouts(g: Any, lps: list[LayoutPlan], max_per_family
 
     by_sig: dict[tuple[Any, ...], list[LayoutPlan]] = {}
     for lp in sorted(base, key=_lp_rank):
-        sig = (tuple(sorted(rw.get("kind", "") for rw in lp.rewrites)), layout_family_tag(lp))
+        sig = (tuple(sorted(rw.get("kind", "") for rw in lp.rewrites)), layout_family_tag(lp, g))
         by_sig.setdefault(sig, [])
         if len(by_sig[sig]) < max_per_family:
             by_sig[sig].append(lp)

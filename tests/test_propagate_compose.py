@@ -700,3 +700,149 @@ def test_ws_ready_balanced_cap_and_rectangular_gemm_transpose_dual():
         any(rw.get("kind") == "gemm_transpose_dual" for rw in p.rewrites)
         for p in plans_rect
     ), "Rectangular M=128, N=64 Two-GEMM failed to derive gemm_transpose_dual!"
+
+
+def test_blind_spot_fixes_pareto_regs_vreg_quotient_and_unconflicted_fork_up():
+    """Verify Blind Spot 4, Blind Spot 1, and Blind Spot 3.2 fixes:
+    1) Blind Spot 4: 10D `pareto_resource_key` keeps lower-live-reg plans alive, `capability_group`
+       separates `is_m_independent_bridge`, and `layout_family_tag` separates `pt_br` & `ss_lhs`.
+    2) Blind Spot 1: `solve_left_pi_mod_reg` recovers block-diagonal `P_blk` modulo zero-cost `GL(V_reg)`
+       even when `V_reg` column order makes strict `solve_left_pi` mix M and K axes!
+    3) Blind Spot 3.2: Coordinated upward propagation crosses an unconflicted multi-consumer fork
+       (`dequant` -> {branch1, branch2}), pushing `PrepackHBM` upstream while verifying sibling absorption!
+    """
+    from laypipe.core.axis_rules import apply_axis_equivariance, axis_bit_slices, is_block_diagonal_on_axes
+    from laypipe.core.compose import pareto_prune_by_capability
+    from laypipe.core.f2_core import (
+        apply_left_pi,
+        classify_right_T,
+        from_cols_f2,
+        solve_left_pi,
+        solve_left_pi_mod_reg,
+        solve_right_T,
+    )
+    from laypipe.core.ir import (
+        CarrierContract,
+        Edge,
+        Graph,
+        HbmBoundary,
+        Layout,
+        LayoutPlan,
+        LoopInfo,
+        Node,
+        build_hbm_bit_strides,
+        capability_group,
+    )
+    from laypipe.core.tuner import layout_family_tag
+
+    # --- 1. Blind Spot 4: register-pressure Pareto preservation + is_m_independent_bridge + ss_lhs ---
+    lay_hi_reg = Layout(M=from_cols_f2([1 << i for i in range(12)], 12), b=0, dims=(1, 4, 5, 2))  # 16 regs
+    lay_lo_reg = Layout(M=from_cols_f2([1 << i for i in range(11)], 11), b=0, dims=(2, 2, 5, 2))  # 4 regs
+    c_hi = CarrierContract(0, "reg", 0, 1, "in_loop", tile_bytes=8192, shfl_words=0, call_action="mech0_direct")
+    c_lo = CarrierContract(0, "reg", 0, 1, "in_loop", tile_bytes=8192, shfl_words=4, call_action="mech1_shfl_1r")
+    p_hi = LayoutPlan("hi_reg_0shfl", contracts={0: c_hi}, mutated_layouts={0: lay_hi_reg})
+    p_lo = LayoutPlan("lo_reg_1shfl", contracts={0: c_lo}, mutated_layouts={0: lay_lo_reg})
+    pruned = pareto_prune_by_capability([p_hi, p_lo])
+    assert {p.tag for p in pruned} == {"hi_reg_0shfl", "lo_reg_1shfl"}, (
+        f"Lower-register plan was wrongly dominated by higher-register plan: {[p.tag for p in pruned]}"
+    )
+
+    c_br_m = CarrierContract(0, "shared", 0, 1, "in_loop", tile_bytes=8192, extra_smem_bytes=8192, bar_ops=1,
+                             can_async_copy=True, is_m_independent_bridge=True, call_action="mech3_smem_transpose_new_buf")
+    c_br_no = CarrierContract(0, "shared", 0, 1, "in_loop", tile_bytes=8192, extra_smem_bytes=8192, bar_ops=1,
+                              can_async_copy=True, is_m_independent_bridge=False, call_action="mech3_smem_new_buf")
+    p_pt = LayoutPlan("pt_bridge", contracts={0: c_br_m})
+    p_no = LayoutPlan("reg_bridge", contracts={0: c_br_no})
+    assert capability_group(p_pt) != capability_group(p_no)
+    assert layout_family_tag(p_pt) == "base+pt_br"
+    assert layout_family_tag(p_no) == "base+smem_br"
+    c_ss = CarrierContract(1, "shared", 0, 1, "in_loop", tile_bytes=4096, extra_smem_bytes=4096, bar_ops=1,
+                           call_action="dual_r2s_wgmma_ss")
+    assert layout_family_tag(LayoutPlan("pt_and_ss", contracts={0: c_br_m, 1: c_ss})) == "base+pt_br+ss_lhs"
+
+    # --- 2. Blind Spot 1: V_reg quotient recovers block-diagonal P_blk when strict solve_left_pi mixes M & K ---
+    # 64x64 tile (12 bits: K=bits 0..5, M=bits 6..11), dims=(1 slot, 4 reg, 5 lane, 2 warp)
+    # Build L_d with V_reg = [k3, k4, m3, k5], and L_s with K-axis bit swap (k3 <-> k4) PLUS swapped V_reg order [m3, k4, k3, k5]!
+    # Strict solve_left_pi sees m3 <-> k3 (mixing M and K axes -> non-block-diagonal!),
+    # while solve_left_pi_mod_reg mods out GL(V_reg) and recovers exact block-diagonal diag(I_M, P_K)!
+    slot_cols = [1 << 0]  # k0
+    lane_cols = [1 << 1, 1 << 2, 1 << 6, 1 << 7, 1 << 8]  # k1, k2, m0, m1, m2
+    warp_cols = [1 << 10, 1 << 11]  # m4, m5
+    reg_d = [1 << 3, 1 << 4, 1 << 9, 1 << 5]     # [k3, k4, m3, k5]
+    reg_s = [1 << 9, 1 << 5, 1 << 3, 1 << 4]     # [m3, k5, k3, k4] (swapped V_reg order + pure K perm!)
+    # Also apply a pure K-axis permutation on lane bit k1 <-> k2 so P_K is non-trivial!
+    lane_s = [1 << 2, 1 << 1, 1 << 6, 1 << 7, 1 << 8]
+    L_d = Layout(M=from_cols_f2(slot_cols + reg_d + lane_cols + warp_cols, 12), b=0, dims=(1, 4, 5, 2))
+    L_s = Layout(M=from_cols_f2(slot_cols + reg_s + lane_s + warp_cols, 12), b=0, dims=(1, 4, 5, 2))
+    slices = axis_bit_slices((64, 64))
+
+    strict_pi = solve_left_pi(L_s, L_d)
+    assert strict_pi is not None and not is_block_diagonal_on_axes(strict_pi[0], (64, 64)), (
+        "Setup check: strict solve_left_pi should mix M and K due to V_reg column permutation"
+    )
+    quot_pi = solve_left_pi_mod_reg(L_s, L_d, axis_slices=slices)
+    assert quot_pi is not None and is_block_diagonal_on_axes(quot_pi[0], (64, 64)), (
+        "solve_left_pi_mod_reg failed to recover block-diagonal P_blk modulo GL(V_reg)!"
+    )
+    L_moved = apply_left_pi(L_d, quot_pi[0], quot_pi[1])
+    rt = solve_right_T(L_moved, L_s)
+    assert rt is not None and classify_right_T(rt[0], rt[1], L_d.dims) in ("identity", "zero_reg_rename")
+
+    # Verify Reduce Mech-0 absorption fires via solve_left_pi_mod_reg where strict solve_left_pi failed!
+    g_red = Graph(
+        "quot_red", "test",
+        nodes={
+            0: Node(0, "elem", "src", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float16", elem_bits=16),
+            1: Node(1, "reduce", "rmax", loop_id=0, phase="in_loop", shape=(64,), dtype="float16", elem_bits=16,
+                    contraction_axes=(1,), free_axes=(0,)),
+        },
+        edges={0: Edge(0, 0, 1, "in", shape=(64, 64), dtype="float16", elem_bits=16)},
+        loops={0: LoopInfo(0, 1, 16, True)},
+    )
+    m0_hits, _ = apply_axis_equivariance(g_red, g_red.nodes[1], g_red.edges[0], "down", L_s, L_d, {0: L_s}, {0: L_d}, H100_SPEC)
+    assert len(m0_hits) == 1 and m0_hits[0].reason == "reduce_contraction_absorb"
+
+    # --- 3. Blind Spot 3.2: Coordinated upward propagation across an unconflicted multi-consumer fork ---
+    # Graph: Load(Wq, static_weight, 64x64 fp16) -> elem_fork (2 consumers!):
+    #   - Branch 1: elem_fork -> store_trans (wants transposed/permuted K-axis via view or custom anchor)
+    #   - Branch 2: elem_fork -> reduce(axis=1) (absorbs K-axis permutation at 0 cost via Mech 0!)
+    # Neither branch triggers a bwd_bwd fork at elem_fork (reduce has no bwd anchor!), so Branch 1's
+    # downstream conflict walks UP into the multi-consumer elem_fork -> must coordinate PrepackHBM(Wq) + Mech0(reduce)!
+    hb_w = HbmBoundary(
+        "Wq", "float16", 16, 0,
+        build_hbm_bit_strides((64, 64), (64, 1), 16), (64, 64), "static_weight",
+    )
+    g_fork = Graph(
+        "unconflicted_fork_up", "test",
+        nodes={
+            0: Node(0, "load", "load_Wq", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float16", elem_bits=16, hbm_boundary=hb_w),
+            1: Node(1, "elem", "deq_fork", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float16", elem_bits=16),
+            2: Node(2, "wgmma", "gemm_b1", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float32", elem_bits=32),
+            3: Node(3, "load", "load_B", loop_id=0, phase="in_loop", shape=(64, 64), dtype="float16", elem_bits=16),
+            4: Node(4, "reduce", "red_b2", loop_id=0, phase="in_loop", shape=(64,), dtype="float16", elem_bits=16,
+                    contraction_axes=(1,), free_axes=(0,)),
+            5: Node(5, "store", "store_out", loop_id=None, phase="epilogue", shape=(64, 64), dtype="float32", elem_bits=32),
+        },
+        edges={
+            0: Edge(0, 0, 1, "in", shape=(64, 64), dtype="float16", elem_bits=16),
+            1: Edge(1, 1, 2, "lhs", shape=(64, 64), dtype="float16", elem_bits=16),
+            2: Edge(2, 3, 2, "rhs", shape=(64, 64), dtype="float16", elem_bits=16),
+            3: Edge(3, 1, 4, "in", shape=(64, 64), dtype="float16", elem_bits=16),
+            4: Edge(4, 2, 5, "in", shape=(64, 64), dtype="float32", elem_bits=32),
+        },
+        loops={0: LoopInfo(0, 1, 16, True)},
+        attrs={"num_warps": 4},
+    )
+    confs_f, plans_f = solve_graph_layouts(g_fork, H100_SPEC)
+    assert all(c.kind != "bwd_bwd" for c in confs_f), "Setup check: deq_fork must be an unconflicted fork"
+    # Verify a coordinated PrepackHBM plan crossed the unconflicted deq_fork cleanly and verified!
+    prep_fork_plans = [
+        p for p in plans_f
+        if any(c.prep_action == "prepack_Wq" for c in p.contracts.values())
+    ]
+    assert prep_fork_plans, (
+        f"Expected coordinated upward propagation across unconflicted fork to discover PrepackHBM(Wq), got {[p.tag for p in plans_f]}"
+    )
+    for pf_plan in prep_fork_plans:
+        ok_v, errs_v = verify_plan(g_fork, pf_plan, H100_SPEC)
+        assert ok_v, f"Coordinated fork plan failed verify_plan: {errs_v}"

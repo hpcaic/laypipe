@@ -14,7 +14,12 @@ import itertools
 from typing import Any
 
 from laypipe.core.f2_core import apply_view_backward, synthesize_swizzle
-from laypipe.core.infer import Conflict, _port_scopes, infer_conflicts, select_graph_warp_policies
+from laypipe.core.infer import (
+    Conflict,
+    _port_scopes,
+    enumerate_graph_warp_policy_candidates,
+    infer_conflicts,
+)
 from laypipe.core.ir import (
     ArchSpec,
     CarrierContract,
@@ -27,6 +32,7 @@ from laypipe.core.ir import (
     capability_group,
     dominates,
     eye_f2,
+    pareto_resource_key,
     resource_key,
 )
 from laypipe.core.propagate import (
@@ -45,11 +51,14 @@ from laypipe.core.verify import verify_plan
 # ---------------------------------------------------------------------------
 
 def _is_ws_ready_plan(plan: Any) -> bool:
-    """Return True iff `plan` has NO in-loop G2R load (preserves full-G2S/TMA WS-ready capability)."""
+    """Return True iff `plan` has NO 2D+ in-loop G2R load (preserves full-G2S/TMA WS-ready capability)."""
     return not any(
         c.loop_depth > 0
         and c.scope == "reg"
-        and ("g2r" in c.call_action or "ldg" in c.call_action or "prepack_hbm_reg" in c.call_action)
+        and (
+            "prepack_hbm_reg" in c.call_action
+            or (("g2r" in c.call_action or "ldg" in c.call_action) and c.tile_bytes >= 1024)
+        )
         for c in plan.contracts.values()
     )
 
@@ -95,7 +104,7 @@ def pareto_prune_by_capability(
     *,
     max_keep: int = 32,
 ) -> list[Any]:
-    """Lossless Pareto pruning inside each `capability_group` using exact 9D `resource_key`."""
+    """Lossless Pareto pruning inside each `capability_group` using 10D `pareto_resource_key`."""
     groups: dict[tuple, list[Any]] = {}
     for p in plans:
         groups.setdefault(capability_group(p), []).append(p)
@@ -104,7 +113,7 @@ def pareto_prune_by_capability(
     for grp in groups.values():
         uniq: dict[tuple, Any] = {}
         for p in grp:
-            uniq.setdefault(resource_key(p), p)
+            uniq.setdefault(pareto_resource_key(p), p)
         items = list(uniq.items())
         for vec_i, pi in items:
             if not any(dominates(vec_j, vec_i) for vec_j, _ in items if vec_j != vec_i):
@@ -331,11 +340,13 @@ def apply_rule_a_b(
             filtered_repacks.append(rp)
 
     # Also reject if a load_node is prepacked in HBM while another consumer edge of the SAME load_node
-    # still expects raw un-prepacked HBM layout (`fork_base_shared` / `mech2_g2s_direct`)!
+    # still expects raw un-prepacked HBM layout (`fork_base_shared` / `mech2_g2s_direct` / `default_*`)!
     for ld_id in repack_by_load:
         for oe in graph.out_edges(ld_id):
             oc = contracts.get(oe.id)
-            if oc is not None and oc.prep_action is None and oc.call_action in ("fork_base_shared", "mech2_g2s_direct"):
+            if oc is not None and oc.prep_action is None and oc.call_action in (
+                "fork_base_shared", "mech2_g2s_direct", "default_shared", "default_reg",
+            ):
                 return None
 
     return CandidatePlan(
@@ -504,25 +515,27 @@ def materialize_unconflicted_edges(
             if c.call_action.startswith("dual_"):
                 suffixes.append(f"E{eid}:{c.scope}")
         tag = base_plan.tag + (f"|{','.join(suffixes)}" if suffixes else "")
-        wpols = (
-            select_graph_warp_policies(
+        wpol_cands = (
+            enumerate_graph_warp_policy_candidates(
                 graph, full_contracts, arch, rewrites=base_plan.rewrites, repacks=base_plan.repacks
             )
             if arch.supports_2d_warp_grid
-            else {}
+            else [{}]
         )
-        out.append(
-            LayoutPlan(
-                tag=tag,
-                contracts=full_contracts,
-                mutated_layouts=full_layouts,
-                node_pis=dict(base_plan.node_pis),
-                repacks=base_plan.repacks,
-                rewrites=base_plan.rewrites,
-                warp_policies=wpols,
-                native_equivalent=False,
+        for wp_idx, wpols in enumerate(wpol_cands):
+            wp_tag = tag if wp_idx == 0 else f"{tag}|wp{wp_idx}"
+            out.append(
+                LayoutPlan(
+                    tag=wp_tag,
+                    contracts=full_contracts,
+                    mutated_layouts=full_layouts,
+                    node_pis=dict(base_plan.node_pis),
+                    repacks=base_plan.repacks,
+                    rewrites=base_plan.rewrites,
+                    warp_policies=wpols,
+                    native_equivalent=False,
+                )
             )
-        )
     return out
 
 
@@ -577,7 +590,7 @@ def compose_and_verify(
             for grp in grouped.values():
                 uniq: dict[tuple, CandidatePlan] = {}
                 for p in grp:
-                    uniq.setdefault(resource_key(p), p)
+                    uniq.setdefault(pareto_resource_key(p), p)
                 items = list(uniq.items())
                 for vec_i, pi in items:
                     if not any(dominates(vec_j, vec_i) for vec_j, _ in items if vec_j != vec_i):

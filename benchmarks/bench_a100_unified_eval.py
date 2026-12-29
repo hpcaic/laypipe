@@ -181,8 +181,10 @@ def _is_all_g2s(g: Any, lp: LayoutPlan) -> bool:
             e = g.edges.get(eid)
             if e is not None:
                 sn = g.nodes[e.src_op]
-                if sn.kind == "load" and len(sn.shape) == 2:
+                if sn.kind == "load" and len(sn.shape) >= 2:
                     return False
+                if len(sn.shape) < 2:
+                    continue
             if "g2r" in c.call_action or "ldg" in c.call_action or "prepack_hbm_reg" in c.call_action:
                 return False
     return True
@@ -200,7 +202,8 @@ def _filter_representative_layouts(g: Any, lps: list[LayoutPlan], max_per_family
 
     by_sig: dict[tuple[Any, ...], list[LayoutPlan]] = {}
     for lp in sorted(base, key=_lp_rank):
-        sig = (tuple(sorted(rw.get("kind", "") for rw in lp.rewrites)), layout_family_tag(lp))
+        wkey = tuple(sorted(lp.warp_policies.items())) if lp.warp_policies else ()
+        sig = (tuple(sorted(rw.get("kind", "") for rw in lp.rewrites)), layout_family_tag(lp, g), wkey)
         by_sig.setdefault(sig, [])
         if len(by_sig[sig]) < max_per_family:
             by_sig[sig].append(lp)

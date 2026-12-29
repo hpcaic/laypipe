@@ -250,26 +250,16 @@ def warp_grid_smem_fanout(m_warp: int, n_warp: int, port: str) -> int:
     return 1
 
 
-def select_graph_warp_policies(
+def _analyze_warp_policy_topology(
     graph: Graph,
     contracts: dict[int, Any],
-    arch: ArchSpec,
-    *,
-    rewrites: tuple[dict[str, Any], ...] = (),
-    repacks: tuple[dict[str, Any], ...] = (),
-) -> dict[int, tuple[int, int, int]]:
-    """Analytically select 2D `(policy_id, m_warp, n_warp)` per GEMM node on `supports_2d_warp_grid` arches.
+    rewrites: tuple[dict[str, Any], ...],
+    repacks: tuple[dict[str, Any], ...],
+) -> tuple[list[Node], set[int], set[int], dict[int, set[int]]]:
+    """Single-source-of-truth topology analysis for 2D warp-grid selection & conflict enumeration.
 
-    Returns `{}` when `not arch.supports_2d_warp_grid` (leaving H100 WGMMA 100% invariant).
-    Rules (purely from graph topology & fan-out):
-      1. `paired_contraction_k` or row-wise `reduce(dim=1)` consumer -> `FullRow (1)` (`n_warp == 1`, zero cross-warp reduce).
-      2. Register-side `mma.rhs` dequant (`elem`/`cast` or `PrepackHBM` feeding `mma.rhs` in reg) -> `FullCol (2)` (`m_warp == 1`, 1x weight dequant).
-      3. Sibling GEMMs sharing a downstream `elem` fusion (e.g. partial-prepack SwiGLU) inherit matching `FullCol`/`FullRow`.
-      4. Otherwise preserve explicit node `policy` attr (`Square (0)` by default).
+    Returns `(gemm_nodes, fullrow_triggers, fullcol_triggers, gemm_consumers)`.
     """
-    if not arch.supports_2d_warp_grid:
-        return {}
-    num_warps = int(graph.attrs.get("num_warps", 4))
     pk_ops = {int(rw["op_id"]) for rw in rewrites if rw.get("kind") == "paired_contraction_k" and "op_id" in rw}
     repack_loads = {int(rp["load_node"]) for rp in repacks if rp.get("load_node") is not None}
 
@@ -290,7 +280,6 @@ def select_graph_warp_policies(
         return False
 
     def _downstream_reg_mma_lhs_targets(gemm_id: int) -> set[int]:
-        """Return downstream `mma`/`wgmma` IDs whose `lhs` consumes `gemm_id` in registers."""
         targets: set[int] = set()
         stack = [gemm_id]
         seen: set[int] = set()
@@ -321,7 +310,6 @@ def select_graph_warp_policies(
         src = graph.nodes[re.src_op]
         if src.kind not in ("elem", "cast"):
             return False
-        # Trace upward through elem/cast to check for sub-16-bit weight load or PrepackHBM
         stack = [src.id]
         seen: set[int] = set()
         while stack:
@@ -337,7 +325,6 @@ def select_graph_warp_policies(
                     stack.append(sn.id)
         return False
 
-    raw_pol: dict[int, int] = {}
     gemm_nodes = [n for n in graph.nodes.values() if n.kind in ("mma", "wgmma") and len(n.shape) == 2]
     chained_fullrow_ops: set[int] = set()
     for gn in gemm_nodes:
@@ -345,16 +332,15 @@ def select_graph_warp_policies(
         if tgts:
             chained_fullrow_ops.add(gn.id)
             chained_fullrow_ops.update(tgts)
-    for gn in gemm_nodes:
-        if gn.id in pk_ops or gn.id in chained_fullrow_ops or _has_row_reduce_consumer(gn.id):
-            raw_pol[gn.id] = 1  # FullRow
-        elif _has_reg_rhs_dequant(gn.id):
-            raw_pol[gn.id] = 2  # FullCol
-        else:
-            raw_pol[gn.id] = int(gn.attrs.get("policy", 0))
 
-    # Propagate FullCol / FullRow across sibling GEMMs whose outputs fuse in a shared downstream `elem`
-    # (e.g. partial-prepack SwiGLU `silu(Cg_f) * Cu_f`) so accumulator warp layouts remain identical!
+    fullrow_triggers = {
+        gn.id for gn in gemm_nodes
+        if gn.id in pk_ops or gn.id in chained_fullrow_ops or _has_row_reduce_consumer(gn.id)
+    }
+    fullcol_triggers = {
+        gn.id for gn in gemm_nodes if _has_reg_rhs_dequant(gn.id)
+    }
+
     gemm_consumers: dict[int, set[int]] = {}
     for gn in gemm_nodes:
         stack = [gn.id]
@@ -369,6 +355,47 @@ def select_graph_warp_policies(
                 if dn.kind in ("elem", "cast"):
                     gemm_consumers.setdefault(dn.id, set()).add(gn.id)
                     stack.append(dn.id)
+
+    return gemm_nodes, fullrow_triggers, fullcol_triggers, gemm_consumers
+
+
+def _resolve_warp_policies_from_raw(
+    gemm_nodes: list[Node],
+    raw_pol: dict[int, int],
+    num_warps: int,
+    arch: ArchSpec,
+) -> dict[int, tuple[int, int, int]]:
+    policies: dict[int, tuple[int, int, int]] = {}
+    for gn in gemm_nodes:
+        pid = raw_pol[gn.id]
+        part = compute_warp_partition(int(gn.shape[0]), int(gn.shape[1]), num_warps, arch, policy=pid)
+        if part is None and pid != 0:
+            pid = 0
+            part = compute_warp_partition(int(gn.shape[0]), int(gn.shape[1]), num_warps, arch, policy=0)
+        if part is not None:
+            policies[gn.id] = (pid, part[0], part[1])
+    return policies
+
+
+def _compute_primary_warp_policies(
+    gemm_nodes: list[Node],
+    fullrow_triggers: set[int],
+    fullcol_triggers: set[int],
+    gemm_consumers: dict[int, set[int]],
+    num_warps: int,
+    arch: ArchSpec,
+) -> dict[int, tuple[int, int, int]]:
+    raw_pol: dict[int, int] = {}
+    for gn in gemm_nodes:
+        if gn.id in fullrow_triggers:
+            raw_pol[gn.id] = 1  # FullRow
+        elif gn.id in fullcol_triggers:
+            raw_pol[gn.id] = 2  # FullCol
+        else:
+            raw_pol[gn.id] = int(gn.attrs.get("policy", 0))
+
+    # Propagate FullCol / FullRow across sibling GEMMs whose outputs fuse in a shared downstream `elem`
+    # (e.g. partial-prepack SwiGLU `silu(Cg_f) * Cu_f`) so accumulator warp layouts remain identical!
     for gset in gemm_consumers.values():
         if len(gset) < 2:
             continue
@@ -381,16 +408,100 @@ def select_graph_warp_policies(
                 if raw_pol.get(gid, 0) == 0:
                     raw_pol[gid] = 1
 
-    policies: dict[int, tuple[int, int, int]] = {}
-    for gn in gemm_nodes:
-        pid = raw_pol[gn.id]
-        part = compute_warp_partition(int(gn.shape[0]), int(gn.shape[1]), num_warps, arch, policy=pid)
-        if part is None and pid != 0:
-            pid = 0
-            part = compute_warp_partition(int(gn.shape[0]), int(gn.shape[1]), num_warps, arch, policy=0)
-        if part is not None:
-            policies[gn.id] = (pid, part[0], part[1])
-    return policies
+    return _resolve_warp_policies_from_raw(gemm_nodes, raw_pol, num_warps, arch)
+
+
+def select_graph_warp_policies(
+    graph: Graph,
+    contracts: dict[int, Any],
+    arch: ArchSpec,
+    *,
+    rewrites: tuple[dict[str, Any], ...] = (),
+    repacks: tuple[dict[str, Any], ...] = (),
+) -> dict[int, tuple[int, int, int]]:
+    """Analytically select 2D `(policy_id, m_warp, n_warp)` per GEMM node on `supports_2d_warp_grid` arches.
+
+    Returns `{}` when `not arch.supports_2d_warp_grid` (leaving H100 WGMMA 100% invariant).
+    Rules (purely from graph topology & fan-out):
+      1. `paired_contraction_k` or row-wise `reduce(dim=1)` consumer -> `FullRow (1)` (`n_warp == 1`, zero cross-warp reduce).
+      2. Register-side `mma.rhs` dequant (`elem`/`cast` or `PrepackHBM` feeding `mma.rhs` in reg) -> `FullCol (2)` (`m_warp == 1`, 1x weight dequant).
+      3. Sibling GEMMs sharing a downstream `elem` fusion (e.g. partial-prepack SwiGLU) inherit matching `FullCol`/`FullRow`.
+      4. Otherwise preserve explicit node `policy` attr (`Square (0)` by default).
+    """
+    if not arch.supports_2d_warp_grid:
+        return {}
+    num_warps = int(graph.attrs.get("num_warps", 4))
+    gemm_nodes, fullrow_triggers, fullcol_triggers, gemm_consumers = _analyze_warp_policy_topology(
+        graph, contracts, rewrites, repacks
+    )
+    return _compute_primary_warp_policies(
+        gemm_nodes, fullrow_triggers, fullcol_triggers, gemm_consumers, num_warps, arch
+    )
+
+
+def enumerate_graph_warp_policy_candidates(
+    graph: Graph,
+    contracts: dict[int, Any],
+    arch: ArchSpec,
+    *,
+    rewrites: tuple[dict[str, Any], ...] = (),
+    repacks: tuple[dict[str, Any], ...] = (),
+) -> list[dict[int, tuple[int, int, int]]]:
+    """Conflict-aware multi-policy enumeration for 2D warp/wavefront grids (Blind Spot 2).
+
+    - On 1D warpgroup arches (`not arch.supports_2d_warp_grid`, e.g. H100): returns `[{}]` (100% invariant).
+    - On 2D warp-grid arches (A100 / CDNA) when NO GEMM faces competing warp-grid constraints: returns
+      ONLY `[select_graph_warp_policies(...)]` (100% bit-for-bit identical to existing A100 behavior!).
+    - When a GEMM simultaneously triggers BOTH `FullRow` (row-reduce / chained MMA / Paired-K) AND
+      `FullCol` (register-side RHS dequant, e.g. Quantized Attention `Q @ dequant(K) -> softmax` or
+      Quantized GEMM -> Row-RMSNorm), emits all distinct valid competing `(FullRow, FullCol, Square)`
+      policy maps into the Pareto frontier so the tuner can select the empirically optimal warp grid!
+    """
+    if not arch.supports_2d_warp_grid:
+        return [{}]
+
+    num_warps = int(graph.attrs.get("num_warps", 4))
+    gemm_nodes, fullrow_triggers, fullcol_triggers, gemm_consumers = _analyze_warp_policy_topology(
+        graph, contracts, rewrites, repacks
+    )
+    primary = _compute_primary_warp_policies(
+        gemm_nodes, fullrow_triggers, fullcol_triggers, gemm_consumers, num_warps, arch
+    )
+    conflicted_gemms = [
+        gn for gn in gemm_nodes
+        if gn.id in fullrow_triggers and gn.id in fullcol_triggers
+    ]
+    if not conflicted_gemms:
+        return [primary]
+
+    def _sibling_group(gid: int) -> set[int]:
+        grp = {gid}
+        for gset in gemm_consumers.values():
+            if gid in gset:
+                grp.update(gset)
+        return grp
+
+    out: list[dict[int, tuple[int, int, int]]] = [primary]
+    seen_sigs: set[tuple] = {tuple(sorted(primary.items()))}
+    for alt_pid in (2, 0, 1):  # FullCol, Square, FullRow
+        cand = dict(primary)
+        valid = True
+        for cg in conflicted_gemms:
+            for gid in _sibling_group(cg.id):
+                gn = graph.nodes[gid]
+                part = compute_warp_partition(int(gn.shape[0]), int(gn.shape[1]), num_warps, arch, policy=alt_pid)
+                if part is None:
+                    valid = False
+                    break
+                cand[gid] = (alt_pid, part[0], part[1])
+            if not valid:
+                break
+        if valid:
+            sig = tuple(sorted(cand.items()))
+            if sig not in seen_sigs:
+                seen_sigs.add(sig)
+                out.append(cand)
+    return out
 
 
 def make_128b_coalesced_layout(
