@@ -55,55 +55,6 @@
         }
       },
       {
-        "wid": "marlin_int8",
-        "backend": "Triton",
-        "name": "Marlin W8A16 Prefill",
-        "shape": "1024x4096x4096",
-        "flops": 34359738368.0,
-        "native_ms": 0.3462,
-        "pipefirst_ms": 0.3461,
-        "layonly_natpipe_ms": 0.3342,
-        "joint_ms": 0.3342,
-        "tflops": 102.8,
-        "speedup_vs_native": 1.0359,
-        "speedup_vs_pipefirst": 1.0354,
-        "speedup_vs_layonly_natpipe": 1.0,
-        "joint_clk_mhz": 800,
-        "native_cfg": {
-          "tile": {
-            "BM": 64,
-            "BN": 128,
-            "BK": 64,
-            "num_warps": 4
-          },
-          "stages": 2,
-          "regs": 82,
-          "lds": 16384
-        },
-        "joint_cfg": {
-          "tile": {
-            "BK": 64,
-            "BM": 64,
-            "BN": 128,
-            "num_warps": 4
-          },
-          "layout": "mech2_prepack_hbm_shared+mech2_g2r_direct+mech2_g2s_ldsm+mech1_shfl_3r_stg128",
-          "layout_family": "base+prepack+rs_clean",
-          "pipe": "1g_s1",
-          "stages": 1,
-          "k_sub": 1,
-          "num_warps": 4,
-          "t_ms": 0.3389,
-          "err": 0.007812,
-          "regs": 82,
-          "spill": 0,
-          "lds": 16384,
-          "wg_cu": 4,
-          "mfma": 64,
-          "note": "non-regression floor matched"
-        }
-      },
-      {
         "wid": "w8a16_swiglu_int8",
         "backend": "TileLang",
         "name": "W8A16 SwiGLU Fused",
@@ -149,55 +100,6 @@
           "lds": 16384,
           "wg_cu": 4,
           "mfma": 2
-        }
-      },
-      {
-        "wid": "w8a16_swiglu_int8",
-        "backend": "Triton",
-        "name": "W8A16 SwiGLU Fused",
-        "shape": "1024x4096x4096",
-        "flops": 68719476736.0,
-        "native_ms": 0.6705,
-        "pipefirst_ms": 0.6705,
-        "layonly_natpipe_ms": 0.6813,
-        "joint_ms": 0.6705,
-        "tflops": 102.49,
-        "speedup_vs_native": 1.0,
-        "speedup_vs_pipefirst": 1.0,
-        "speedup_vs_layonly_natpipe": 1.0161,
-        "joint_clk_mhz": 800,
-        "native_cfg": {
-          "tile": {
-            "BM": 64,
-            "BN": 128,
-            "BK": 32,
-            "num_warps": 4
-          },
-          "stages": 2,
-          "regs": 117,
-          "lds": 12288
-        },
-        "joint_cfg": {
-          "tile": {
-            "BK": 64,
-            "BM": 64,
-            "BN": 64,
-            "num_warps": 4
-          },
-          "layout": "mech2_prepack_hbm_shared+mech2_g2r_direct+mech2_prepack_hbm_shared+mech2_g2r_direct+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_3r_stg128",
-          "layout_family": "base+prepack+rs_clean",
-          "pipe": "1g_s1",
-          "stages": 1,
-          "k_sub": 1,
-          "num_warps": 4,
-          "t_ms": 0.6813,
-          "err": 0.03125,
-          "regs": 86,
-          "spill": 0,
-          "lds": 16384,
-          "wg_cu": 4,
-          "mfma": 64,
-          "note": "non-regression floor matched"
         }
       },
       {
@@ -249,55 +151,6 @@
         }
       },
       {
-        "wid": "gated_gemm",
-        "backend": "Triton",
-        "name": "Gated GEMM FP16",
-        "shape": "1024x4096x4096",
-        "flops": 34359738368.0,
-        "native_ms": 0.4942,
-        "pipefirst_ms": 0.4942,
-        "layonly_natpipe_ms": 0.5546,
-        "joint_ms": 0.4942,
-        "tflops": 69.52,
-        "speedup_vs_native": 1.0,
-        "speedup_vs_pipefirst": 1.0,
-        "speedup_vs_layonly_natpipe": 1.1222,
-        "joint_clk_mhz": 800,
-        "native_cfg": {
-          "tile": {
-            "BM": 64,
-            "BN": 128,
-            "BK": 32,
-            "num_warps": 4
-          },
-          "stages": 2,
-          "regs": 112,
-          "lds": 16384
-        },
-        "joint_cfg": {
-          "tile": {
-            "BK": 32,
-            "BM": 64,
-            "BN": 128,
-            "num_warps": 4
-          },
-          "layout": "native_equivalent",
-          "layout_family": "native",
-          "pipe": "1g_s1",
-          "stages": 1,
-          "k_sub": 1,
-          "num_warps": 4,
-          "t_ms": 0.6162,
-          "err": 0.000977,
-          "regs": 102,
-          "spill": 0,
-          "lds": 8192,
-          "wg_cu": 4,
-          "mfma": 8,
-          "note": "non-regression floor matched"
-        }
-      },
-      {
         "wid": "llama3_70b_ffn_int8",
         "backend": "TileLang",
         "name": "Llama3-70B W8A16 FFN",
@@ -343,54 +196,6 @@
           "lds": 8192,
           "wg_cu": 6,
           "mfma": 1
-        }
-      },
-      {
-        "wid": "llama3_70b_ffn_int8",
-        "backend": "Triton",
-        "name": "Llama3-70B W8A16 FFN",
-        "shape": "256x14336x4096",
-        "flops": 30064771072.0,
-        "native_ms": 0.361,
-        "pipefirst_ms": 0.3517,
-        "layonly_natpipe_ms": 0.3392,
-        "joint_ms": 0.3392,
-        "tflops": 88.63,
-        "speedup_vs_native": 1.0644,
-        "speedup_vs_pipefirst": 1.0368,
-        "speedup_vs_layonly_natpipe": 1.0,
-        "joint_clk_mhz": 800,
-        "native_cfg": {
-          "tile": {
-            "BM": 64,
-            "BN": 128,
-            "BK": 64,
-            "num_warps": 4
-          },
-          "stages": 1,
-          "regs": 94,
-          "lds": 8192
-        },
-        "joint_cfg": {
-          "tile": {
-            "BK": 64,
-            "BM": 64,
-            "BN": 64,
-            "num_warps": 4
-          },
-          "layout": "mech2_prepack_hbm_shared+mech2_g2r_direct+mech2_g2s_ldsm+mech1_shfl_3r_stg128",
-          "layout_family": "base+prepack+rs_clean",
-          "pipe": "1g_s1",
-          "stages": 1,
-          "k_sub": 1,
-          "num_warps": 4,
-          "t_ms": 0.3392,
-          "err": 0.007812,
-          "regs": 54,
-          "spill": 0,
-          "lds": 12288,
-          "wg_cu": 5,
-          "mfma": 32
         }
       },
       {
@@ -484,53 +289,6 @@
         }
       },
       {
-        "wid": "fp16_fa_causal",
-        "backend": "Triton",
-        "name": "FP16 FlashAttn Causal",
-        "shape": "16x2048x2048x64",
-        "flops": 8589934592.0,
-        "native_ms": 0.1934,
-        "pipefirst_ms": 0.1934,
-        "layonly_natpipe_ms": 0.173,
-        "joint_ms": 0.173,
-        "tflops": 49.66,
-        "speedup_vs_native": 1.1184,
-        "speedup_vs_pipefirst": 1.1184,
-        "speedup_vs_layonly_natpipe": 1.0,
-        "joint_clk_mhz": 800,
-        "native_cfg": {
-          "tile": {
-            "BM": 128,
-            "BN": 64,
-            "num_warps": 4
-          },
-          "stages": 1,
-          "regs": 140,
-          "lds": 16384
-        },
-        "joint_cfg": {
-          "tile": {
-            "BM": 64,
-            "BN": 64,
-            "num_warps": 4
-          },
-          "layout": "mech1_ldg_shfl_1r+mech1_shfl_3r+mech3_smem_new_buf+mech1_shfl_3r_stg128|E1:shared",
-          "layout_family": "base+pt_br",
-          "pipe": "1g_s1_cp",
-          "stages": 1,
-          "k_sub": 1,
-          "num_warps": 4,
-          "t_ms": 0.1923,
-          "err": 0.000122,
-          "regs": 105,
-          "spill": 0,
-          "lds": 24576,
-          "wg_cu": 2,
-          "mfma": 64,
-          "note": "non-regression floor matched"
-        }
-      },
-      {
         "wid": "fp16_gqa_causal",
         "backend": "TileLang",
         "name": "FP16 GQA Causal Attn",
@@ -578,18 +336,211 @@
         }
       },
       {
+        "wid": "marlin_int8",
+        "backend": "Triton",
+        "name": "Marlin W8A16 Prefill",
+        "shape": "1024x4096x4096",
+        "flops": 34359738368.0,
+        "native_ms": 0.345,
+        "pipefirst_ms": 0.3142,
+        "layonly_natpipe_ms": 0.3121,
+        "joint_ms": 0.3121,
+        "tflops": 110.1,
+        "speedup_vs_native": 1.1056,
+        "speedup_vs_pipefirst": 1.0069,
+        "speedup_vs_layonly_natpipe": 1.0,
+        "joint_clk_mhz": 800,
+        "native_cfg": {
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 64,
+            "num_warps": 4
+          },
+          "stages": 2,
+          "regs": 82,
+          "lds": 16384
+        },
+        "joint_cfg": {
+          "tile": {
+            "BK": 64,
+            "BM": 64,
+            "BN": 128,
+            "num_warps": 4
+          },
+          "layout": "mech2_prepack_hbm_reg+mech2_g2r_direct+mech2_g2s_ldsm+mech1_shfl_3r_stg128",
+          "layout_family": "base+prepack+g2r",
+          "pipe": "1g_s1",
+          "stages": 1,
+          "k_sub": 1,
+          "num_warps": 4,
+          "t_ms": 0.3121,
+          "err": 0.007812,
+          "regs": 74,
+          "spill": 0,
+          "lds": 8192,
+          "wg_cu": 6,
+          "mfma": 64
+        }
+      },
+      {
+        "wid": "gated_gemm",
+        "backend": "Triton",
+        "name": "Gated GEMM FP16",
+        "shape": "1024x4096x4096",
+        "flops": 34359738368.0,
+        "native_ms": 0.5074,
+        "pipefirst_ms": 0.5074,
+        "layonly_natpipe_ms": 0.5347,
+        "joint_ms": 0.5074,
+        "tflops": 67.72,
+        "speedup_vs_native": 1.0,
+        "speedup_vs_pipefirst": 1.0,
+        "speedup_vs_layonly_natpipe": 1.0539,
+        "joint_clk_mhz": 800,
+        "native_cfg": {
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 32,
+            "num_warps": 4
+          },
+          "stages": 2,
+          "regs": 112,
+          "lds": 16384
+        },
+        "joint_cfg": {
+          "tile": {
+            "BK": 32,
+            "BM": 64,
+            "BN": 128,
+            "num_warps": 4
+          },
+          "layout": "mech2_g2s_ldsm+mech2_g2s_scalar_lds+mech2_prepack_hbm_reg+mech1_shfl_3r_stg128",
+          "layout_family": "base+prepack+g2r",
+          "pipe": "1g_s2",
+          "stages": 2,
+          "k_sub": 1,
+          "num_warps": 4,
+          "t_ms": 0.5347,
+          "err": 0.000977,
+          "regs": 114,
+          "spill": 0,
+          "lds": 16384,
+          "wg_cu": 4,
+          "mfma": 32,
+          "note": "non-regression floor matched"
+        }
+      },
+      {
+        "wid": "llama3_70b_ffn_int8",
+        "backend": "Triton",
+        "name": "Llama3-70B W8A16 FFN",
+        "shape": "256x14336x4096",
+        "flops": 30064771072.0,
+        "native_ms": 0.3654,
+        "pipefirst_ms": 0.3422,
+        "layonly_natpipe_ms": 0.333,
+        "joint_ms": 0.333,
+        "tflops": 90.29,
+        "speedup_vs_native": 1.0973,
+        "speedup_vs_pipefirst": 1.0279,
+        "speedup_vs_layonly_natpipe": 1.0,
+        "joint_clk_mhz": 800,
+        "native_cfg": {
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 64,
+            "num_warps": 4
+          },
+          "stages": 1,
+          "regs": 94,
+          "lds": 8192
+        },
+        "joint_cfg": {
+          "tile": {
+            "BK": 64,
+            "BM": 64,
+            "BN": 128,
+            "num_warps": 4
+          },
+          "layout": "mech2_prepack_hbm_reg+mech2_g2r_direct+mech2_g2s_ldsm+mech1_shfl_3r_stg128",
+          "layout_family": "base+prepack+g2r",
+          "pipe": "1g_s1",
+          "stages": 1,
+          "k_sub": 1,
+          "num_warps": 4,
+          "t_ms": 0.3422,
+          "err": 0.007812,
+          "regs": 74,
+          "spill": 0,
+          "lds": 8192,
+          "wg_cu": 6,
+          "mfma": 64,
+          "note": "non-regression floor matched"
+        }
+      },
+      {
+        "wid": "fp16_fa_causal",
+        "backend": "Triton",
+        "name": "FP16 FlashAttn Causal",
+        "shape": "16x2048x2048x64",
+        "flops": 8589934592.0,
+        "native_ms": 0.1947,
+        "pipefirst_ms": 0.1947,
+        "layonly_natpipe_ms": 0.1782,
+        "joint_ms": 0.1782,
+        "tflops": 48.21,
+        "speedup_vs_native": 1.0929,
+        "speedup_vs_pipefirst": 1.0929,
+        "speedup_vs_layonly_natpipe": 1.0,
+        "joint_clk_mhz": 800,
+        "native_cfg": {
+          "tile": {
+            "BM": 128,
+            "BN": 64,
+            "num_warps": 4
+          },
+          "stages": 1,
+          "regs": 140,
+          "lds": 16384
+        },
+        "joint_cfg": {
+          "tile": {
+            "BM": 64,
+            "BN": 64,
+            "num_warps": 4
+          },
+          "layout": "mech1_ldg_shfl_1r+mech1_shfl_3r+mech3_smem_new_buf+mech1_shfl_3r_stg128|E1:shared",
+          "layout_family": "base+pt_br",
+          "pipe": "1g_s1_cp",
+          "stages": 1,
+          "k_sub": 1,
+          "num_warps": 4,
+          "t_ms": 0.1917,
+          "err": 0.000244,
+          "regs": 102,
+          "spill": 0,
+          "lds": 24576,
+          "wg_cu": 2,
+          "mfma": 64,
+          "note": "non-regression floor matched"
+        }
+      },
+      {
         "wid": "fp16_gqa_causal",
         "backend": "Triton",
         "name": "FP16 GQA Causal Attn",
         "shape": "32:4x2048x64",
         "flops": 17179869184.0,
-        "native_ms": 0.3147,
-        "pipefirst_ms": 0.3147,
-        "layonly_natpipe_ms": 0.3019,
-        "joint_ms": 0.3019,
-        "tflops": 56.9,
-        "speedup_vs_native": 1.0424,
-        "speedup_vs_pipefirst": 1.0424,
+        "native_ms": 0.3179,
+        "pipefirst_ms": 0.3179,
+        "layonly_natpipe_ms": 0.301,
+        "joint_ms": 0.301,
+        "tflops": 57.08,
+        "speedup_vs_native": 1.0564,
+        "speedup_vs_pipefirst": 1.0564,
         "speedup_vs_layonly_natpipe": 1.0,
         "joint_clk_mhz": 800,
         "native_cfg": {
@@ -614,8 +565,8 @@
           "stages": 1,
           "k_sub": 1,
           "num_warps": 4,
-          "t_ms": 0.3147,
-          "err": 0.000244,
+          "t_ms": 0.3179,
+          "err": 0.000122,
           "regs": 140,
           "spill": 0,
           "lds": 16384,
@@ -630,14 +581,14 @@
         "name": "W8A8 SmoothQuant FFN",
         "shape": "512x14336x4096",
         "flops": 60129542144.0,
-        "native_ms": 0.5099,
-        "pipefirst_ms": 0.5099,
-        "layonly_natpipe_ms": 0.4779,
-        "joint_ms": 0.4779,
-        "tflops": 125.81,
-        "speedup_vs_native": 1.067,
-        "speedup_vs_pipefirst": 1.067,
-        "speedup_vs_layonly_natpipe": 1.0,
+        "native_ms": 0.5262,
+        "pipefirst_ms": 0.4715,
+        "layonly_natpipe_ms": 0.4818,
+        "joint_ms": 0.4715,
+        "tflops": 127.52,
+        "speedup_vs_native": 1.116,
+        "speedup_vs_pipefirst": 1.0,
+        "speedup_vs_layonly_natpipe": 1.0217,
         "joint_clk_mhz": 800,
         "native_cfg": {
           "tile": {
@@ -653,23 +604,73 @@
         "joint_cfg": {
           "tile": {
             "BK": 64,
-            "BM": 128,
+            "BM": 64,
             "BN": 64,
             "num_warps": 4
           },
-          "layout": "mech2_g2s_ldsm+mech2_prepack_hbm_shared+mech1_shfl_3r_stg128",
+          "layout": "mech2_g2s_ldsm+mech2_prepack_hbm_reg+mech1_shfl_3r_stg128",
+          "layout_family": "base+prepack+g2r",
+          "pipe": "1g_s1",
+          "stages": 1,
+          "k_sub": 1,
+          "num_warps": 4,
+          "t_ms": 0.482,
+          "err": 0.0,
+          "regs": 58,
+          "spill": 0,
+          "lds": 8192,
+          "wg_cu": 8,
+          "mfma": 32,
+          "note": "non-regression floor matched"
+        }
+      },
+      {
+        "wid": "w8a16_swiglu_int8",
+        "backend": "Triton",
+        "name": "W8A16 SwiGLU Fused",
+        "shape": "1024x4096x4096",
+        "flops": 68719476736.0,
+        "native_ms": 0.648,
+        "pipefirst_ms": 0.605,
+        "layonly_natpipe_ms": 0.5992,
+        "joint_ms": 0.5992,
+        "tflops": 114.68,
+        "speedup_vs_native": 1.0814,
+        "speedup_vs_pipefirst": 1.0096,
+        "speedup_vs_layonly_natpipe": 1.0,
+        "joint_clk_mhz": 800,
+        "native_cfg": {
+          "tile": {
+            "BM": 64,
+            "BN": 128,
+            "BK": 32,
+            "num_warps": 4
+          },
+          "stages": 2,
+          "regs": 117,
+          "lds": 12288
+        },
+        "joint_cfg": {
+          "tile": {
+            "BK": 64,
+            "BM": 64,
+            "BN": 64,
+            "num_warps": 4
+          },
+          "layout": "mech2_prepack_hbm_shared+mech2_g2r_direct+mech2_prepack_hbm_shared+mech2_g2r_direct+mech2_g2s_ldsm+mech2_g2s_ldsm+mech1_shfl_3r_stg128",
           "layout_family": "base+prepack+rs_clean",
           "pipe": "1g_s1",
           "stages": 1,
           "k_sub": 1,
           "num_warps": 4,
-          "t_ms": 0.4779,
-          "err": 0.0,
-          "regs": 85,
+          "t_ms": 0.6378,
+          "err": 0.0625,
+          "regs": 76,
           "spill": 0,
-          "lds": 12288,
-          "wg_cu": 5,
-          "mfma": 64
+          "lds": 16384,
+          "wg_cu": 4,
+          "mfma": 64,
+          "note": "non-regression floor matched"
         }
       },
       {
@@ -678,14 +679,14 @@
         "name": "W8A8 SmoothQuant QKV",
         "shape": "512x4096x4096",
         "flops": 51539607552.0,
-        "native_ms": 0.4893,
-        "pipefirst_ms": 0.4557,
-        "layonly_natpipe_ms": 0.4557,
-        "joint_ms": 0.43,
-        "tflops": 119.86,
-        "speedup_vs_native": 1.1379,
-        "speedup_vs_pipefirst": 1.0597,
-        "speedup_vs_layonly_natpipe": 1.0597,
+        "native_ms": 0.5013,
+        "pipefirst_ms": 0.4026,
+        "layonly_natpipe_ms": 0.4026,
+        "joint_ms": 0.4026,
+        "tflops": 128.03,
+        "speedup_vs_native": 1.2452,
+        "speedup_vs_pipefirst": 1.0,
+        "speedup_vs_layonly_natpipe": 1.0,
         "joint_clk_mhz": 800,
         "native_cfg": {
           "tile": {
@@ -705,19 +706,20 @@
             "BN": 64,
             "num_warps": 4
           },
-          "layout": "mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_g2s_ldsm+mech2_prepack_hbm_shared+mech2_prepack_hbm_shared+mech2_prepack_hbm_shared+mech1_shfl_3r_stg128+mech1_shfl_3r_stg128+mech1_shfl_3r_stg128",
-          "layout_family": "base+prepack+rs_clean",
-          "pipe": "1g_s2",
-          "stages": 2,
+          "layout": "mech1_ldg_shfl_2r+mech1_ldg_shfl_2r+mech1_ldg_shfl_2r+mech2_prepack_hbm_reg+mech2_prepack_hbm_reg+mech2_prepack_hbm_reg+mech1_shfl_3r_stg128+mech1_shfl_3r_stg128+mech1_shfl_3r_stg128",
+          "layout_family": "base+prepack+g2r",
+          "pipe": "1g_s1",
+          "stages": 1,
           "k_sub": 1,
           "num_warps": 4,
-          "t_ms": 0.43,
+          "t_ms": 0.4043,
           "err": 0.0,
-          "regs": 133,
+          "regs": 122,
           "spill": 0,
-          "lds": 32768,
-          "wg_cu": 2,
-          "mfma": 48
+          "lds": 8192,
+          "wg_cu": 4,
+          "mfma": 96,
+          "note": "non-regression floor matched"
         }
       }
     ]
@@ -894,8 +896,8 @@
       "category": "e2e_fair",
       "lib_ms": 0.56337,
       "laypipe_tilelang_ms": 0.367,
-      "laypipe_triton_ms": 0.3342,
-      "best_laypipe_vs_lib": 1.6857
+      "laypipe_triton_ms": 0.3121,
+      "best_laypipe_vs_lib": 1.8051
     },
     {
       "wid": "marlin_int8",
@@ -904,8 +906,8 @@
       "category": "oracle",
       "lib_ms": 0.35248,
       "laypipe_tilelang_ms": 0.367,
-      "laypipe_triton_ms": 0.3342,
-      "best_laypipe_vs_lib": 1.0547
+      "laypipe_triton_ms": 0.3121,
+      "best_laypipe_vs_lib": 1.1294
     },
     {
       "wid": "w8a16_swiglu_int8",
@@ -914,8 +916,8 @@
       "category": "e2e_fair",
       "lib_ms": 1.16161,
       "laypipe_tilelang_ms": 0.7859,
-      "laypipe_triton_ms": 0.6705,
-      "best_laypipe_vs_lib": 1.7325
+      "laypipe_triton_ms": 0.5992,
+      "best_laypipe_vs_lib": 1.9386
     },
     {
       "wid": "w8a16_swiglu_int8",
@@ -924,8 +926,8 @@
       "category": "oracle",
       "lib_ms": 0.72945,
       "laypipe_tilelang_ms": 0.7859,
-      "laypipe_triton_ms": 0.6705,
-      "best_laypipe_vs_lib": 1.0879
+      "laypipe_triton_ms": 0.5992,
+      "best_laypipe_vs_lib": 1.2174
     },
     {
       "wid": "gated_gemm",
@@ -934,8 +936,8 @@
       "category": "e2e_fair",
       "lib_ms": 0.49256,
       "laypipe_tilelang_ms": 0.591,
-      "laypipe_triton_ms": 0.4942,
-      "best_laypipe_vs_lib": 0.9967
+      "laypipe_triton_ms": 0.5074,
+      "best_laypipe_vs_lib": 0.9708
     },
     {
       "wid": "llama3_70b_ffn_int8",
@@ -944,8 +946,8 @@
       "category": "e2e_fair",
       "lib_ms": 1.07441,
       "laypipe_tilelang_ms": 0.4245,
-      "laypipe_triton_ms": 0.3392,
-      "best_laypipe_vs_lib": 3.1675
+      "laypipe_triton_ms": 0.333,
+      "best_laypipe_vs_lib": 3.2265
     },
     {
       "wid": "llama3_70b_ffn_int8",
@@ -954,8 +956,8 @@
       "category": "oracle",
       "lib_ms": 0.36648,
       "laypipe_tilelang_ms": 0.4245,
-      "laypipe_triton_ms": 0.3392,
-      "best_laypipe_vs_lib": 1.0804
+      "laypipe_triton_ms": 0.333,
+      "best_laypipe_vs_lib": 1.1005
     },
     {
       "wid": "w8a8_llama3_ffn_sq",
@@ -964,8 +966,8 @@
       "category": "e2e_fair",
       "lib_ms": 0.70433,
       "laypipe_tilelang_ms": null,
-      "laypipe_triton_ms": 0.4779,
-      "best_laypipe_vs_lib": 1.4738
+      "laypipe_triton_ms": 0.4715,
+      "best_laypipe_vs_lib": 1.4938
     },
     {
       "wid": "w8a8_llama3_ffn_sq",
@@ -974,8 +976,8 @@
       "category": "oracle",
       "lib_ms": 0.51104,
       "laypipe_tilelang_ms": null,
-      "laypipe_triton_ms": 0.4779,
-      "best_laypipe_vs_lib": 1.0693
+      "laypipe_triton_ms": 0.4715,
+      "best_laypipe_vs_lib": 1.0839
     },
     {
       "wid": "w8a8_qkv_sq",
@@ -984,8 +986,8 @@
       "category": "e2e_fair",
       "lib_ms": 0.78241,
       "laypipe_tilelang_ms": null,
-      "laypipe_triton_ms": 0.43,
-      "best_laypipe_vs_lib": 1.8196
+      "laypipe_triton_ms": 0.4026,
+      "best_laypipe_vs_lib": 1.9434
     },
     {
       "wid": "w8a8_qkv_sq",
@@ -994,8 +996,8 @@
       "category": "e2e_fair",
       "lib_ms": 0.58289,
       "laypipe_tilelang_ms": null,
-      "laypipe_triton_ms": 0.43,
-      "best_laypipe_vs_lib": 1.3556
+      "laypipe_triton_ms": 0.4026,
+      "best_laypipe_vs_lib": 1.4478
     },
     {
       "wid": "fp16_fa_causal",
@@ -1004,8 +1006,8 @@
       "category": "e2e_fair",
       "lib_ms": 3.48083,
       "laypipe_tilelang_ms": 0.2155,
-      "laypipe_triton_ms": 0.173,
-      "best_laypipe_vs_lib": 20.1204
+      "laypipe_triton_ms": 0.1782,
+      "best_laypipe_vs_lib": 19.5333
     },
     {
       "wid": "fp16_fa_causal",
@@ -1014,7 +1016,7 @@
       "category": "e2e_fair",
       "lib_ms": null,
       "laypipe_tilelang_ms": 0.2155,
-      "laypipe_triton_ms": 0.173,
+      "laypipe_triton_ms": 0.1782,
       "best_laypipe_vs_lib": null
     }
   ]
